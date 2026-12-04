@@ -39,13 +39,21 @@ export default function LeadTransfer() {
   const fetchData = async () => {
     try {
       setLoading(true);
-      const [usersRes, countsRes] = await Promise.all([
+      const [usersResult, countsResult] = await Promise.allSettled([
         api.get('/auth/users?purpose=dropdown'),
         api.get('/records/transfer/lead-counts')
       ]);
-      setUsers(usersRes.data || []);
-      setAgentCounts(countsRes.data?.agentCounts || {});
-      setTotalLeads(Number(countsRes.data?.totalLeads || 0));
+
+      if (usersResult.status === 'fulfilled') {
+        setUsers(usersResult.value.data || []);
+      }
+      if (countsResult.status === 'fulfilled') {
+        setAgentCounts(countsResult.value.data?.agentCounts || {});
+        setTotalLeads(Number(countsResult.value.data?.totalLeads || 0));
+      } else {
+        console.error('Failed to load lead allocation counts:', countsResult.reason);
+        showToast('Failed to load lead allocation counts.', 'error');
+      }
     } catch (err) {
       console.error('Failed to fetch data for lead transfer:', err);
       showToast('Failed to load lead allocation counts.', 'error');

@@ -2381,6 +2381,130 @@ function getStatusSynonyms(statusVal) {
 }
 // Regex matching official Lead Pipeline Stages (strictly excludes Campaign telecalling contacts)
 exports.PIPELINE_LEAD_STATUS_REGEX = '^(HOT(\\s+LEADS?)?|WARM(\\s+LEADS?)?|COOL(\\s+LEADS?)?|GIVEN\\s+LOGIN|LOGIN|CE[BD]IL(\\s+PENDING)?|DOC(UMENT)?S?(\\s+PENDING)?|PROPOSAL|APPROVALS?(\\s+PENDING)?|NEGOTIATION|APPROVED(\\s+BUT\\s+NOT\\s+DISBU(RS|S)E?D?)?|DISBU(RS|S)E?D?|REJECT(ED)?|FOLLOW[- ]?UP|DROP(PED)?|PENDING|INK\\s*WORLDWIDE)$';
+// Get accurate per-agent lead counts across all leads (bypasses pagination limit — must be registered before /:apiPath/:id)
+router.get('/transfer/lead-counts', async (req, res) => {
+    try {
+        const moduleDef = await ModuleDefinition_1.default.findOne({
+            organizationId: req.organizationId,
+            apiPath: 'leads'
+        });
+        if (!moduleDef) {
+            res.status(404).json({ error: 'Leads module not found.' });
+            return;
+        }
+        const [users, rows] = await Promise.all([
+            User_1.default.find({ organizationId: req.organizationId })
+                .select('_id firstName lastName name email')
+                .lean(),
+            (0, postgres_1.queryPg)(`SELECT
+           LOWER(TRIM(COALESCE(data->>'assignedTo', ''))) AS assigned_to,
+           LOWER(TRIM(COALESCE(data->>'assignedToName', ''))) AS assigned_to_name,
+           COUNT(*)::int AS cnt
+         FROM custom_records
+         WHERE organization_id = $1 AND module_id = $2
+         GROUP BY 1, 2`, [req.organizationId, moduleDef._id])
+        ]);
+        const keyToUserId = new Map();
+        const agentCounts = {};
+        users.forEach((u) => {
+            const uid = String(u._id || u.id);
+            agentCounts[uid] = 0;
+            keyToUserId.set(uid.toLowerCase(), uid);
+            const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim().toLowerCase();
+            if (fullName)
+                keyToUserId.set(fullName, uid);
+            if (u.name)
+                keyToUserId.set(String(u.name).trim().toLowerCase(), uid);
+            if (u.email)
+                keyToUserId.set(String(u.email).trim().toLowerCase(), uid);
+        });
+        let totalLeads = 0;
+        for (const r of rows) {
+            const cnt = Number(r.cnt || 0);
+            totalLeads += cnt;
+            const uid = (r.assigned_to && keyToUserId.get(r.assigned_to)) ||
+                (r.assigned_to_name && keyToUserId.get(r.assigned_to_name));
+            if (uid) {
+                agentCounts[uid] = (agentCounts[uid] || 0) + cnt;
+            }
+        }
+        res.status(200).json({ totalLeads, agentCounts });
+    }
+    catch (error) {
+        console.error('Failed to get lead counts for transfer:', error);
+        res.status(500).json({ error: 'Failed to load lead counts.' });
+    }
+});
+// Transfer leads between agents
+router.post('/transfer/leads', async (req, res) => {
+    try {
+        const { fromAgentId, fromAgentName, fromAgentEmail, toAgentId, toAgentName } = req.body;
+        if (!fromAgentId || !toAgentId || !fromAgentName || !toAgentName) {
+            res.status(400).json({ error: 'fromAgentId, fromAgentName, toAgentId, and toAgentName are required.' });
+            return;
+        }
+        const moduleDef = await ModuleDefinition_1.default.findOne({
+            organizationId: req.organizationId,
+            apiPath: 'leads'
+        });
+        if (!moduleDef) {
+            res.status(404).json({ error: 'Leads module not found.' });
+            return;
+        }
+        const sourceKeys = Array.from(new Set([fromAgentId, fromAgentName, fromAgentEmail]
+            .filter(Boolean)
+            .map((s) => String(s).trim().toLowerCase())
+            .filter(Boolean)));
+        const patchJson = JSON.stringify({
+            assignedTo: toAgentName,
+            assignedToName: toAgentName
+        });
+        const updatedRows = await (0, postgres_1.queryPg)(`UPDATE custom_records
+       SET data = data || $1::jsonb,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE organization_id = $2
+         AND module_id = $3
+         AND (
+           LOWER(TRIM(COALESCE(data->>'assignedTo', ''))) = ANY($4::text[])
+           OR LOWER(TRIM(COALESCE(data->>'assignedToName', ''))) = ANY($4::text[])
+         )
+       RETURNING id`, [patchJson, req.organizationId, moduleDef._id, sourceKeys]);
+        const modifiedCount = updatedRows ? updatedRows.length : 0;
+        // Create Audit Log
+        await AuditLog_1.default.create({
+            organizationId: req.organizationId,
+            userId: String(req.user?.id),
+            action: 'leads.transfer',
+            resource: 'leads',
+            details: {
+                fromAgentId,
+                fromAgentName,
+                toAgentId,
+                toAgentName,
+                modifiedCount
+            }
+        });
+        // Generate Notification for target agent
+        if (modifiedCount > 0 && toAgentId !== 'unassigned') {
+            await (0, notificationHelper_1.createNotification)({
+                organizationId: req.organizationId,
+                recipient: toAgentId || toAgentName,
+                title: 'Leads Transferred to You',
+                message: `${modifiedCount} lead(s) were transferred to you from ${fromAgentName}.`,
+                type: 'info',
+                link: '/modules/leads'
+            });
+        }
+        cache_1.CacheInvalidators.invalidateDashboard(req.organizationId);
+        cache_1.CacheInvalidators.invalidateCampaigns(req.organizationId);
+        cache_1.CacheInvalidators.invalidateMaster(req.organizationId, 'leads');
+        res.status(200).json({ message: 'Leads transferred successfully.', modifiedCount });
+    }
+    catch (error) {
+        console.error('Failed to transfer leads:', error);
+        res.status(500).json({ error: 'Failed to transfer leads.' });
+    }
+});
 // 1. LIST RECORDS FOR A DYNAMIC MODULE
 router.get('/:apiPath', async (req, res) => {
     try {
@@ -3328,130 +3452,6 @@ router.delete('/:apiPath/:id', async (req, res) => {
     }
     catch (error) {
         res.status(500).json({ error: 'Failed to delete record.' });
-    }
-});
-// Get accurate per-agent lead counts across all leads (bypasses pagination limit)
-router.get('/transfer/lead-counts', async (req, res) => {
-    try {
-        const moduleDef = await ModuleDefinition_1.default.findOne({
-            organizationId: req.organizationId,
-            apiPath: 'leads'
-        });
-        if (!moduleDef) {
-            res.status(404).json({ error: 'Leads module not found.' });
-            return;
-        }
-        const [users, rows] = await Promise.all([
-            User_1.default.find({ organizationId: req.organizationId })
-                .select('_id firstName lastName name email')
-                .lean(),
-            (0, postgres_1.queryPg)(`SELECT
-           LOWER(TRIM(COALESCE(data->>'assignedTo', ''))) AS assigned_to,
-           LOWER(TRIM(COALESCE(data->>'assignedToName', ''))) AS assigned_to_name,
-           COUNT(*)::int AS cnt
-         FROM custom_records
-         WHERE organization_id = $1 AND module_id = $2
-         GROUP BY 1, 2`, [req.organizationId, moduleDef._id])
-        ]);
-        const keyToUserId = new Map();
-        const agentCounts = {};
-        users.forEach((u) => {
-            const uid = String(u._id || u.id);
-            agentCounts[uid] = 0;
-            keyToUserId.set(uid.toLowerCase(), uid);
-            const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim().toLowerCase();
-            if (fullName)
-                keyToUserId.set(fullName, uid);
-            if (u.name)
-                keyToUserId.set(String(u.name).trim().toLowerCase(), uid);
-            if (u.email)
-                keyToUserId.set(String(u.email).trim().toLowerCase(), uid);
-        });
-        let totalLeads = 0;
-        for (const r of rows) {
-            const cnt = Number(r.cnt || 0);
-            totalLeads += cnt;
-            const uid = (r.assigned_to && keyToUserId.get(r.assigned_to)) ||
-                (r.assigned_to_name && keyToUserId.get(r.assigned_to_name));
-            if (uid) {
-                agentCounts[uid] = (agentCounts[uid] || 0) + cnt;
-            }
-        }
-        res.status(200).json({ totalLeads, agentCounts });
-    }
-    catch (error) {
-        console.error('Failed to get lead counts for transfer:', error);
-        res.status(500).json({ error: 'Failed to load lead counts.' });
-    }
-});
-// Transfer leads between agents
-router.post('/transfer/leads', async (req, res) => {
-    try {
-        const { fromAgentId, fromAgentName, fromAgentEmail, toAgentId, toAgentName } = req.body;
-        if (!fromAgentId || !toAgentId || !fromAgentName || !toAgentName) {
-            res.status(400).json({ error: 'fromAgentId, fromAgentName, toAgentId, and toAgentName are required.' });
-            return;
-        }
-        const moduleDef = await ModuleDefinition_1.default.findOne({
-            organizationId: req.organizationId,
-            apiPath: 'leads'
-        });
-        if (!moduleDef) {
-            res.status(404).json({ error: 'Leads module not found.' });
-            return;
-        }
-        const sourceKeys = Array.from(new Set([fromAgentId, fromAgentName, fromAgentEmail]
-            .filter(Boolean)
-            .map((s) => String(s).trim().toLowerCase())
-            .filter(Boolean)));
-        const patchJson = JSON.stringify({
-            assignedTo: toAgentName,
-            assignedToName: toAgentName
-        });
-        const updatedRows = await (0, postgres_1.queryPg)(`UPDATE custom_records
-       SET data = data || $1::jsonb,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE organization_id = $2
-         AND module_id = $3
-         AND (
-           LOWER(TRIM(COALESCE(data->>'assignedTo', ''))) = ANY($4::text[])
-           OR LOWER(TRIM(COALESCE(data->>'assignedToName', ''))) = ANY($4::text[])
-         )
-       RETURNING id`, [patchJson, req.organizationId, moduleDef._id, sourceKeys]);
-        const modifiedCount = updatedRows ? updatedRows.length : 0;
-        // Create Audit Log
-        await AuditLog_1.default.create({
-            organizationId: req.organizationId,
-            userId: String(req.user?.id),
-            action: 'leads.transfer',
-            resource: 'leads',
-            details: {
-                fromAgentId,
-                fromAgentName,
-                toAgentId,
-                toAgentName,
-                modifiedCount
-            }
-        });
-        // Generate Notification for target agent
-        if (modifiedCount > 0 && toAgentId !== 'unassigned') {
-            await (0, notificationHelper_1.createNotification)({
-                organizationId: req.organizationId,
-                recipient: toAgentId || toAgentName,
-                title: 'Leads Transferred to You',
-                message: `${modifiedCount} lead(s) were transferred to you from ${fromAgentName}.`,
-                type: 'info',
-                link: '/modules/leads'
-            });
-        }
-        cache_1.CacheInvalidators.invalidateDashboard(req.organizationId);
-        cache_1.CacheInvalidators.invalidateCampaigns(req.organizationId);
-        cache_1.CacheInvalidators.invalidateMaster(req.organizationId, 'leads');
-        res.status(200).json({ message: 'Leads transferred successfully.', modifiedCount });
-    }
-    catch (error) {
-        console.error('Failed to transfer leads:', error);
-        res.status(500).json({ error: 'Failed to transfer leads.' });
     }
 });
 // GET record activity history
