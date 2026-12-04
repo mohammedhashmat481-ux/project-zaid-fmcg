@@ -11,6 +11,13 @@ import { exportLeadReportXLSX } from '../utils/exportLeadReportXLSX';
 import { formatDate } from '../utils/dateFormatter';
 import { getStatusTokens } from '../utils/statusTokenMapper';
 
+interface AssignedCampaignUser {
+  userId: string;
+  name: string;
+  isSelf: boolean;
+  count?: number;
+}
+
 interface CampaignStats {
   campaignName: string;
   totalAssigned: number;
@@ -18,6 +25,9 @@ interface CampaignStats {
   yetToDial: number;
   createdAt: string;
   dailyTarget: number;
+  isMine?: boolean;
+  hasSubordinates?: boolean;
+  assignedToUsers?: AssignedCampaignUser[];
 }
 
 interface LeadRecord {
@@ -421,8 +431,9 @@ export default function MyCampaign() {
     yetToDial: 0
   });
 
-  // Campaign list pagination (10 campaigns per page)
+  // Campaign list pagination (10 campaigns per page) & ownership filter
   const [campaignPage, setCampaignPage] = useState<number>(1);
+  const [ownerFilter, setOwnerFilter] = useState<'all' | 'mine' | 'team'>('all');
   const CAMPAIGNS_PER_PAGE = 10;
 
   // In-memory cache for instant page flipping & background prefetching
@@ -1320,11 +1331,16 @@ export default function MyCampaign() {
         // CAMPAIGNS CARDS VIEW
         (() => {
           const safeCampaigns = (Array.isArray(campaigns) ? campaigns : []).filter(c => (c.totalAssigned || 0) > 0);
-          const filteredCampaigns = safeCampaigns.filter(c => 
-            c && c.campaignName && typeof c.campaignName === 'string'
+          const hasTeamCampaigns = safeCampaigns.some(c => c.hasSubordinates);
+          const filteredCampaigns = safeCampaigns.filter(c => {
+            const matchesSearch = c && c.campaignName && typeof c.campaignName === 'string'
               ? c.campaignName.toLowerCase().includes(searchQuery.trim().toLowerCase())
-              : false
-          );
+              : false;
+            if (!matchesSearch) return false;
+            if (ownerFilter === 'mine') return !!c.isMine;
+            if (ownerFilter === 'team') return (c.assignedToUsers || []).some(u => !u.isSelf);
+            return true;
+          });
           const totalCampaignPages = Math.ceil(filteredCampaigns.length / CAMPAIGNS_PER_PAGE) || 1;
           const safeCampaignPage = Math.min(Math.max(1, campaignPage), totalCampaignPages);
           const paginatedCampaigns = filteredCampaigns.slice((safeCampaignPage - 1) * CAMPAIGNS_PER_PAGE, safeCampaignPage * CAMPAIGNS_PER_PAGE);
@@ -1395,7 +1411,44 @@ export default function MyCampaign() {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-3 flex-wrap">
+                    {hasTeamCampaigns && (
+                      <div className="inline-flex p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700">
+                        <button
+                          type="button"
+                          onClick={() => { setOwnerFilter('all'); setCampaignPage(1); }}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer ${
+                            ownerFilter === 'all'
+                              ? 'bg-white dark:bg-slate-700 text-indigo-700 dark:text-indigo-300 shadow-2xs'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          All (Team + Mine)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setOwnerFilter('mine'); setCampaignPage(1); }}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer ${
+                            ownerFilter === 'mine'
+                              ? 'bg-white dark:bg-slate-700 text-emerald-700 dark:text-emerald-300 shadow-2xs'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          Mine
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setOwnerFilter('team'); setCampaignPage(1); }}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer ${
+                            ownerFilter === 'team'
+                              ? 'bg-white dark:bg-slate-700 text-sky-700 dark:text-sky-300 shadow-2xs'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          Team Only
+                        </button>
+                      </div>
+                    )}
                     <div className="text-[11.5px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                       <span>Showing</span>
                       <span className="font-bold text-slate-800 dark:text-slate-200">{filteredCampaigns.length}</span>
@@ -1457,6 +1510,27 @@ export default function MyCampaign() {
                               <h3 className="text-base font-bold text-slate-900 dark:text-white capitalize truncate group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
                                 {campaign.campaignName}
                               </h3>
+                              {/* Clear Ownership / Assignee Badges for Reporting Managers & Users */}
+                              {(campaign.isMine || (campaign.assignedToUsers && campaign.assignedToUsers.length > 0)) && (
+                                <div className="flex items-center gap-1.5 flex-wrap mt-2">
+                                  {campaign.isMine && (
+                                    <span className="inline-flex items-center gap-1 text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 rounded-full">
+                                      <Icons.UserCheck className="w-2.5 h-2.5" />
+                                      Mine
+                                    </span>
+                                  )}
+                                  {campaign.assignedToUsers?.filter((u) => !u.isSelf).map((u) => (
+                                    <span
+                                      key={u.userId}
+                                      className="inline-flex items-center gap-1 text-[10px] font-bold text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 px-2 py-0.5 rounded-full"
+                                      title={`Assigned to ${u.name}${u.count ? ` (${u.count} leads)` : ''}`}
+                                    >
+                                      <Icons.User className="w-2.5 h-2.5" />
+                                      Assigned: {u.name}{u.count ? ` (${u.count})` : ''}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </div>
 
                             <div className="text-right flex-shrink-0">
@@ -2604,8 +2678,8 @@ export default function MyCampaign() {
 
                             {/* Card Footer: Action Toolbar matching Image 4 */}
                             <div className="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-1.5">
-                              {/* Left: Dynamic Status Pill Badge Button matching Image 4 */}
-                              <div className="flex items-center gap-1.5">
+                              {/* Left: Dynamic Status Pill Badge Button + Assignee Badge */}
+                              <div className="flex items-center gap-1.5 flex-wrap">
                                 <button
                                   type="button"
                                   onClick={() => handleStatusSelect(lead, currentStatus)}
@@ -2616,6 +2690,29 @@ export default function MyCampaign() {
                                   <span>{currentStatus}</span>
                                   {isStatusTrigger(currentStatus) && <Icons.ExternalLink className="w-2.5 h-2.5 opacity-80 ml-0.5" />}
                                 </button>
+                                {(() => {
+                                  const rawAssignee = lead.data?.assignedToName || resolveUserDisplayName(lead.data?.assignedTo || lead.data?.telecaller) || '';
+                                  const myFullName = `${user?.firstName || ''} ${user?.lastName || ''}`.trim().toLowerCase();
+                                  const assigneeLower = String(lead.data?.assignedTo || lead.data?.telecaller || rawAssignee || '').trim().toLowerCase();
+                                  const isMineLead = !!user && (
+                                    assigneeLower === String(user.id || '').toLowerCase() ||
+                                    assigneeLower === String(user.email || '').toLowerCase() ||
+                                    (myFullName && assigneeLower === myFullName) ||
+                                    (myFullName && rawAssignee.toLowerCase() === myFullName)
+                                  );
+                                  if (!rawAssignee && !isMineLead) return null;
+                                  return isMineLead ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-extrabold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800">
+                                      <Icons.UserCheck className="w-3 h-3" />
+                                      Mine
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800">
+                                      <Icons.User className="w-3 h-3" />
+                                      Assigned: {rawAssignee}
+                                    </span>
+                                  );
+                                })()}
                               </div>
 
                               {/* Right: Actions matching target UI */}

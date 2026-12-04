@@ -63,6 +63,52 @@ const parseUserAgent = (userAgentString: string = '') => {
   return { browser, os };
 };
 
+const LOGIN_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // 1 month (30 days)
+
+// Record login history entry with location and retain 1 month (30 days) of history
+const recordLoginHistoryEntry = async (
+  user: any,
+  opts: { latitude?: number; longitude?: number; browser: string; os: string; ip: string }
+) => {
+  const { latitude, longitude, browser, os, ip } = opts;
+  const isLocationSkipped = !!(user.skipLocation || user.locationVerificationSkipped);
+
+  let curAddr = user.currentLocation?.address;
+  if (typeof latitude === 'number' && typeof longitude === 'number') {
+    if (!curAddr || user.currentLocation?.latitude !== latitude || user.currentLocation?.longitude !== longitude) {
+      curAddr = await reverseGeocode(latitude, longitude);
+    }
+    user.currentLocation = {
+      latitude,
+      longitude,
+      address: curAddr,
+      lastUpdated: new Date()
+    };
+  }
+
+  const activeLocData = isLocationSkipped
+    ? user.currentLocation
+    : (user.registeredLocation || user.registrationLocation || user.currentLocation);
+
+  const history = Array.isArray(user.loginHistory) ? user.loginHistory : [];
+  history.unshift({
+    loginAt: new Date(),
+    ip,
+    browser,
+    os,
+    latitude: activeLocData?.latitude ?? (typeof latitude === 'number' ? latitude : undefined),
+    longitude: activeLocData?.longitude ?? (typeof longitude === 'number' ? longitude : undefined),
+    address: activeLocData?.address || curAddr,
+    locationVerificationSkipped: isLocationSkipped
+  });
+
+  const cutoff = Date.now() - LOGIN_HISTORY_RETENTION_MS;
+  user.loginHistory = history.filter((entry: any) => {
+    const t = entry?.loginAt ? new Date(entry.loginAt).getTime() : 0;
+    return t >= cutoff;
+  });
+};
+
 // 1. Register User
 router.post('/register', async (req: Request, res: Response): Promise<void> => {
   try {
@@ -369,36 +415,8 @@ router.post('/login', async (req: Request, res: Response): Promise<void> => {
     user.activeDevices.push({ deviceId, browser, os, ip, lastActive: new Date() });
     if (user.activeDevices.length > 5) user.activeDevices.shift();
 
-    // Record complete login history entry with timestamp, IP, browser, OS, and location address
-    user.loginHistory = user.loginHistory || [];
-    let curAddr = user.currentLocation?.address;
-    if (!curAddr && typeof latitude === 'number' && typeof longitude === 'number') {
-      curAddr = await reverseGeocode(latitude, longitude);
-      user.currentLocation = {
-        latitude,
-        longitude,
-        address: curAddr,
-        lastUpdated: new Date()
-      };
-    }
-
-    const activeLocData = isLocationSkipped 
-      ? user.currentLocation 
-      : (user.registeredLocation || user.registrationLocation || user.currentLocation);
-
-    user.loginHistory.unshift({
-      loginAt: new Date(),
-      ip,
-      browser,
-      os,
-      latitude: activeLocData?.latitude || (typeof latitude === 'number' ? latitude : undefined),
-      longitude: activeLocData?.longitude || (typeof longitude === 'number' ? longitude : undefined),
-      address: activeLocData?.address || curAddr,
-      locationVerificationSkipped: isLocationSkipped
-    });
-    if (user.loginHistory.length > 50) {
-      user.loginHistory = user.loginHistory.slice(0, 50);
-    }
+    // Record complete login history entry with timestamp, IP, browser, OS, and location address (1-month retention)
+    await recordLoginHistoryEntry(user, { latitude, longitude, browser, os, ip });
 
     await user.save();
 
@@ -905,6 +923,13 @@ router.post('/face/verify', async (req: Request, res: Response): Promise<void> =
     user.activeDevices.push({ deviceId, browser, os, ip, lastActive: new Date() });
     if (user.activeDevices.length > 5) user.activeDevices.shift();
     user.failedLoginAttempts = 0; // clear any previous failure count
+    await recordLoginHistoryEntry(user, {
+      latitude: typeof req.body.latitude === 'number' ? req.body.latitude : undefined,
+      longitude: typeof req.body.longitude === 'number' ? req.body.longitude : undefined,
+      browser,
+      os,
+      ip
+    });
     await user.save();
 
     console.log(`[AUTH] Successful face verification login for ${user.email} at ${new Date().toISOString()}`);
@@ -977,6 +1002,13 @@ router.post('/face/password-fallback', async (req: Request, res: Response): Prom
     user.activeDevices.push({ deviceId, browser, os, ip, lastActive: new Date() });
     if (user.activeDevices.length > 5) user.activeDevices.shift();
     user.failedLoginAttempts = 0;
+    await recordLoginHistoryEntry(user, {
+      latitude: typeof req.body.latitude === 'number' ? req.body.latitude : undefined,
+      longitude: typeof req.body.longitude === 'number' ? req.body.longitude : undefined,
+      browser,
+      os,
+      ip
+    });
     await user.save();
 
     const org = await Organization.findById(user.organizationId);

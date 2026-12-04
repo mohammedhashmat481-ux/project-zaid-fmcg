@@ -236,13 +236,12 @@ export default function CampaignReportPage({ initialPeriod = 'daily' }: Campaign
 
   // Fast React Query with client & server cache (60s staleTime)
   const { data: matrixResponse, isLoading: loading, refetch: refetchMatrixReport } = useQuery({
-    queryKey: ['campaign-matrix-report', period, selectedMetric, selectedCampaign, fromDate, toDate, selectedMonth, selectedYear, selectedUser, selectedRole],
+    queryKey: ['campaign-matrix-report', period, selectedCampaign, fromDate, toDate, selectedMonth, selectedYear, selectedUser, selectedRole],
     queryFn: async () => {
-      const metricParam = activeCardConfig.metricParam;
       const res = await api.get('/reports/campaign-matrix', {
         params: {
           period,
-          metric: metricParam,
+          metric: 'callsMade',
           campaignName: selectedCampaign,
           date: fromDate,
           fromDate,
@@ -272,13 +271,13 @@ export default function CampaignReportPage({ initialPeriod = 'daily' }: Campaign
   }, [matrixResponse]);
 
   const matrixData: CampaignMatrixData = useMemo(() => {
-    return matrixResponse?.matrix || {
+    return matrixResponse?.matrices?.[activeCardConfig.metricParam] || matrixResponse?.matrix || {
       columns: [],
       rows: [],
       totals: {},
       grandTotal: 0
     };
-  }, [matrixResponse]);
+  }, [matrixResponse, activeCardConfig.metricParam]);
 
   const campaignsList: string[] = useMemo(() => {
     return matrixResponse?.campaignsList || [];
@@ -305,7 +304,8 @@ export default function CampaignReportPage({ initialPeriod = 'daily' }: Campaign
   // Handle Pill Download on any card
   const handlePillDownload = (e: React.MouseEvent, card: KPICardConfig) => {
     e.stopPropagation(); // Don't trigger card selection change
-    exportCampaignKPIDataset(card.pillKey, summary, matrixData, selectedCampaign, period);
+    const cardMatrix = matrixResponse?.matrices?.[card.metricParam] || matrixData;
+    exportCampaignKPIDataset(card.pillKey, summary, cardMatrix, selectedCampaign, period);
     showToast(`Downloaded ${card.label} dataset.`, 'success');
   };
 

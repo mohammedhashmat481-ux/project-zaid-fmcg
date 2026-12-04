@@ -45,6 +45,9 @@ interface AuthState {
   canAccessModule: (moduleName: string, action?: 'create' | 'read' | 'update' | 'delete') => boolean;
 }
 
+export const INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000;
+export const LAST_ACTIVITY_KEY = 'lastActivityAt';
+
 export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   role: null,
@@ -59,6 +62,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
     localStorage.setItem('tenantId', user.organizationId);
     localStorage.setItem('user', JSON.stringify(user));
+    localStorage.setItem(LAST_ACTIVITY_KEY, String(Date.now()));
     set({ user, token, isAuthenticated: true, isInitializing: false });
     // Fetch full role details in background
     get().fetchProfile();
@@ -111,6 +115,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       localStorage.removeItem('refreshToken');
       localStorage.removeItem('user');
       localStorage.removeItem('role');
+      localStorage.removeItem(LAST_ACTIVITY_KEY);
       localStorage.removeItem('INKCRM_QUERY_OFFLINE_CACHE');
       import('../services/queryClient').then((m) => m.clearPersistedQueryCache()).catch(() => {});
       set({ user: null, role: null, token: null, isAuthenticated: false });
@@ -124,6 +129,19 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const roleStr = localStorage.getItem('role');
 
     if (token && tenantId && userStr) {
+      const lastActivity = Number(localStorage.getItem(LAST_ACTIVITY_KEY) || 0);
+      if (lastActivity && Date.now() - lastActivity >= INACTIVITY_TIMEOUT_MS) {
+        localStorage.removeItem('token');
+        localStorage.removeItem('refreshToken');
+        localStorage.removeItem('user');
+        localStorage.removeItem('role');
+        localStorage.removeItem(LAST_ACTIVITY_KEY);
+        set({ user: null, role: null, token: null, isAuthenticated: false, isInitializing: false });
+        return;
+      }
+      if (!lastActivity) {
+        localStorage.setItem(LAST_ACTIVITY_KEY, String(Date.now()));
+      }
       try {
         const user = JSON.parse(userStr);
         const role = roleStr ? JSON.parse(roleStr) : null;

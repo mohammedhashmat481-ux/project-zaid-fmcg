@@ -235,6 +235,31 @@
   background: rgba(148, 163, 184, 0.6);
 }
 
+/* Highlighted All-Around Scrollbar (Users Management Table) */
+.highlighted-scrollbar {
+  scrollbar-width: auto;
+  scrollbar-color: #4f46e5 #e2e8f0;
+}
+.highlighted-scrollbar::-webkit-scrollbar {
+  width: 11px;
+  height: 11px;
+}
+.highlighted-scrollbar::-webkit-scrollbar-track {
+  background: #f1f5f9;
+  border-radius: 9999px;
+}
+.highlighted-scrollbar::-webkit-scrollbar-thumb {
+  background: linear-gradient(135deg, #6366f1, #3b82f6);
+  border-radius: 9999px;
+  border: 2px solid #f1f5f9;
+}
+.highlighted-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(135deg, #4f46e5, #2563eb);
+}
+.highlighted-scrollbar::-webkit-scrollbar-corner {
+  background: #f1f5f9;
+}
+
 @keyframes shimmer {
   0% { transform: translateX(-100%); }
   100% { transform: translateX(100%); }

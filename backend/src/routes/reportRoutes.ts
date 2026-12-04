@@ -67,7 +67,7 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
 
     const cacheKey = CacheKeys.campaignMatrix(
       orgId!,
-      `${period}:${metric}:${campaignName}:${month}:${year}:${startRangeStr}:${endRangeStr}:${userId}:${roleId}`
+      `${period}:${campaignName}:${month}:${year}:${startRangeStr}:${endRangeStr}:${userId}:${roleId}`
     );
     const cached = serverCache.get(cacheKey);
     if (cached) {
@@ -352,11 +352,11 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
 
     if (isFilteredByUserOrRole) {
       filteredLeads = filteredLeads.filter(l => {
-        const caller = resolveCallerName(l, String(metric));
+        const caller = resolveCallerName(l, 'callsMade');
         return caller && targetUserNames.has(caller);
       });
       filteredAssignments = filteredAssignments.filter(a => {
-        const caller = resolveCallerName(a, String(metric));
+        const caller = resolveCallerName(a, 'callsMade');
         return caller && targetUserNames.has(caller);
       });
     }
@@ -367,13 +367,13 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
     } else {
       callerNames = [...orderedCallersList];
       filteredLeads.forEach((l: any) => {
-        const caller = resolveCallerName(l, String(metric));
+        const caller = resolveCallerName(l, 'callsMade');
         if (caller && !callerNames.includes(caller)) {
           callerNames.push(caller);
         }
       });
       filteredAssignments.forEach((a: any) => {
-        const caller = resolveCallerName(a, String(metric));
+        const caller = resolveCallerName(a, 'callsMade');
         if (caller && !callerNames.includes(caller)) {
           callerNames.push(caller);
         }
@@ -470,7 +470,7 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
       if (m === 'callsMade') return isLeadDialed(l);
       if (m === 'leadsCalled') return isLeadDialed(l);
       if (m === 'hotLeads') return st.includes('hot') || cat.includes('hot');
-      if (m === 'logins') return st.includes('login') || st.includes('document') || st.includes('cebil') || st.includes('approval pending') || !!d.loginDate || !!d.loginAmount;
+      if (m === 'logins') return st.trim() === 'given login';
       if (m === 'approved') return (st.includes('approv') && !st.includes('pending')) || st.includes('approved but not disbuse') || st === 'approved';
       if (m === 'disbursed') return st.includes('disbus') || st.includes('disburs') || st.includes('closed won');
       if (m === 'yetToCall') return !isLeadDialed(l);
@@ -519,186 +519,149 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
       columns = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     }
 
-    // 5. Pre-bucket leads by canonical caller so EACH lead belongs to EXACTLY ONE caller
-    const callerLeadsMap = new Map<string, any[]>();
-    const callerAssignsMap = new Map<string, any[]>();
-    callerNames.forEach(c => {
-      callerLeadsMap.set(c, []);
-      callerAssignsMap.set(c, []);
-    });
+    // 5 & 6. Helper to build caller matrix for any metric using consistent caller bucketing
+    const buildMatrixForMetric = (metricKey: string, targetAchievementOverride?: number) => {
+      const callerLeadsMap = new Map<string, any[]>();
+      const callerAssignsMap = new Map<string, any[]>();
+      callerNames.forEach(c => {
+        callerLeadsMap.set(c, []);
+        callerAssignsMap.set(c, []);
+      });
 
-    filteredLeads.forEach(l => {
-      const caller = resolveCallerName(l, String(metric));
-      if (caller && callerLeadsMap.has(caller)) {
-        callerLeadsMap.get(caller)!.push(l);
-      }
-    });
+      filteredLeads.forEach(l => {
+        const caller = resolveCallerName(l, metricKey);
+        if (caller && callerLeadsMap.has(caller)) {
+          callerLeadsMap.get(caller)!.push(l);
+        }
+      });
 
-    filteredAssignments.forEach(a => {
-      const caller = resolveCallerName(a, String(metric));
-      if (caller && callerAssignsMap.has(caller)) {
-        callerAssignsMap.get(caller)!.push(a);
-      }
-    });
+      filteredAssignments.forEach(a => {
+        const caller = resolveCallerName(a, metricKey);
+        if (caller && callerAssignsMap.has(caller)) {
+          callerAssignsMap.get(caller)!.push(a);
+        }
+      });
 
-    // 6. Generate caller matrix rows for selected metric
-    const rows = callerNames.map(callerName => {
-      const userLeads = callerLeadsMap.get(callerName) || [];
-      const userAssigns = callerAssignsMap.get(callerName) || [];
-      const userDialed = userLeads.filter(isLeadDialed);
+      const rows = callerNames.map(callerName => {
+        const userLeads = callerLeadsMap.get(callerName) || [];
+        const userAssigns = callerAssignsMap.get(callerName) || [];
+        const userDialed = userLeads.filter(isLeadDialed);
 
-      const relevantLeads = userLeads.filter(l => isLeadMetricMatch(l, String(metric)));
+        const relevantLeads = userLeads.filter(l => isLeadMetricMatch(l, metricKey));
 
-      // Bucket relevant leads by interval
-      const leadsByHour: Record<string, any[]> = {};
-      const leadsByRangeDay: Record<string, any[]> = {};
-      const leadsByDay: Record<number, any[]> = {};
-      const leadsByMonth: Record<number, any[]> = {};
+        // Bucket relevant leads by interval
+        const leadsByHour: Record<string, any[]> = {};
+        const leadsByRangeDay: Record<string, any[]> = {};
+        const leadsByDay: Record<number, any[]> = {};
+        const leadsByMonth: Record<number, any[]> = {};
 
-      HOURLY_COLUMNS.forEach(col => { leadsByHour[col] = []; });
-      rangeDays.forEach(d => { leadsByRangeDay[d.label] = []; });
+        HOURLY_COLUMNS.forEach(col => { leadsByHour[col] = []; });
+        rangeDays.forEach(d => { leadsByRangeDay[d.label] = []; });
 
-      relevantLeads.forEach(l => {
-        const parts = getEventDateParts(l, String(metric));
-        if (parts) {
-          if (isSingleDay) {
-            // Strictly single date for daily
-            if (parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay) {
-              let colName = '09:00 AM';
-              if (parts.hour <= 9) colName = '09:00 AM';
-              else if (parts.hour === 10) colName = '10:00 AM';
-              else if (parts.hour === 11) colName = '11:00 AM';
-              else if (parts.hour === 12) colName = '12:00 PM';
-              else if (parts.hour === 13) colName = '01:00 PM';
-              else if (parts.hour === 14) colName = '02:00 PM';
-              else if (parts.hour === 15) colName = '03:00 PM';
-              else if (parts.hour === 16) colName = '04:00 PM';
-              else if (parts.hour === 17) colName = '05:00 PM';
-              else if (parts.hour === 18) colName = '06:00 PM';
-              else if (parts.hour === 19) colName = '07:00 PM';
-              else colName = '08:00 PM';
+        relevantLeads.forEach(l => {
+          const parts = getEventDateParts(l, metricKey);
+          if (parts) {
+            if (isSingleDay) {
+              if (parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay) {
+                let colName = '09:00 AM';
+                if (parts.hour <= 9) colName = '09:00 AM';
+                else if (parts.hour === 10) colName = '10:00 AM';
+                else if (parts.hour === 11) colName = '11:00 AM';
+                else if (parts.hour === 12) colName = '12:00 PM';
+                else if (parts.hour === 13) colName = '01:00 PM';
+                else if (parts.hour === 14) colName = '02:00 PM';
+                else if (parts.hour === 15) colName = '03:00 PM';
+                else if (parts.hour === 16) colName = '04:00 PM';
+                else if (parts.hour === 17) colName = '05:00 PM';
+                else if (parts.hour === 18) colName = '06:00 PM';
+                else if (parts.hour === 19) colName = '07:00 PM';
+                else colName = '08:00 PM';
 
-              leadsByHour[colName].push(l);
-            }
-          } else {
-            // Multi-day date range
-            if (parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr) {
-              const matchedDay = rangeDays.find(rd => rd.dateStr === parts.dateStr);
-              if (matchedDay && leadsByRangeDay[matchedDay.label]) {
-                leadsByRangeDay[matchedDay.label].push(l);
+                leadsByHour[colName].push(l);
+              }
+            } else {
+              if (parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr) {
+                const matchedDay = rangeDays.find(rd => rd.dateStr === parts.dateStr);
+                if (matchedDay && leadsByRangeDay[matchedDay.label]) {
+                  leadsByRangeDay[matchedDay.label].push(l);
+                }
               }
             }
-          }
 
-          const monthMatch = isAllMonths || parts.month === targetMonthIndex;
-          const yearMatch = isAllYears || parts.year === targetYear;
+            const monthMatch = isAllMonths || parts.month === targetMonthIndex;
+            const yearMatch = isAllYears || parts.year === targetYear;
 
-          if (monthMatch && yearMatch) {
-            if (!leadsByDay[parts.day]) leadsByDay[parts.day] = [];
-            leadsByDay[parts.day].push(l);
-          }
-          if (yearMatch) {
-            if (!leadsByMonth[parts.month]) leadsByMonth[parts.month] = [];
-            leadsByMonth[parts.month].push(l);
-          }
-        }
-      });
-
-      const rowData: Record<string, number> = {};
-      let rowTotal = 0;
-
-      columns.forEach((col, cIdx) => {
-        let val = 0;
-
-        if (period === 'daily') {
-          if (isSingleDay) {
-            const hourLeads = leadsByHour[col] || [];
-            if (metric === 'callsMade' || metric === 'leadsCalled') {
-              val = hourLeads.length;
-            } else if (metric === 'targetAchievement' || metric === 'progressPct') {
-              val = userLeads.length > 0 ? Math.round((userDialed.length / userLeads.length) * 100) : 0;
-            } else if (metric === 'yetToCall') {
-              val = hourLeads.filter(l => !isLeadDialed(l)).length;
-            } else if (metric === 'campaignsAssigned') {
-              val = userAssigns.length > 0 ? 1 : 0;
-            } else {
-              val = hourLeads.length;
+            if (monthMatch && yearMatch) {
+              if (!leadsByDay[parts.day]) leadsByDay[parts.day] = [];
+              leadsByDay[parts.day].push(l);
             }
+            if (yearMatch) {
+              if (!leadsByMonth[parts.month]) leadsByMonth[parts.month] = [];
+              leadsByMonth[parts.month].push(l);
+            }
+          }
+        });
+
+        const rowData: Record<string, number> = {};
+        let rowTotal = 0;
+
+        columns.forEach((col, cIdx) => {
+          let val = 0;
+          let intervalLeads: any[] = [];
+
+          if (period === 'daily') {
+            intervalLeads = isSingleDay ? (leadsByHour[col] || []) : (leadsByRangeDay[col] || []);
+          } else if (period === 'monthly') {
+            intervalLeads = leadsByDay[cIdx + 1] || [];
           } else {
-            const dayLeads = leadsByRangeDay[col] || [];
-            if (metric === 'callsMade' || metric === 'leadsCalled') {
-              val = dayLeads.length;
-            } else if (metric === 'targetAchievement' || metric === 'progressPct') {
-              val = userLeads.length > 0 ? Math.round((userDialed.length / userLeads.length) * 100) : 0;
-            } else if (metric === 'yetToCall') {
-              val = dayLeads.filter(l => !isLeadDialed(l)).length;
-            } else if (metric === 'campaignsAssigned') {
-              val = userAssigns.length > 0 ? 1 : 0;
-            } else {
-              val = dayLeads.length;
-            }
+            intervalLeads = leadsByMonth[cIdx] || [];
           }
-        } else if (period === 'monthly') {
-          const dayNum = cIdx + 1; // 1 to 31
-          const dayLeads = leadsByDay[dayNum] || [];
 
-          if (metric === 'callsMade' || metric === 'leadsCalled') {
-            val = dayLeads.length;
-          } else if (metric === 'targetAchievement' || metric === 'progressPct') {
+          if (metricKey === 'targetAchievement' || metricKey === 'progressPct') {
             val = userLeads.length > 0 ? Math.round((userDialed.length / userLeads.length) * 100) : 0;
-          } else if (metric === 'yetToCall') {
-            val = dayLeads.filter(l => !isLeadDialed(l)).length;
-          } else if (metric === 'campaignsAssigned') {
+          } else if (metricKey === 'yetToCall') {
+            val = intervalLeads.filter(l => !isLeadDialed(l)).length;
+          } else if (metricKey === 'campaignsAssigned') {
             val = userAssigns.length > 0 ? 1 : 0;
           } else {
-            val = dayLeads.length;
+            val = intervalLeads.length;
           }
+
+          rowData[col] = val;
+          if (metricKey !== 'targetAchievement' && metricKey !== 'progressPct') {
+            rowTotal += val;
+          }
+        });
+
+        if (metricKey === 'targetAchievement' || metricKey === 'progressPct') {
+          rowTotal = userLeads.length > 0 ? Math.round((userDialed.length / userLeads.length) * 100) : 0;
+        }
+
+        return {
+          callerName,
+          data: rowData,
+          total: rowTotal
+        };
+      });
+
+      const totals: Record<string, number> = {};
+      let grandTotal = 0;
+      columns.forEach(col => {
+        const sum = rows.reduce((acc, r) => acc + (r.data[col] || 0), 0);
+        if (metricKey === 'targetAchievement' || metricKey === 'progressPct') {
+          totals[col] = rows.length > 0 ? Math.round(sum / rows.length) : 0;
         } else {
-          // Annually
-          const monthLeads = leadsByMonth[cIdx] || [];
-
-          if (metric === 'callsMade' || metric === 'leadsCalled') {
-            val = monthLeads.length;
-          } else if (metric === 'targetAchievement' || metric === 'progressPct') {
-            val = userLeads.length > 0 ? Math.round((userDialed.length / userLeads.length) * 100) : 0;
-          } else if (metric === 'yetToCall') {
-            val = monthLeads.filter(l => !isLeadDialed(l)).length;
-          } else if (metric === 'campaignsAssigned') {
-            val = userAssigns.length > 0 ? 1 : 0;
-          } else {
-            val = monthLeads.length;
-          }
-        }
-
-        rowData[col] = val;
-        if (metric !== 'targetAchievement' && metric !== 'progressPct') {
-          rowTotal += val;
+          totals[col] = sum;
+          grandTotal += sum;
         }
       });
 
-      if (metric === 'targetAchievement' || metric === 'progressPct') {
-        rowTotal = userLeads.length > 0 ? Math.round((userDialed.length / userLeads.length) * 100) : 0;
+      if ((metricKey === 'targetAchievement' || metricKey === 'progressPct') && targetAchievementOverride !== undefined) {
+        grandTotal = targetAchievementOverride;
       }
 
-      return {
-        callerName,
-        data: rowData,
-        total: rowTotal
-      };
-    });
-
-    // 7. Calculate Column Totals and Grand Total across callers
-    const totals: Record<string, number> = {};
-    let grandTotal = 0;
-    columns.forEach(col => {
-      const sum = rows.reduce((acc, r) => acc + (r.data[col] || 0), 0);
-      if (metric === 'targetAchievement' || metric === 'progressPct') {
-        totals[col] = rows.length > 0 ? Math.round(sum / rows.length) : 0;
-      } else {
-        totals[col] = sum;
-        grandTotal += sum;
-      }
-    });
+      return { columns, rows, totals, grandTotal };
+    };
 
     // 8. Compute KPI Hero Summary cards strictly scoped to the active period
     const isLeadInPeriod = (l: any, mKey: string): boolean => {
@@ -738,8 +701,15 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
       ? Math.min(100, Math.round((periodDisbursed / targetBenchmark) * 100))
       : (totalLeadsAssignedCount > 0 ? Math.min(100, Math.round((periodDialedLeads.length / totalLeadsAssignedCount) * 100)) : 0);
 
-    if (metric === 'targetAchievement' || metric === 'progressPct') {
-      grandTotal = targetAchievementValue;
+    const metricKeys = ['callsMade', 'hotLeads', 'logins', 'approved', 'disbursed', 'targetAchievement'];
+    const requestedMetric = String(metric);
+    if (!metricKeys.includes(requestedMetric)) {
+      metricKeys.push(requestedMetric);
+    }
+
+    const matrices: Record<string, any> = {};
+    for (const mKey of metricKeys) {
+      matrices[mKey] = buildMatrixForMetric(mKey, targetAchievementValue);
     }
 
     const responsePayload = {
@@ -759,12 +729,8 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
         yetToCall: Math.max(0, totalLeadsAssignedCount - periodDialedLeads.length),
         progressPct: targetAchievementValue
       },
-      matrix: {
-        columns,
-        rows,
-        totals,
-        grandTotal
-      },
+      matrix: matrices[requestedMetric],
+      matrices,
       campaignsList: registeredCampaignNames
     };
 

@@ -24,7 +24,8 @@ export default function LeadTransfer() {
   const { branding } = useThemeStore();
   const { showToast, showAlertModal, showConfirm } = useToastStore();
   const [users, setUsers] = useState<User[]>([]);
-  const [leads, setLeads] = useState<Lead[]>([]);
+  const [agentCounts, setAgentCounts] = useState<Record<string, number>>({});
+  const [totalLeads, setTotalLeads] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDestinations, setSelectedDestinations] = useState<Record<string, string>>({});
@@ -38,23 +39,23 @@ export default function LeadTransfer() {
   const fetchData = async () => {
     try {
       setLoading(true);
-      const usersRes = await api.get('/auth/users?purpose=dropdown');
-      setUsers(usersRes.data);
-      const leadsRes = await api.get('/records/leads?limit=10000');
-      setLeads(leadsRes.data.records || leadsRes.data || []);
+      const [usersRes, countsRes] = await Promise.all([
+        api.get('/auth/users?purpose=dropdown'),
+        api.get('/records/transfer/lead-counts')
+      ]);
+      setUsers(usersRes.data || []);
+      setAgentCounts(countsRes.data?.agentCounts || {});
+      setTotalLeads(Number(countsRes.data?.totalLeads || 0));
     } catch (err) {
       console.error('Failed to fetch data for lead transfer:', err);
+      showToast('Failed to load lead allocation counts.', 'error');
     } finally {
       setLoading(false);
     }
   };
 
   const getLeadCount = (user: User) => {
-    const fullName = `${user.firstName} ${user.lastName}`.trim().toLowerCase();
-    return leads.filter((lead) => {
-      const assigned = String(lead.data?.assignedTo || '').trim().toLowerCase();
-      return assigned === fullName || assigned === user._id;
-    }).length;
+    return agentCounts[user._id] || 0;
   };
 
   const handleTransfer = async (fromUser: User) => {
@@ -81,15 +82,17 @@ export default function LeadTransfer() {
       onConfirm: async () => {
         try {
           setTransferring(fromUser._id);
-          await api.post('/records/transfer/leads', {
+          const res = await api.post('/records/transfer/leads', {
             fromAgentId: fromUser._id,
             fromAgentName: fromName,
+            fromAgentEmail: fromUser.email,
             toAgentId: toUser._id,
             toAgentName: toName,
           });
+          const movedCount = res.data?.modifiedCount ?? count;
           showAlertModal({
             title: 'Transferred Successfully',
-            message: `Successfully transferred ${count} lead(s) to ${toName}.`,
+            message: `Successfully transferred ${movedCount} lead(s) to ${toName}.`,
             type: 'success'
           });
           setCheckedMoves(prev => ({ ...prev, [fromUser._id]: false }));
@@ -124,15 +127,17 @@ export default function LeadTransfer() {
       onConfirm: async () => {
         try {
           setTransferring(fromUser._id);
-          await api.post('/records/transfer/leads', {
+          const res = await api.post('/records/transfer/leads', {
             fromAgentId: fromUser._id,
             fromAgentName: fromName,
+            fromAgentEmail: fromUser.email,
             toAgentId: 'unassigned',
             toAgentName: 'Unassigned',
           });
+          const clearedCount = res.data?.modifiedCount ?? count;
           showAlertModal({
             title: 'Unassigned Successfully',
-            message: `Successfully unassigned ${count} lead(s) from ${fromName}.`,
+            message: `Successfully unassigned ${clearedCount} lead(s) from ${fromName}.`,
             type: 'success'
           });
           await fetchData();
@@ -211,7 +216,7 @@ export default function LeadTransfer() {
 
         {/* Table */}
         <div className="overflow-x-auto">
-          {loading && leads.length === 0 ? (
+          {loading && users.length === 0 ? (
             <div className="py-16 flex flex-col items-center justify-center text-slate-400">
               <div className="w-8 h-8 border-[3px] border-cyan-500 border-t-transparent rounded-full animate-spin mb-3" />
               <span className="text-sm font-medium">Loading agent allocation data...</span>
@@ -346,7 +351,7 @@ export default function LeadTransfer() {
               Showing <span className="font-bold text-slate-700">{filteredUsers.length}</span> agent{filteredUsers.length !== 1 ? 's' : ''}
             </span>
             <span>
-              Total leads: <span className="font-bold text-indigo-650">{leads.length}</span>
+              Total leads: <span className="font-bold text-indigo-650">{totalLeads.toLocaleString('en-IN')}</span>
             </span>
           </div>
         )}

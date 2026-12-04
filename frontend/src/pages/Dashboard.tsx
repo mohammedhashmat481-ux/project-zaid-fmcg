@@ -1227,7 +1227,8 @@ export default function Dashboard() {
                         
                         {/* Edit (Outline button) */}
                         <Link 
-                          to={`/modules/leads/${rec._id}`} 
+                          to={`/modules/leads/${rec._id}`}
+                          state={{ returnTo: '/', focusLeadId: rec._id }}
                           className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-200 border border-slate-300/90 dark:border-slate-700 text-[11px] font-bold px-2.5 py-1 rounded-lg transition-all shadow-[0_1px_2px_rgba(0,0,0,0.04)] hover:shadow-sm active:scale-97"
                         >
                           <Icons.Edit3 className="w-3.5 h-3.5" />

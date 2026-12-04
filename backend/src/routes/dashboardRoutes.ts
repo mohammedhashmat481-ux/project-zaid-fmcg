@@ -118,22 +118,32 @@ router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
     let todayFollowupsList: any[] = [];
 
     const now = new Date();
-    const localTodayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const utcTodayStr = now.toISOString().split('T')[0];
+    const istNow = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+    const istTodayStr = istNow.toISOString().slice(0, 10);
+
+    const CLOSED_FINAL_STATUSES = [
+      'REJECTED', 'rejected', 'Rejected',
+      'DROPPED', 'dropped', 'Dropped',
+      'DISBUSED', 'disbused', 'Disbused',
+      'DISBURSED', 'disbursed', 'Disbursed',
+      'DEAD LEADS', 'dead leads', 'Dead Leads',
+      'CLOSED', 'closed', 'Closed'
+    ];
 
     if (leadModule) {
-      // Direct indexed follow-up date lookups
+      // Include today's follow-ups plus any missed/overdue past follow-ups on open leads
       const followUpQuery: any = {
         organizationId: orgId,
         moduleId: leadModule._id,
-        'data.followUpDate': { $in: [localTodayStr, utcTodayStr] }
+        'data.followUpDate': { $gte: '2000-01-01', $lte: `${istTodayStr}\uffff`, $regex: '^20\\d{2}-\\d{2}-\\d{2}' },
+        'data.status': { $nin: CLOSED_FINAL_STATUSES }
       };
       await HierarchyService.modifyRecordQuery(followUpQuery, req.user as any, orgId!);
 
       const upcomingQuery: any = {
         organizationId: orgId,
         moduleId: leadModule._id,
-        'data.followUpDate': { $gt: localTodayStr > utcTodayStr ? localTodayStr : utcTodayStr }
+        'data.followUpDate': { $gt: `${istTodayStr}\uffff`, $regex: '^20\\d{2}-\\d{2}-\\d{2}' }
       };
       await HierarchyService.modifyRecordQuery(upcomingQuery, req.user as any, orgId!);
 

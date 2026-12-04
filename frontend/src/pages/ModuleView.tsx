@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef, useMemo } from 'react';
 import * as XLSX from 'xlsx';
-import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { useParams, Link, useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import { useDelayedLoading } from '../hooks/useDelayedLoading';
 import { useDebounce } from '../hooks/useDebounce';
@@ -77,6 +77,7 @@ type ViewMode = 'table' | 'kanban' | 'calendar' | 'timeline';
 export default function ModuleView() {
   const { apiPath } = useParams<{ apiPath: string }>();
   const navigate = useNavigate();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
 
@@ -1573,12 +1574,26 @@ export default function ModuleView() {
   const urlFollowup = searchParams.get('followup');
   const urlSearch = searchParams.get('search');
 
+  const [highlightedLeadId, setHighlightedLeadId] = useState<string | null>(null);
+  const pendingFocusLeadIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const state = location.state as { focusLeadId?: string } | null;
+    if (state?.focusLeadId) {
+      pendingFocusLeadIdRef.current = state.focusLeadId;
+      setHighlightedLeadId(state.focusLeadId);
+    }
+  }, [location.state]);
+
   // Set Active Module in store on path mount/change
   useEffect(() => {
     if (apiPath) {
       setActiveModuleByPath(apiPath);
-      setPage(1);
-      if (urlSearch) {
+      const state = location.state as { returnPage?: number; returnSearch?: string } | null;
+      setPage(state?.returnPage && state.returnPage > 1 ? state.returnPage : 1);
+      if (state?.returnSearch !== undefined) {
+        setSearchVal(state.returnSearch);
+      } else if (urlSearch) {
         setSearchVal(urlSearch);
       } else {
         setSearchVal('');
@@ -1596,14 +1611,14 @@ export default function ModuleView() {
     }
   }, [apiPath, urlStatus, urlFollowup, urlSearch, modules.length]);
 
-  // Query records: campaigns use limit 100 so all drives are visible; leads use limit 10
+  // Query records: campaigns fetch all (up to 500) so global stats & 10-per-page pagination work across all campaigns; leads use limit 10
+  const isCampaignPath = apiPath === 'campaigns' || apiPath === 'campaignassignments';
   const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ['records', apiPath, debouncedSearchVal, filterField, filterVal, page],
+    queryKey: ['records', apiPath, debouncedSearchVal, filterField, filterVal, isCampaignPath ? 1 : page],
     queryFn: async () => {
-      const isCampaign = apiPath === 'campaigns' || apiPath === 'campaignassignments';
-      const limit = isCampaign ? 100 : 10;
+      const limit = isCampaignPath ? 500 : 10;
       const params: Record<string, any> = {
-        page,
+        page: isCampaignPath ? 1 : page,
         limit,
         search: debouncedSearchVal
       };
@@ -1625,6 +1640,29 @@ export default function ModuleView() {
   });
 
   const { showLoading: showDelayedSkeleton, isTakingLonger } = useDelayedLoading(isLoading && !data, 400);
+
+  // Scroll to and briefly highlight the lead card we just returned from editing
+  useEffect(() => {
+    const focusId = pendingFocusLeadIdRef.current;
+    if (!focusId || !data?.records?.length) return;
+    if (!data.records.some((r: any) => r._id === focusId)) return;
+
+    pendingFocusLeadIdRef.current = null;
+    const scrollTimer = window.setTimeout(() => {
+      const el = document.getElementById(`lead-card-${focusId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 80);
+    const clearTimer = window.setTimeout(() => {
+      setHighlightedLeadId((prev) => (prev === focusId ? null : prev));
+    }, 3500);
+
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(clearTimer);
+    };
+  }, [data?.records]);
 
   const campaignSummaryStats = useMemo(() => {
     const records = data?.records || [];
@@ -1671,6 +1709,12 @@ export default function ModuleView() {
       return true;
     });
   }, [data?.records, campaignFilterTab, campaignStatsData]);
+
+  const CAMPAIGNS_PER_PAGE = 10;
+  const paginatedCampaignRecords = useMemo(() => {
+    const start = (page - 1) * CAMPAIGNS_PER_PAGE;
+    return filteredCampaignRecords.slice(start, start + CAMPAIGNS_PER_PAGE);
+  }, [filteredCampaignRecords, page]);
 
   const { data: usersDropdown } = useQuery({
     queryKey: ['moduleview-users-dropdown'],
@@ -1821,7 +1865,14 @@ export default function ModuleView() {
                 {colRecords.map((rec) => (
                   <div
                     key={rec._id}
-                    onClick={() => navigate(`/modules/${moduleDef.apiPath}/${rec._id}`)}
+                    onClick={() => navigate(`/modules/${moduleDef.apiPath}/${rec._id}`, {
+                      state: {
+                        returnTo: `${location.pathname}${location.search}`,
+                        returnPage: page,
+                        returnSearch: searchVal,
+                        focusLeadId: rec._id,
+                      }
+                    })}
                     className="p-4 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-primary dark:hover:border-primary/50 rounded-lg shadow-sm cursor-pointer transition-all hover:scale-[1.01]"
                   >
                     <p className="font-semibold text-sm text-slate-800 dark:text-white truncate">
@@ -2297,7 +2348,7 @@ export default function ModuleView() {
           <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
-              onClick={() => setCampaignFilterTab('all')}
+              onClick={() => { setCampaignFilterTab('all'); setPage(1); }}
               className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
                 campaignFilterTab === 'all'
                   ? 'bg-violet-50 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300 border border-violet-200 dark:border-violet-800 shadow-3xs'
@@ -2312,7 +2363,7 @@ export default function ModuleView() {
             </button>
             <button
               type="button"
-              onClick={() => setCampaignFilterTab('in_progress')}
+              onClick={() => { setCampaignFilterTab('in_progress'); setPage(1); }}
               className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
                 campaignFilterTab === 'in_progress'
                   ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800 shadow-3xs'
@@ -2327,7 +2378,7 @@ export default function ModuleView() {
             </button>
             <button
               type="button"
-              onClick={() => setCampaignFilterTab('completed')}
+              onClick={() => { setCampaignFilterTab('completed'); setPage(1); }}
               className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
                 campaignFilterTab === 'completed'
                   ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 shadow-3xs'
@@ -2343,7 +2394,7 @@ export default function ModuleView() {
           </div>
           <div className="flex items-center gap-3">
             <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-              Showing <span className="font-bold text-slate-900 dark:text-white font-mono">{filteredCampaignRecords.length}</span> of <span className="font-bold text-slate-900 dark:text-white font-mono">{campaignSummaryStats.totalCampaigns}</span> campaigns
+              Showing <span className="font-bold text-slate-900 dark:text-white font-mono">{paginatedCampaignRecords.length}</span> of <span className="font-bold text-slate-900 dark:text-white font-mono">{filteredCampaignRecords.length}</span> campaigns
             </div>
             <button
               type="button"
@@ -2385,7 +2436,7 @@ export default function ModuleView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {filteredCampaignRecords.map((rec: any) => {
+                {paginatedCampaignRecords.map((rec: any) => {
                   const name = rec.data?.campaignName || rec.data?.source || rec.data?.campaign || rec.data?.name || rec.name || 'Unnamed Campaign';
                   const allocated = getAllocatedNumbers(name);
                   const dialed = getDialedNumbers(name);
@@ -2512,10 +2563,10 @@ export default function ModuleView() {
             </table>
           </div>
 
-          {/* Campaign Pagination Bar (if campaigns exceed limit) */}
+          {/* Campaign Pagination Bar (10 campaigns per page) */}
           {(() => {
-            const totalRecords = data?.pagination?.total ?? (data?.records?.length || 0);
-            const totalPages = Math.max(1, data?.pagination?.totalPages || Math.ceil(totalRecords / 100));
+            const totalRecords = filteredCampaignRecords.length;
+            const totalPages = Math.max(1, Math.ceil(totalRecords / CAMPAIGNS_PER_PAGE));
             if (totalPages <= 1) return null;
 
             return (
@@ -3308,7 +3359,13 @@ export default function ModuleView() {
                   return (
                     <div 
                       key={rec._id} 
-                      className="relative rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shadow-[0_1px_3px_rgba(0,0,0,0.04),0_1px_2px_rgba(0,0,0,0.02)] hover:shadow-md hover:border-slate-300 dark:hover:border-slate-700 p-3 sm:px-4 sm:py-2.5 text-xs overflow-hidden mb-2 last:mb-0 text-left transition-all duration-150"
+                      id={`lead-card-${rec._id}`}
+                      className={cn(
+                        "relative rounded-2xl bg-white dark:bg-slate-900 border shadow-[0_1px_3px_rgba(0,0,0,0.04),0_1px_2px_rgba(0,0,0,0.02)] hover:shadow-md hover:border-slate-300 dark:hover:border-slate-700 p-3 sm:px-4 sm:py-2.5 text-xs overflow-hidden mb-2 last:mb-0 text-left transition-all duration-150",
+                        highlightedLeadId === rec._id
+                          ? "border-indigo-500 ring-2 ring-indigo-500/40 bg-indigo-50/30 dark:bg-indigo-950/20"
+                          : "border-slate-200/90 dark:border-slate-800"
+                      )}
                     >
                       {/* Top Red Accent Ribbon matching Target UI (Image 3) */}
                       <div className="absolute top-0 left-0 right-0 h-[3px] bg-gradient-to-r from-red-500 via-rose-500 to-red-600 rounded-t-2xl" />
@@ -3565,7 +3622,14 @@ export default function ModuleView() {
                             {/* Edit Button (White/Outline) */}
                             <button 
                               type="button"
-                              onClick={() => navigate(`/modules/leads/${rec._id}`)}
+                              onClick={() => navigate(`/modules/leads/${rec._id}`, {
+                                state: {
+                                  returnTo: `${location.pathname}${location.search}`,
+                                  returnPage: page,
+                                  returnSearch: searchVal,
+                                  focusLeadId: rec._id,
+                                }
+                              })}
                               className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-750 text-slate-700 dark:text-slate-200 border border-slate-300/90 dark:border-slate-700 text-[11px] font-bold px-2.5 py-1 rounded-lg transition-all shadow-[0_1px_2px_rgba(0,0,0,0.04)] hover:shadow-sm active:scale-97 cursor-pointer"
                               title="Edit lead details"
                             >

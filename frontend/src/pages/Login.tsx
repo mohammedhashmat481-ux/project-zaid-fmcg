@@ -151,17 +151,22 @@ export default function Login() {
       return;
     }
 
-    // Capture GPS coordinates to log current location and address
+    // Capture GPS coordinates to log current location and address (even when location/face verification is skipped)
     let currentCoords: { latitude: number; longitude: number } | null = null;
     if (navigator.geolocation) {
-      try {
-        currentCoords = await new Promise((resolve) => {
+      const getPos = (highAccuracy: boolean, timeout: number) =>
+        new Promise<{ latitude: number; longitude: number } | null>((resolve) => {
           navigator.geolocation.getCurrentPosition(
             (pos) => resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude }),
             () => resolve(null),
-            { enableHighAccuracy: true, timeout: 4000, maximumAge: 0 }
+            { enableHighAccuracy: highAccuracy, timeout, maximumAge: highAccuracy ? 0 : 300000 }
           );
         });
+      try {
+        currentCoords = await getPos(true, 3500);
+        if (!currentCoords) {
+          currentCoords = await getPos(false, 4000);
+        }
       } catch (e) {
         // location capture timeout or prompt skipped
       }

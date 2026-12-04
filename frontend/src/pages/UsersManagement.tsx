@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api from '../services/api';
 import * as Icons from 'lucide-react';
@@ -63,6 +63,92 @@ export default function UsersManagement() {
   const [userSearchQuery, setUserSearchQuery] = useState<string>('');
 
   const [loading, setLoading] = useState(true);
+
+  // Highlighted top/bottom/all-around scrollbars & cursor drag-to-pan for Users table
+  const topScrollRef = useRef<HTMLDivElement>(null);
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+  const tableContentRef = useRef<HTMLTableElement>(null);
+  const [tableScrollWidth, setTableScrollWidth] = useState<number>(0);
+  const [isPanning, setIsPanning] = useState(false);
+  const isSyncingScrollRef = useRef(false);
+  const panStateRef = useRef<{ active: boolean; moved: boolean; startX: number; startY: number; scrollLeft: number; scrollTop: number }>({
+    active: false,
+    moved: false,
+    startX: 0,
+    startY: 0,
+    scrollLeft: 0,
+    scrollTop: 0,
+  });
+
+  useEffect(() => {
+    const el = tableContentRef.current;
+    if (!el) return;
+    const updateWidth = () => setTableScrollWidth(el.scrollWidth);
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    window.addEventListener('resize', updateWidth);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', updateWidth);
+    };
+  }, [users.length, loading]);
+
+  const handleTopScroll = () => {
+    if (isSyncingScrollRef.current) return;
+    isSyncingScrollRef.current = true;
+    if (tableScrollRef.current && topScrollRef.current) {
+      tableScrollRef.current.scrollLeft = topScrollRef.current.scrollLeft;
+    }
+    requestAnimationFrame(() => { isSyncingScrollRef.current = false; });
+  };
+
+  const handleTableScroll = () => {
+    if (isSyncingScrollRef.current) return;
+    isSyncingScrollRef.current = true;
+    if (topScrollRef.current && tableScrollRef.current) {
+      topScrollRef.current.scrollLeft = tableScrollRef.current.scrollLeft;
+    }
+    requestAnimationFrame(() => { isSyncingScrollRef.current = false; });
+  };
+
+  const handleTableMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button, a, input, select, textarea')) return;
+    const container = tableScrollRef.current;
+    if (!container) return;
+    panStateRef.current = {
+      active: true,
+      moved: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      scrollLeft: container.scrollLeft,
+      scrollTop: container.scrollTop,
+    };
+  };
+
+  const handleTableMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const pan = panStateRef.current;
+    if (!pan.active) return;
+    const dx = e.clientX - pan.startX;
+    const dy = e.clientY - pan.startY;
+    if (!pan.moved && Math.hypot(dx, dy) > 4) {
+      pan.moved = true;
+      setIsPanning(true);
+    }
+    if (pan.moved && tableScrollRef.current) {
+      tableScrollRef.current.scrollLeft = pan.scrollLeft - dx;
+      tableScrollRef.current.scrollTop = pan.scrollTop - dy;
+    }
+  };
+
+  const stopTablePan = () => {
+    panStateRef.current.active = false;
+    if (isPanning) {
+      setIsPanning(false);
+    }
+  };
 
   const formatDate = (dateInput: any) => {
     if (!dateInput) return 'N/A';
@@ -593,11 +679,34 @@ export default function UsersManagement() {
       </div>
 
       <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden relative">
-        <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-sky-500/60 via-blue-500/60 to-indigo-500/60" />
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left border-collapse">
-            <thead>
-              <tr className="bg-slate-50/80 dark:bg-slate-800/80 text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider border-b border-slate-200 dark:border-slate-800 h-11">
+        <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-sky-500/60 via-blue-500/60 to-indigo-500/60 z-20" />
+        {/* Top Highlighted Horizontal Scrollbar */}
+        <div
+          ref={topScrollRef}
+          onScroll={handleTopScroll}
+          className="overflow-x-auto highlighted-scrollbar border-b border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/60 pt-1"
+        >
+          <div style={{ width: tableScrollWidth || '100%', height: 1 }} />
+        </div>
+        <div
+          ref={tableScrollRef}
+          onScroll={handleTableScroll}
+          onMouseDown={handleTableMouseDown}
+          onMouseMove={handleTableMouseMove}
+          onMouseUp={stopTablePan}
+          onMouseLeave={stopTablePan}
+          onClickCapture={(e) => {
+            if (panStateRef.current.moved) {
+              e.stopPropagation();
+              e.preventDefault();
+              panStateRef.current.moved = false;
+            }
+          }}
+          className={`overflow-auto max-h-[68vh] highlighted-scrollbar select-none ${isPanning ? 'cursor-grabbing' : 'cursor-grab'}`}
+        >
+          <table ref={tableContentRef} className="w-full text-xs text-left border-collapse">
+            <thead className="sticky top-0 z-10">
+              <tr className="bg-slate-50 dark:bg-slate-800 text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-wider border-b border-slate-200 dark:border-slate-800 h-11 shadow-2xs">
                 <th className="py-2.5 px-4">EMPLOYEE</th>
                 <th className="py-2.5 px-4">ID</th>
                 <th className="py-2.5 px-4">LOCATION</th>
@@ -612,7 +721,7 @@ export default function UsersManagement() {
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {filteredUsers.map(u => (
-                <tr key={u._id} className="hover:bg-slate-50/50 transition-colors h-14">
+                <tr key={u._id} className="hover:bg-indigo-50/50 dark:hover:bg-indigo-950/20 transition-colors h-14">
                   {/* Employee Profile Card */}
                   <td className="px-4 py-2 font-semibold text-slate-700">
                     <div className="flex items-center gap-3">
@@ -1047,7 +1156,11 @@ export default function UsersManagement() {
                 ? (curLoc?.lastUpdated ? formatDate(curLoc.lastUpdated) : 'Location Not Available')
                 : (regLoc?.capturedAt ? formatDate(regLoc.capturedAt) : (u.createdAt ? formatDate(u.createdAt) : 'Location Not Available'));
 
-              const historyList = u.loginHistory || [];
+              const oneMonthAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
+              const historyList = (u.loginHistory || []).filter((h: any) => {
+                const t = h?.loginAt ? new Date(h.loginAt).getTime() : 0;
+                return t >= oneMonthAgo;
+              });
 
               return (
                 <div className="space-y-4 text-xs overflow-y-auto pr-1 flex-1">
@@ -1111,7 +1224,7 @@ export default function UsersManagement() {
                   <div className="space-y-2 pt-2">
                     <div className="flex items-center justify-between">
                       <h4 className="font-extrabold text-slate-800 text-xs uppercase tracking-wider flex items-center gap-1.5">
-                        <Icons.History className="w-4 h-4 text-indigo-600" /> Complete Login History Log ({historyList.length})
+                        <Icons.History className="w-4 h-4 text-indigo-600" /> 1-Month Login Location History ({historyList.length})
                       </h4>
                     </div>
 

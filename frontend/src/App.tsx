@@ -1,7 +1,8 @@
 import React, { Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { useAuthStore } from './store/authStore';
+import { useAuthStore, INACTIVITY_TIMEOUT_MS, LAST_ACTIVITY_KEY } from './store/authStore';
 import { useThemeStore } from './store/themeStore';
+import { useToastStore } from './store/toastStore';
 import { updateAppFavicon } from './utils/favicon';
 
 // Layout shell
@@ -83,6 +84,66 @@ function DashboardGuard() {
   return <Dashboard />;
 }
 
+function InactivityLogoutHandler() {
+  const { isAuthenticated, logout } = useAuthStore();
+  const { showToast } = useToastStore();
+
+  React.useEffect(() => {
+    if (!isAuthenticated) return;
+
+    let lastRecorded = Number(localStorage.getItem(LAST_ACTIVITY_KEY) || 0) || Date.now();
+    if (!localStorage.getItem(LAST_ACTIVITY_KEY)) {
+      localStorage.setItem(LAST_ACTIVITY_KEY, String(lastRecorded));
+    }
+
+    const recordActivity = () => {
+      const now = Date.now();
+      if (now - lastRecorded >= 5000) {
+        lastRecorded = now;
+        localStorage.setItem(LAST_ACTIVITY_KEY, String(now));
+      }
+    };
+
+    const checkIdle = () => {
+      const stored = Number(localStorage.getItem(LAST_ACTIVITY_KEY) || 0) || lastRecorded;
+      if (Date.now() - stored >= INACTIVITY_TIMEOUT_MS) {
+        showToast('Session expired after 15 minutes of inactivity. Please log in again.', 'warning');
+        logout();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        checkIdle();
+      }
+    };
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'token' && !e.newValue) {
+        logout();
+      } else if (e.key === LAST_ACTIVITY_KEY && e.newValue) {
+        lastRecorded = Number(e.newValue) || lastRecorded;
+      }
+    };
+
+    const events: (keyof WindowEventMap)[] = ['mousemove', 'mousedown', 'keydown', 'scroll', 'touchstart', 'click'];
+    events.forEach((ev) => window.addEventListener(ev, recordActivity, { passive: true }));
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('storage', onStorage);
+
+    const intervalId = window.setInterval(checkIdle, 15000);
+
+    return () => {
+      events.forEach((ev) => window.removeEventListener(ev, recordActivity));
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('storage', onStorage);
+      window.clearInterval(intervalId);
+    };
+  }, [isAuthenticated, logout, showToast]);
+
+  return null;
+}
+
 export default function App() {
   const branding = useThemeStore((s) => s.branding);
 
@@ -93,6 +154,7 @@ export default function App() {
 
   return (
     <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <InactivityLogoutHandler />
       <TopProgressBar />
       <GlobalModalContainer />
       <Suspense fallback={<PageFallback />}>

@@ -1547,36 +1547,46 @@ router.get('/campaigns/my-campaigns', async (req, res) => {
             res.status(200).json({ campaigns: [] });
             return;
         }
-        // Strict personal assignment scoping:
-        // In My Campaign, EVERY user (including reporting managers and admins)
-        // ONLY sees campaigns and leads directly assigned to THEM.
-        const currentUser = await User_1.default.findOne({ _id: userId, organizationId: orgId }).select('_id firstName lastName email userCode');
+        // Hierarchy-aware scoping:
+        // A user sees campaigns assigned to themselves AND any direct/indirect subordinates (if they are a reporting manager).
+        const subIds = await hierarchy_1.HierarchyService.getSubordinateUserIds(String(userId), String(orgId));
+        const scopeUserIds = Array.from(new Set([String(userId), ...subIds]));
+        const scopeUsers = await User_1.default.find({ _id: { $in: scopeUserIds }, organizationId: orgId }).select('_id firstName lastName email userCode');
         const userTokens = new Set();
-        if (userId)
-            userTokens.add(String(userId).toLowerCase().trim());
-        if (currentUser) {
-            if (currentUser._id)
-                userTokens.add(String(currentUser._id).toLowerCase().trim());
-            if (currentUser.id)
-                userTokens.add(String(currentUser.id).toLowerCase().trim());
-            const fullName = `${currentUser.firstName || ''} ${currentUser.lastName || ''}`.trim().toLowerCase();
-            if (fullName)
-                userTokens.add(fullName);
-            if (currentUser.email)
-                userTokens.add(currentUser.email.trim().toLowerCase());
-            if (currentUser.userCode)
-                userTokens.add(currentUser.userCode.trim().toLowerCase());
-        }
+        const tokenToOwner = new Map();
+        const registerToken = (tok, owner) => {
+            if (!tok)
+                return;
+            const clean = String(tok).toLowerCase().trim();
+            if (!clean)
+                return;
+            userTokens.add(clean);
+            if (!tokenToOwner.has(clean)) {
+                tokenToOwner.set(clean, owner);
+            }
+        };
+        scopeUsers.forEach((u) => {
+            const uid = String(u._id || u.id);
+            const isSelf = uid === String(userId);
+            const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email || 'User';
+            const owner = { userId: uid, name: fullName, isSelf };
+            registerToken(u._id, owner);
+            registerToken(u.id, owner);
+            registerToken(fullName, owner);
+            registerToken(u.email, owner);
+            registerToken(u.userCode, owner);
+        });
         const tokenArray = Array.from(userTokens);
         if (tokenArray.length === 0) {
             cache_1.serverCache.set(cacheKey, [], 60);
             res.status(200).json({ campaigns: [] });
             return;
         }
-        // Direct high-performance PostgreSQL aggregation: executes in <15ms, returns only summary rows
+        // Direct high-performance PostgreSQL aggregation grouped by campaign & assignee token
         const aggSql = `
       SELECT 
         LOWER(TRIM(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))) as raw_camp,
+        LOWER(TRIM(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) as owner_token,
         COUNT(*)::int as total_assigned,
         COUNT(CASE WHEN 
           (LOWER(COALESCE(data->>'dialStatus', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial')) OR
@@ -1592,14 +1602,14 @@ router.get('/campaigns/my-campaigns', async (req, res) => {
           LOWER(TRIM(data->>'assignedTo')) = ANY($3::text[]) OR 
           LOWER(TRIM(data->>'telecaller')) = ANY($3::text[])
         )
-      GROUP BY 1
+      GROUP BY 1, 2
     `;
         const rows = await (0, postgres_1.queryPg)(aggSql, [orgId, leadModule._id || leadModule.id, tokenArray]);
-        const result = (rows || [])
-            .map((r) => {
+        const campMap = new Map();
+        (rows || []).forEach((r) => {
             const lower = (r.raw_camp || '').trim().toLowerCase();
             if (!lower || !registeredCampaignNames.has(lower))
-                return null;
+                return;
             const canonical = campaignRecords.find((c) => {
                 const cd = c.data || {};
                 return (cd.campaignName || cd.name || cd.source || '').toString().trim().toLowerCase() === lower;
@@ -1607,15 +1617,49 @@ router.get('/campaigns/my-campaigns', async (req, res) => {
             const campName = canonical ? (canonical.data?.campaignName || canonical.data?.name || r.raw_camp) : r.raw_camp;
             const totalAssigned = parseInt(r.total_assigned, 10) || 0;
             const dialed = parseInt(r.dialed, 10) || 0;
-            const yetToDial = Math.max(0, totalAssigned - dialed);
             const createdAt = canonical?.createdAt || r.earliest_lead_created_at || new Date();
+            if (!campMap.has(lower)) {
+                campMap.set(lower, {
+                    campaignName: campName,
+                    totalAssigned: 0,
+                    dialed: 0,
+                    createdAt,
+                    ownersMap: new Map()
+                });
+            }
+            const entry = campMap.get(lower);
+            entry.totalAssigned += totalAssigned;
+            entry.dialed += dialed;
+            const ownerInfo = tokenToOwner.get((r.owner_token || '').trim().toLowerCase());
+            if (ownerInfo) {
+                const existingOwner = entry.ownersMap.get(ownerInfo.userId);
+                if (existingOwner) {
+                    existingOwner.count += totalAssigned;
+                }
+                else {
+                    entry.ownersMap.set(ownerInfo.userId, { ...ownerInfo, count: totalAssigned });
+                }
+            }
+        });
+        const result = Array.from(campMap.values())
+            .map((entry) => {
+            const assignedToUsers = Array.from(entry.ownersMap.values()).sort((a, b) => {
+                if (a.isSelf !== b.isSelf)
+                    return a.isSelf ? -1 : 1;
+                return a.name.localeCompare(b.name);
+            });
+            const isMine = assignedToUsers.some((u) => u.isSelf);
+            const yetToDial = Math.max(0, entry.totalAssigned - entry.dialed);
             return {
-                campaignName: campName,
-                totalAssigned,
-                dialed,
+                campaignName: entry.campaignName,
+                totalAssigned: entry.totalAssigned,
+                dialed: entry.dialed,
                 yetToDial,
-                createdAt,
-                dailyTarget: 200
+                createdAt: entry.createdAt,
+                dailyTarget: 200,
+                isMine,
+                hasSubordinates: subIds.length > 0,
+                assignedToUsers
             };
         })
             .filter((c) => c && c.totalAssigned > 0);
@@ -1693,21 +1737,33 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req, res) => 
         LOWER(data->>'source') = LOWER($${campParamIdx}) OR
         LOWER(data->>'campaign_name') = LOWER($${campParamIdx})
       )`);
-            // In My Campaign, EVERY user (telecaller, manager, or admin)
-            // ONLY sees leads allocated directly to them during pagination/card view.
+            // Hierarchy-aware scoping:
+            // Show leads allocated to the current user AND any direct/indirect subordinates.
             // When exporting the whole campaign (isAll = true), all campaign leads are retrieved.
             if (!isAll) {
-                const userTerms = [
-                    userId.toString(),
-                    currentUser?.userCode,
-                    currentUser?.email,
-                    `${currentUser?.firstName || ''} ${currentUser?.lastName || ''}`.trim()
-                ].filter(Boolean);
+                const subIds = await hierarchy_1.HierarchyService.getSubordinateUserIds(String(userId), String(orgId));
+                const scopeUserIds = Array.from(new Set([String(userId), ...subIds]));
+                const scopeUsers = await User_1.default.find({ _id: { $in: scopeUserIds }, organizationId: orgId }).select('_id firstName lastName email userCode');
+                const userTermsSet = new Set();
+                scopeUsers.forEach((u) => {
+                    if (u._id)
+                        userTermsSet.add(String(u._id).trim());
+                    if (u.id)
+                        userTermsSet.add(String(u.id).trim());
+                    if (u.userCode)
+                        userTermsSet.add(String(u.userCode).trim());
+                    if (u.email)
+                        userTermsSet.add(String(u.email).trim());
+                    const full = `${u.firstName || ''} ${u.lastName || ''}`.trim();
+                    if (full)
+                        userTermsSet.add(full);
+                });
+                const userTerms = Array.from(userTermsSet);
                 const userConds = [];
                 userTerms.forEach(term => {
                     baseParams.push(term);
                     const pIdx = baseParams.length;
-                    userConds.push(`(LOWER(data->>'assignedTo') = LOWER($${pIdx}) OR LOWER(data->>'telecaller') = LOWER($${pIdx}))`);
+                    userConds.push(`(LOWER(TRIM(data->>'assignedTo')) = LOWER($${pIdx}) OR LOWER(TRIM(data->>'telecaller')) = LOWER($${pIdx}))`);
                 });
                 if (userConds.length > 0) {
                     baseConds.push(`(${userConds.join(' OR ')})`);
@@ -2390,14 +2446,19 @@ router.get('/:apiPath', async (req, res) => {
             req.query['data.leadStatus'] = req.query.leadStatus;
         }
         if (req.query.followup === 'today' || req.query['data.followup'] === 'today') {
-            const startOfToday = new Date();
-            startOfToday.setHours(0, 0, 0, 0);
-            const endOfToday = new Date();
-            endOfToday.setHours(23, 59, 59, 999);
+            const istTodayStr = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+            const closedFinalStatuses = [
+                'REJECTED', 'rejected', 'Rejected',
+                'DROPPED', 'dropped', 'Dropped',
+                'DISBUSED', 'disbused', 'Disbused',
+                'DISBURSED', 'disbursed', 'Disbursed',
+                'DEAD LEADS', 'dead leads', 'Dead Leads',
+                'CLOSED', 'closed', 'Closed'
+            ];
             const timeFilter = {
-                $or: [
-                    { 'data.followUpDate': { $gte: startOfToday, $lte: endOfToday } },
-                    { 'data.followUpDate': { $regex: '^' + startOfToday.toISOString().split('T')[0] } }
+                $and: [
+                    { 'data.followUpDate': { $gte: '2000-01-01', $lte: `${istTodayStr}\uffff`, $regex: '^20\\d{2}-\\d{2}-\\d{2}' } },
+                    { 'data.status': { $nin: closedFinalStatuses } }
                 ]
             };
             if (query.$and) {
@@ -2522,7 +2583,8 @@ router.get('/:apiPath', async (req, res) => {
         await hierarchy_1.HierarchyService.modifyRecordQuery(query, req.user, req.organizationId);
         // Pagination
         const pageNum = Math.max(1, parseInt(page, 10) || 1);
-        const limitNum = Math.min(Math.max(1, parseInt(limit, 10) || (isMasterModule ? 100 : 10)), 100);
+        const maxLimit = apiPath.toLowerCase() === 'campaigns' ? 500 : 100;
+        const limitNum = Math.min(Math.max(1, parseInt(limit, 10) || (isMasterModule ? 100 : 10)), maxLimit);
         const skipNum = (pageNum - 1) * limitNum;
         // Sorting
         let sortOption = { createdAt: -1 };
@@ -2730,6 +2792,9 @@ router.post('/:apiPath', async (req, res) => {
                 const formattedLeadNo = await generateUniqueLeadNo(req.organizationId, moduleDef._id);
                 recordData.leadNo = formattedLeadNo;
                 recordData.leadNumber = formattedLeadNo;
+            }
+            if (String(recordData.status || '').trim().toUpperCase() === 'GIVEN LOGIN' && !recordData.loginDate) {
+                recordData.loginDate = new Date().toISOString();
             }
             // Data Code is strictly from campaign assignment, completely separate from Lead Number
             const incomingDataCode = (recordData.dataCode || recordData.data_code || recordData.code || '').toString().trim();
@@ -3045,6 +3110,12 @@ router.put('/:apiPath/:id', async (req, res) => {
             updateData.source = permanentSource;
             updateData.creatorName = permanentSource;
             updateData.createdByName = permanentSource;
+            // Record loginDate only when status is updated to GIVEN LOGIN
+            const prevStatusUpper = String(oldValues.status || '').trim().toUpperCase();
+            const nextStatusUpper = String(updateData.status ?? oldValues.status ?? '').trim().toUpperCase();
+            if (nextStatusUpper === 'GIVEN LOGIN' && (prevStatusUpper !== 'GIVEN LOGIN' || !oldValues.loginDate) && !updateData.loginDate) {
+                updateData.loginDate = new Date().toISOString();
+            }
             // Sync aliases on update
             if (updateData.loanAmount || updateData.budget || updateData.amount) {
                 const amt = updateData.loanAmount || updateData.budget || updateData.amount;
@@ -3259,10 +3330,64 @@ router.delete('/:apiPath/:id', async (req, res) => {
         res.status(500).json({ error: 'Failed to delete record.' });
     }
 });
+// Get accurate per-agent lead counts across all leads (bypasses pagination limit)
+router.get('/transfer/lead-counts', async (req, res) => {
+    try {
+        const moduleDef = await ModuleDefinition_1.default.findOne({
+            organizationId: req.organizationId,
+            apiPath: 'leads'
+        });
+        if (!moduleDef) {
+            res.status(404).json({ error: 'Leads module not found.' });
+            return;
+        }
+        const [users, rows] = await Promise.all([
+            User_1.default.find({ organizationId: req.organizationId })
+                .select('_id firstName lastName name email')
+                .lean(),
+            (0, postgres_1.queryPg)(`SELECT
+           LOWER(TRIM(COALESCE(data->>'assignedTo', ''))) AS assigned_to,
+           LOWER(TRIM(COALESCE(data->>'assignedToName', ''))) AS assigned_to_name,
+           COUNT(*)::int AS cnt
+         FROM custom_records
+         WHERE organization_id = $1 AND module_id = $2
+         GROUP BY 1, 2`, [req.organizationId, moduleDef._id])
+        ]);
+        const keyToUserId = new Map();
+        const agentCounts = {};
+        users.forEach((u) => {
+            const uid = String(u._id || u.id);
+            agentCounts[uid] = 0;
+            keyToUserId.set(uid.toLowerCase(), uid);
+            const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim().toLowerCase();
+            if (fullName)
+                keyToUserId.set(fullName, uid);
+            if (u.name)
+                keyToUserId.set(String(u.name).trim().toLowerCase(), uid);
+            if (u.email)
+                keyToUserId.set(String(u.email).trim().toLowerCase(), uid);
+        });
+        let totalLeads = 0;
+        for (const r of rows) {
+            const cnt = Number(r.cnt || 0);
+            totalLeads += cnt;
+            const uid = (r.assigned_to && keyToUserId.get(r.assigned_to)) ||
+                (r.assigned_to_name && keyToUserId.get(r.assigned_to_name));
+            if (uid) {
+                agentCounts[uid] = (agentCounts[uid] || 0) + cnt;
+            }
+        }
+        res.status(200).json({ totalLeads, agentCounts });
+    }
+    catch (error) {
+        console.error('Failed to get lead counts for transfer:', error);
+        res.status(500).json({ error: 'Failed to load lead counts.' });
+    }
+});
 // Transfer leads between agents
 router.post('/transfer/leads', async (req, res) => {
     try {
-        const { fromAgentId, fromAgentName, toAgentId, toAgentName } = req.body;
+        const { fromAgentId, fromAgentName, fromAgentEmail, toAgentId, toAgentName } = req.body;
         if (!fromAgentId || !toAgentId || !fromAgentName || !toAgentName) {
             res.status(400).json({ error: 'fromAgentId, fromAgentName, toAgentId, and toAgentName are required.' });
             return;
@@ -3275,17 +3400,25 @@ router.post('/transfer/leads', async (req, res) => {
             res.status(404).json({ error: 'Leads module not found.' });
             return;
         }
-        // Update all leads matching the source agent's ID or name
-        const result = await CustomRecord_1.default.updateMany({
-            organizationId: req.organizationId,
-            moduleId: moduleDef._id,
-            $or: [
-                { 'data.assignedTo': fromAgentId },
-                { 'data.assignedTo': fromAgentName }
-            ]
-        }, {
-            $set: { 'data.assignedTo': toAgentName } // Store as full name for display compatibility
+        const sourceKeys = Array.from(new Set([fromAgentId, fromAgentName, fromAgentEmail]
+            .filter(Boolean)
+            .map((s) => String(s).trim().toLowerCase())
+            .filter(Boolean)));
+        const patchJson = JSON.stringify({
+            assignedTo: toAgentName,
+            assignedToName: toAgentName
         });
+        const updatedRows = await (0, postgres_1.queryPg)(`UPDATE custom_records
+       SET data = data || $1::jsonb,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE organization_id = $2
+         AND module_id = $3
+         AND (
+           LOWER(TRIM(COALESCE(data->>'assignedTo', ''))) = ANY($4::text[])
+           OR LOWER(TRIM(COALESCE(data->>'assignedToName', ''))) = ANY($4::text[])
+         )
+       RETURNING id`, [patchJson, req.organizationId, moduleDef._id, sourceKeys]);
+        const modifiedCount = updatedRows ? updatedRows.length : 0;
         // Create Audit Log
         await AuditLog_1.default.create({
             organizationId: req.organizationId,
@@ -3297,23 +3430,24 @@ router.post('/transfer/leads', async (req, res) => {
                 fromAgentName,
                 toAgentId,
                 toAgentName,
-                modifiedCount: result.modifiedCount
+                modifiedCount
             }
         });
         // Generate Notification for target agent
-        if (result.modifiedCount > 0) {
+        if (modifiedCount > 0 && toAgentId !== 'unassigned') {
             await (0, notificationHelper_1.createNotification)({
                 organizationId: req.organizationId,
                 recipient: toAgentId || toAgentName,
                 title: 'Leads Transferred to You',
-                message: `${result.modifiedCount} lead(s) were transferred to you from ${fromAgentName}.`,
+                message: `${modifiedCount} lead(s) were transferred to you from ${fromAgentName}.`,
                 type: 'info',
                 link: '/modules/leads'
             });
         }
         cache_1.CacheInvalidators.invalidateDashboard(req.organizationId);
         cache_1.CacheInvalidators.invalidateCampaigns(req.organizationId);
-        res.status(200).json({ message: 'Leads transferred successfully.', modifiedCount: result.modifiedCount });
+        cache_1.CacheInvalidators.invalidateMaster(req.organizationId, 'leads');
+        res.status(200).json({ message: 'Leads transferred successfully.', modifiedCount });
     }
     catch (error) {
         console.error('Failed to transfer leads:', error);

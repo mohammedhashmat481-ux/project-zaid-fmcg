@@ -68,17 +68,17 @@ const getFallbackField = (name: string): FieldDefinition => {
   const map: Record<string, FieldDefinition> = {
     dataCode: { name: 'dataCode', label: 'DATA CODE', type: 'text', required: false, unique: false },
     status: { name: 'status', label: 'CURRENT STATUS', type: 'dropdown', required: true, unique: false, defaultValue: 'HOT LEADS' },
-    caseDetails: { name: 'caseDetails', label: 'CASE DETAILS', type: 'text', required: false, unique: false },
-    leadCategory: { name: 'leadCategory', label: 'LEAD CATEGORY', type: 'text', required: false, unique: false },
+    caseDetails: { name: 'caseDetails', label: 'CASE DETAILS', type: 'text', required: true, unique: false },
+    leadCategory: { name: 'leadCategory', label: 'LEAD CATEGORY', type: 'text', required: true, unique: false },
     loanType: { name: 'loanType', label: 'LOAN TYPE', type: 'dropdown', required: true, unique: false, defaultValue: 'SALARIED PERSONAL LOAN' },
-    notes: { name: 'notes', label: 'REMARKS', type: 'rich-text', required: false, unique: false },
+    notes: { name: 'notes', label: 'REMARKS', type: 'rich-text', required: true, unique: false },
     budget: { name: 'budget', label: 'LOAN AMOUNT', type: 'currency', required: true, unique: false },
     assignedTo: { name: 'assignedTo', label: 'ASSIGN TO AGENT', type: 'dropdown', required: true, unique: false },
     source: { name: 'source', label: 'SOURCE', type: 'text', required: false, unique: false },
     businessPartner: { name: 'businessPartner', label: 'BUSINESS PARTNERS', type: 'dropdown', required: true, unique: false },
     psm: { name: 'psm', label: 'PSM', type: 'text', required: true, unique: false },
-    assignToTeam: { name: 'assignToTeam', label: 'ASSIGN TO TEAM', type: 'dropdown', required: false, unique: false },
-    followUpDate: { name: 'followUpDate', label: 'FOLLOW-UP DATE', type: 'date', required: false, unique: false },
+    assignToTeam: { name: 'assignToTeam', label: 'ASSIGN TO TEAM', type: 'dropdown', required: true, unique: false },
+    followUpDate: { name: 'followUpDate', label: 'FOLLOW-UP DATE', type: 'date', required: true, unique: false },
 
     firstName: { name: 'firstName', label: 'FIRST NAME', type: 'text', required: true, unique: false },
     lastName: { name: 'lastName', label: 'LAST NAME', type: 'text', required: false, unique: false },
@@ -294,9 +294,17 @@ export default function RecordForm() {
         'firstName', 'lastName', 'company', 'phone', 'email', 'city', 'presentAddress',
         'pinCode', 'state', 'country', 'salary'
       ];
+      const mandatoryLeadFields = new Set([
+        'status', 'loanType', 'budget', 'businessPartner', 'assignedTo', 'psm', 'firstName',
+        'leadCategory', 'caseDetails', 'assignToTeam', 'followUpDate', 'notes'
+      ]);
       fieldsToProcess = allLeadFieldNames.map(name => {
         const found = activeModule.fields.find(f => f.name === name);
-        return found || getFallbackField(name);
+        const base = found ? { ...found } : getFallbackField(name);
+        if (mandatoryLeadFields.has(name)) {
+          base.required = true;
+        }
+        return base;
       });
     }
 
@@ -319,6 +327,11 @@ export default function RecordForm() {
       } else if (field.required) {
         if (field.type === 'email') {
           zField = z.string().email('Invalid email address.');
+        } else if (field.name === 'followUpDate') {
+          zField = z.string().min(1, `${field.label} is required.`).refine(
+            (val) => !val.startsWith('__raw__'),
+            'Please enter a valid Follow-up Date (dd/mm/yyyy).'
+          );
         } else {
           zField = z.string().min(1, `${field.label} is required.`);
         }
@@ -884,21 +897,7 @@ export default function RecordForm() {
               : 'The lead has been recorded successfully.'),
         type: 'success',
         onClose: () => {
-          const returnCampaign = location.state?.returnToCampaign || location.state?.campaignName || location.state?.campaign;
-          if (returnCampaign) {
-            navigate(`/my-campaign?campaign=${encodeURIComponent(returnCampaign)}`, {
-              state: {
-                autoOpenCampaign: returnCampaign,
-                returnTab: location.state?.returnTab,
-                returnPage: location.state?.returnPage,
-                returnPageSize: location.state?.returnPageSize
-              }
-            });
-          } else if (location.state?.fromCampaignLeadId) {
-            navigate('/my-campaign');
-          } else {
-            navigate(`/modules/${apiPath}`);
-          }
+          navigateBack();
         }
       });
     } catch (err: any) {
@@ -913,7 +912,7 @@ export default function RecordForm() {
     }
   };
 
-  const handleCancelForm = () => {
+  const navigateBack = () => {
     const returnCampaign = location.state?.returnToCampaign || location.state?.campaignName || location.state?.campaign;
     if (returnCampaign) {
       navigate(`/my-campaign?campaign=${encodeURIComponent(returnCampaign)}`, {
@@ -926,9 +925,23 @@ export default function RecordForm() {
       });
     } else if (location.state?.fromCampaignLeadId) {
       navigate('/my-campaign');
+    } else if (location.state?.returnTo) {
+      navigate(location.state.returnTo, {
+        state: {
+          returnPage: location.state.returnPage,
+          returnSearch: location.state.returnSearch,
+          focusLeadId: id || location.state.focusLeadId
+        }
+      });
+    } else if (window.history.state && window.history.state.idx > 0) {
+      navigate(-1);
     } else {
       navigate(`/modules/${apiPath}`);
     }
+  };
+
+  const handleCancelForm = () => {
+    navigateBack();
   };
 
   // Upload Document
@@ -1788,6 +1801,15 @@ export default function RecordForm() {
         {/* Title Bar with Action Buttons */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
           <div className="flex items-center gap-3.5">
+            <button
+              type="button"
+              onClick={navigateBack}
+              className="h-10 px-3.5 rounded-xl bg-white hover:bg-slate-50 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200/90 dark:border-slate-700 text-xs font-bold flex items-center gap-1.5 shadow-3xs transition-all cursor-pointer flex-shrink-0"
+              title="Go Back"
+            >
+              <Icons.ArrowLeft className="w-3.5 h-3.5 stroke-[2.5]" />
+              <span>Back</span>
+            </button>
             <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-purple-600 via-indigo-600 to-indigo-700 text-white flex items-center justify-center shadow-md shadow-indigo-500/20 flex-shrink-0">
               <Icons.UserPlus className="w-6 h-6 stroke-[2.2]" />
             </div>
@@ -2053,9 +2075,11 @@ export default function RecordForm() {
                   )}
                 </div>
 
-                {/* 6. Lead Category */}
+                {/* 6. Lead Category * */}
                 <div className="space-y-1.5 text-left">
-                  <label className={labelClass}>Lead Category</label>
+                  <label className={labelClass}>
+                    Lead Category <span className="text-red-500">*</span>
+                  </label>
                   <input
                     type="text"
                     {...register('leadCategory')}
@@ -2067,9 +2091,11 @@ export default function RecordForm() {
                   )}
                 </div>
 
-                {/* 7. Case Details */}
+                {/* 7. Case Details * */}
                 <div className="space-y-1.5 text-left">
-                  <label className={labelClass}>Case Details</label>
+                  <label className={labelClass}>
+                    Case Details <span className="text-red-500">*</span>
+                  </label>
                   <input
                     type="text"
                     {...register('caseDetails')}
@@ -2108,11 +2134,13 @@ export default function RecordForm() {
                 </div>
               </div>
 
-              {/* Row 3: Assign To Team, Assign To Agent *, PSM *, Follow-up Date */}
+              {/* Row 3: Assign To Team *, Assign To Agent *, PSM *, Follow-up Date * */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-                {/* 9. Assign To Team */}
+                {/* 9. Assign To Team * */}
                 <div className="space-y-1.5 text-left">
-                  <label className={labelClass}>Assign To Team</label>
+                  <label className={labelClass}>
+                    Assign To Team <span className="text-red-500">*</span>
+                  </label>
                   <select {...register('assignToTeam')} className={inputClass}>
                     <option value="" className="bg-white text-slate-500 font-semibold">-Select One-</option>
                     {allTeams.map((team) => (
@@ -2170,9 +2198,11 @@ export default function RecordForm() {
                   )}
                 </div>
 
-                {/* 12. Follow-up Date */}
+                {/* 12. Follow-up Date * */}
                 <div className="space-y-1.5 text-left">
-                  <label className={labelClass}>Follow-up Date</label>
+                  <label className={labelClass}>
+                    Follow-up Date <span className="text-red-500">*</span>
+                  </label>
                   <div className="relative">
                     <input
                       type="text"
@@ -2209,9 +2239,11 @@ export default function RecordForm() {
                 </div>
               </div>
 
-              {/* Row 4: Remarks (full width) */}
+              {/* Row 4: Remarks * (full width) */}
               <div className="space-y-1.5 text-left">
-                <label className={labelClass}>Remarks</label>
+                <label className={labelClass}>
+                  Remarks <span className="text-red-500">*</span>
+                </label>
                 <textarea
                   rows={3}
                   {...register('notes')}
