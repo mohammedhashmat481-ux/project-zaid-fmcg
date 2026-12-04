@@ -1613,10 +1613,11 @@ export default function ModuleView() {
 
   // Query records: campaigns fetch all (up to 500) so global stats & 10-per-page pagination work across all campaigns; leads use limit 10
   const isCampaignPath = apiPath === 'campaigns' || apiPath === 'campaignassignments';
+  const queryLimit = isCampaignPath ? 500 : 10;
   const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ['records', apiPath, debouncedSearchVal, filterField, filterVal, isCampaignPath ? 1 : page],
+    queryKey: ['records', apiPath, debouncedSearchVal, filterField, filterVal, isCampaignPath ? 1 : page, queryLimit],
     queryFn: async () => {
-      const limit = isCampaignPath ? 500 : 10;
+      const limit = queryLimit;
       const params: Record<string, any> = {
         page: isCampaignPath ? 1 : page,
         limit,

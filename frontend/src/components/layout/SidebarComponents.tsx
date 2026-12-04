@@ -81,9 +81,11 @@ export const SidebarItem = ({
         const parts = to.split('?')[0].split('/');
         const modulePath = parts[2];
         if (modulePath) {
+          const isCamp = modulePath === 'campaigns' || modulePath === 'campaignassignments';
+          const prefetchLimit = isCamp ? 500 : 10;
           queryClient.prefetchQuery({
-            queryKey: ['records', modulePath, '', '', '', 1],
-            queryFn: async () => (await api.get(`/records/${modulePath}?page=1&limit=10`)).data,
+            queryKey: ['records', modulePath, '', '', '', 1, prefetchLimit],
+            queryFn: async () => (await api.get(`/records/${modulePath}?page=1&limit=${prefetchLimit}`)).data,
             staleTime: 60000
           });
         }
