@@ -2467,8 +2467,7 @@ router.post('/transfer/leads', async (req, res) => {
             assignedToName: toAgentName
         });
         const updatedRows = await (0, postgres_1.queryPg)(`UPDATE custom_records
-       SET data = data || $1::jsonb,
-           updated_at = CURRENT_TIMESTAMP
+       SET data = data || $1::jsonb
        WHERE organization_id = $2
          AND module_id = $3
          AND (
@@ -2928,8 +2927,22 @@ router.post('/:apiPath', async (req, res) => {
                 recordData.leadNo = formattedLeadNo;
                 recordData.leadNumber = formattedLeadNo;
             }
-            if (String(recordData.status || '').trim().toUpperCase() === 'GIVEN LOGIN' && !recordData.loginDate) {
-                recordData.loginDate = new Date().toISOString();
+            const createStatusUpper = String(recordData.status || '').trim().toUpperCase();
+            const createNowIso = new Date().toISOString();
+            if (createStatusUpper.includes('HOT') && !recordData.hotDate) {
+                recordData.hotDate = createNowIso;
+            }
+            if (createStatusUpper === 'GIVEN LOGIN' && !recordData.loginDate) {
+                recordData.loginDate = createNowIso;
+            }
+            if (createStatusUpper.includes('APPROV') && !createStatusUpper.includes('PENDING') && !recordData.approvalDate) {
+                recordData.approvalDate = createNowIso;
+            }
+            if ((createStatusUpper.includes('DISBUS') || createStatusUpper.includes('DISBURS')) && !recordData.disbursalDate) {
+                recordData.disbursalDate = createNowIso;
+            }
+            if (recordData.dialedAt && !Array.isArray(recordData.dialHistory)) {
+                recordData.dialHistory = [typeof recordData.dialedAt === 'string' ? recordData.dialedAt : new Date(recordData.dialedAt).toISOString()];
             }
             // Data Code is strictly from campaign assignment, completely separate from Lead Number
             const incomingDataCode = (recordData.dataCode || recordData.data_code || recordData.code || '').toString().trim();
@@ -3245,11 +3258,47 @@ router.put('/:apiPath/:id', async (req, res) => {
             updateData.source = permanentSource;
             updateData.creatorName = permanentSource;
             updateData.createdByName = permanentSource;
-            // Record loginDate only when status is updated to GIVEN LOGIN
+            // Record stage conversion dates & dialHistory when status/follow-up is updated
             const prevStatusUpper = String(oldValues.status || '').trim().toUpperCase();
             const nextStatusUpper = String(updateData.status ?? oldValues.status ?? '').trim().toUpperCase();
+            const updateNowIso = new Date().toISOString();
+            if (nextStatusUpper.includes('HOT') && (!prevStatusUpper.includes('HOT') || !oldValues.hotDate) && !updateData.hotDate) {
+                updateData.hotDate = updateNowIso;
+            }
             if (nextStatusUpper === 'GIVEN LOGIN' && (prevStatusUpper !== 'GIVEN LOGIN' || !oldValues.loginDate) && !updateData.loginDate) {
-                updateData.loginDate = new Date().toISOString();
+                updateData.loginDate = updateNowIso;
+            }
+            if (nextStatusUpper.includes('APPROV') && !nextStatusUpper.includes('PENDING') && (!prevStatusUpper.includes('APPROV') || prevStatusUpper.includes('PENDING') || !oldValues.approvalDate) && !updateData.approvalDate) {
+                updateData.approvalDate = updateNowIso;
+            }
+            if ((nextStatusUpper.includes('DISBUS') || nextStatusUpper.includes('DISBURS')) && (!prevStatusUpper.includes('DISBUS') && !prevStatusUpper.includes('DISBURS') || !oldValues.disbursalDate) && !updateData.disbursalDate) {
+                updateData.disbursalDate = updateNowIso;
+            }
+            // Whenever a user works/updates a lead (status, dialStatus, followUpDate, remarks/notes, or explicit dial),
+            // keep dialedAt current AND preserve prior dial timestamps in dialHistory so today's follow-up calls count today
+            const isCallOrFollowupUpdate = updateData.dialedAt !== undefined ||
+                (updateData.status !== undefined && String(updateData.status).trim().toUpperCase() !== prevStatusUpper) ||
+                (updateData.dialStatus !== undefined && String(updateData.dialStatus).trim().toUpperCase() !== String(oldValues.dialStatus || '').trim().toUpperCase()) ||
+                (updateData.followUpDate !== undefined && String(updateData.followUpDate || '') !== String(oldValues.followUpDate || '')) ||
+                (updateData.notes !== undefined && String(updateData.notes || '') !== String(oldValues.notes || '')) ||
+                (updateData.remarks !== undefined && String(updateData.remarks || '') !== String(oldValues.remarks || ''));
+            if (isCallOrFollowupUpdate) {
+                const effectiveDialIso = updateData.dialedAt
+                    ? new Date(updateData.dialedAt).toISOString()
+                    : updateNowIso;
+                updateData.dialedAt = effectiveDialIso;
+                const existingHistory = Array.isArray(oldValues.dialHistory)
+                    ? [...oldValues.dialHistory]
+                    : (oldValues.dialedAt ? [new Date(oldValues.dialedAt).toISOString()] : []);
+                const effectiveMs = new Date(effectiveDialIso).getTime();
+                const alreadyLoggedRecently = existingHistory.some((ts) => {
+                    const t = new Date(ts).getTime();
+                    return !isNaN(t) && Math.abs(t - effectiveMs) < 60000;
+                });
+                if (!alreadyLoggedRecently) {
+                    existingHistory.push(effectiveDialIso);
+                }
+                updateData.dialHistory = existingHistory.slice(-30);
             }
             // Sync aliases on update
             if (updateData.loanAmount || updateData.budget || updateData.amount) {

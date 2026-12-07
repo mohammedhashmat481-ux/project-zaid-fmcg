@@ -839,6 +839,10 @@ export default function RecordForm() {
                 bankNames: partner,
                 status: finalStatus,
                 dialStatus: finalStatus,
+                dialedAt: new Date(),
+                dialedBy: finalCaller,
+                callerName: finalCaller,
+                callAttempts: Math.max(1, (location.state?.callAttempts as number) || 1),
                 source: finalCaller,
                 creatorName: finalCaller,
                 createdByName: finalCaller

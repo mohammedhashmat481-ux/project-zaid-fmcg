@@ -156,6 +156,7 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
            data->>'campaign' as campaign,
            data->>'campaignName' as "campaignName",
            data->>'dialedAt' as "dialedAt",
+           data->'dialHistory' as "dialHistory",
            data->>'dialStatus' as "dialStatus",
            data->>'status' as status,
            data->>'callAttempts' as "callAttempts",
@@ -190,6 +191,7 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
           campaign: r.campaign,
           campaignName: r.campaignName,
           dialedAt: r.dialedAt,
+          dialHistory: Array.isArray(r.dialHistory) ? r.dialHistory : [],
           dialStatus: r.dialStatus,
           status: r.status,
           callAttempts: r.callAttempts,
@@ -415,24 +417,7 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
     // Helper: Resolve the real date of an event (in Indian Standard Time UTC+05:30)
     // NEVER uses followUpDate for calls made (followUpDate is a scheduled future date!)
     const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-    const getEventDateParts = (lead: any, metricType: string) => {
-      const d = lead.data || {};
-      let rawDate: any = null;
-
-      if (metricType === 'callsMade' || metricType === 'leadsCalled') {
-        rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.updatedAt || lead.createdAt) : null);
-      } else if (metricType === 'hotLeads') {
-        rawDate = d.hotDate || lead.updatedAt || lead.createdAt;
-      } else if (metricType === 'logins') {
-        rawDate = d.loginDate || lead.updatedAt || lead.createdAt;
-      } else if (metricType === 'approved') {
-        rawDate = d.approvalDate || lead.updatedAt || lead.createdAt;
-      } else if (metricType === 'disbursed') {
-        rawDate = d.disbursalDate || lead.updatedAt || lead.createdAt;
-      } else {
-        rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.updatedAt || lead.createdAt) : null);
-      }
-
+    const toIstDateParts = (rawDate: any) => {
       if (!rawDate) return null;
       const dateObj = new Date(rawDate);
       const timeMs = dateObj.getTime();
@@ -452,8 +437,81 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
         month: istDate.getUTCMonth(), // 0 to 11
         day: istDate.getUTCDate(), // 1 to 31
         hour: istDate.getUTCHours(), // 0 to 23
-        dateStr: `${y}-${m}-${dayNumStr}`
+        dateStr: `${y}-${m}-${dayNumStr}`,
+        timeMs: validTimeMs
       };
+    };
+
+    const getEventDateParts = (lead: any, metricType: string) => {
+      const d = lead.data || {};
+      let rawDate: any = null;
+
+      if (metricType === 'callsMade' || metricType === 'leadsCalled') {
+        rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.updatedAt || lead.createdAt) : null);
+      } else if (metricType === 'hotLeads') {
+        rawDate = d.hotDate || lead.updatedAt || lead.createdAt;
+      } else if (metricType === 'logins') {
+        rawDate = d.loginDate || lead.updatedAt || lead.createdAt;
+      } else if (metricType === 'approved') {
+        rawDate = d.approvalDate || lead.updatedAt || lead.createdAt;
+      } else if (metricType === 'disbursed') {
+        rawDate = d.disbursalDate || lead.updatedAt || lead.createdAt;
+      } else {
+        rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.updatedAt || lead.createdAt) : null);
+      }
+
+      return toIstDateParts(rawDate);
+    };
+
+    // For callsMade / leadsCalled, return one date-part per distinct day (IST) the lead was dialed or converted,
+    // so follow-ups worked today from Today's Followups / Edit Lead also count in Calls Made today.
+    const getEventDatePartsList = (lead: any, metricType: string) => {
+      if (metricType !== 'callsMade' && metricType !== 'leadsCalled') {
+        const single = getEventDateParts(lead, metricType);
+        return single ? [single] : [];
+      }
+      if (!isLeadDialed(lead)) return [];
+
+      const d = lead.data || {};
+      const rawCandidates: any[] = [];
+      if (Array.isArray(d.dialHistory) && d.dialHistory.length > 0) {
+        rawCandidates.push(...d.dialHistory);
+      }
+      if (d.dialedAt) rawCandidates.push(d.dialedAt);
+      if (d.hotDate) rawCandidates.push(d.hotDate);
+      if (d.loginDate) rawCandidates.push(d.loginDate);
+      if (d.approvalDate) rawCandidates.push(d.approvalDate);
+      if (d.disbursalDate) rawCandidates.push(d.disbursalDate);
+
+      const stLower = (d.status || lead.status || '').toString().toLowerCase().trim();
+      const isStageConversion =
+        stLower.includes('hot') ||
+        stLower === 'given login' ||
+        (stLower.includes('approv') && !stLower.includes('pending')) ||
+        stLower.includes('disbus') ||
+        stLower.includes('disburs') ||
+        stLower.includes('closed won');
+
+      // For legacy stage conversions updated before hotDate/dialHistory was tracked, include updatedAt
+      if (
+        (!Array.isArray(d.dialHistory) || d.dialHistory.length === 0) &&
+        ((isStageConversion && !d.hotDate && !d.loginDate && !d.approvalDate && !d.disbursalDate) || !d.dialedAt)
+      ) {
+        if (lead.updatedAt) rawCandidates.push(lead.updatedAt);
+        else if (lead.createdAt) rawCandidates.push(lead.createdAt);
+      }
+
+      const byDate = new Map<string, NonNullable<ReturnType<typeof toIstDateParts>>>();
+      for (const raw of rawCandidates) {
+        const parts = toIstDateParts(raw);
+        if (!parts) continue;
+        const existing = byDate.get(parts.dateStr);
+        if (!existing || parts.timeMs >= existing.timeMs) {
+          byDate.set(parts.dateStr, parts);
+        }
+      }
+
+      return Array.from(byDate.values());
     };
 
     // Helper to check if lead matches a metric
@@ -554,8 +612,8 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
         rangeDays.forEach(d => { leadsByRangeDay[d.label] = []; });
 
         relevantLeads.forEach(l => {
-          const parts = getEventDateParts(l, metricKey);
-          if (parts) {
+          const partsList = getEventDatePartsList(l, metricKey);
+          partsList.forEach(parts => {
             if (isSingleDay) {
               if (parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay) {
                 let colName = '09:00 AM';
@@ -594,7 +652,7 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
               if (!leadsByMonth[parts.month]) leadsByMonth[parts.month] = [];
               leadsByMonth[parts.month].push(l);
             }
-          }
+          });
         });
 
         const rowData: Record<string, number> = {};
@@ -660,24 +718,24 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
 
     // 8. Compute KPI Hero Summary cards strictly scoped to the active period
     const isLeadInPeriod = (l: any, mKey: string): boolean => {
-      const parts = getEventDateParts(l, mKey);
-      if (!parts) return false;
-      if (period === 'daily') {
-        if (isSingleDay) {
-          return parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay;
-        } else {
-          return parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr;
+      const partsList = getEventDatePartsList(l, mKey);
+      return partsList.some((parts) => {
+        if (period === 'daily') {
+          if (isSingleDay) {
+            return parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay;
+          } else {
+            return parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr;
+          }
         }
-      }
-      const monthMatch = isAllMonths || parts.month === targetMonthIndex;
-      const yearMatch = isAllYears || parts.year === targetYear;
-      if (period === 'monthly') return monthMatch && yearMatch;
-      if (period === 'annually') return yearMatch;
-      return true;
+        const monthMatch = isAllMonths || parts.month === targetMonthIndex;
+        const yearMatch = isAllYears || parts.year === targetYear;
+        if (period === 'monthly') return monthMatch && yearMatch;
+        if (period === 'annually') return yearMatch;
+        return true;
+      });
     };
 
     const periodDialedLeads = filteredLeads.filter(l => isLeadDialed(l) && isLeadInPeriod(l, 'callsMade'));
-    const periodCallsMade = periodDialedLeads.length;
     const periodHotLeads = filteredLeads.filter(l => isLeadMetricMatch(l, 'hotLeads') && isLeadInPeriod(l, 'hotLeads')).length;
     const periodLogins = filteredLeads.filter(l => isLeadMetricMatch(l, 'logins') && isLeadInPeriod(l, 'logins')).length;
     const periodApproved = filteredLeads.filter(l => isLeadMetricMatch(l, 'approved') && isLeadInPeriod(l, 'approved')).length;
@@ -706,6 +764,8 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
     for (const mKey of metricKeys) {
       matrices[mKey] = buildMatrixForMetric(mKey, targetAchievementValue);
     }
+
+    const periodCallsMade = matrices['callsMade']?.grandTotal ?? periodDialedLeads.length;
 
     const responsePayload = {
       selectedDate: selectedDateStr,
