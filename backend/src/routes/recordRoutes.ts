@@ -3228,12 +3228,30 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       recordData.isLeadCreated = true;
       recordData.leadCreated = true;
 
-      // Brand new lead creation must start with 0 calls and Yet To Call unless explicitly dialed
-      if (recordData.callAttempts === undefined || !recordData.dialedAt) {
+      // Brand new raw campaign contacts start with 0 calls; pipeline leads created with an active status record dial timestamp & attempt
+      const createStatusCheck = String(recordData.status || '').trim().toUpperCase();
+      const isRawYetToCallCreate = !createStatusCheck || createStatusCheck === 'NEW' || createStatusCheck === 'YET TO CALL' || createStatusCheck === 'NOT CALLED';
+      if (isRawYetToCallCreate && (recordData.callAttempts === undefined || !recordData.dialedAt)) {
         recordData.callAttempts = 0;
         delete recordData.dialedAt;
         if (!recordData.dialStatus) {
           recordData.dialStatus = 'Yet To Call';
+        }
+      } else {
+        if (!recordData.dialedAt) {
+          recordData.dialedAt = new Date().toISOString();
+        }
+        if (!recordData.callAttempts || Number(recordData.callAttempts) < 1) {
+          recordData.callAttempts = 1;
+        }
+        if (!recordData.dialStatus) {
+          recordData.dialStatus = recordData.status || 'HOT LEADS';
+        }
+        if (!recordData.dialedBy) {
+          recordData.dialedBy = permanentCreator;
+        }
+        if (!recordData.callerName) {
+          recordData.callerName = permanentCreator;
         }
       }
 

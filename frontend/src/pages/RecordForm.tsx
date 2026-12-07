@@ -792,8 +792,11 @@ export default function RecordForm() {
             : 'Telecaller';
           const finalCaller = data.source || location.state?.source || loggedInName;
 
+          const campaignNameVal = location.state?.campaignName || location.state?.campaign || location.state?.returnToCampaign || '';
+
           await api.put(`/records/leads/${fromCampaignLeadId}`, {
             ...data,
+            ...(campaignNameVal ? { campaign: campaignNameVal, campaignName: campaignNameVal } : {}),
             businessPartner: firstPartner,
             bankPartner: firstPartner,
             bank: firstPartner,
@@ -832,6 +835,7 @@ export default function RecordForm() {
               const partner = effectivePartners[i];
               await api.post(`/records/leads`, {
                 ...data,
+                ...(campaignNameVal ? { campaign: campaignNameVal, campaignName: campaignNameVal } : {}),
                 businessPartner: partner,
                 bankPartner: partner,
                 bank: partner,
@@ -843,6 +847,12 @@ export default function RecordForm() {
                 dialedBy: finalCaller,
                 callerName: finalCaller,
                 callAttempts: Math.max(1, (location.state?.callAttempts as number) || 1),
+                isLeadCreated: true,
+                leadCreated: true,
+                pipelineAssignedTo: data.assignedTo,
+                assignedToName: data.assignedToName || data.assignedTo,
+                assignToTeam: data.assignToTeam,
+                pendingAt: data.assignToTeam,
                 source: finalCaller,
                 creatorName: finalCaller,
                 createdByName: finalCaller
@@ -850,11 +860,23 @@ export default function RecordForm() {
             }
           }
         } else {
+          const freshDialPayload = {
+            dialStatus: data.status || 'HOT LEADS',
+            dialedAt: new Date(),
+            dialedBy: creatorOrAssignee,
+            callerName: creatorOrAssignee,
+            callAttempts: 1,
+            isLeadCreated: true,
+            leadCreated: true,
+            assignedToName: data.assignedToName || data.assignedTo,
+            pendingAt: data.assignToTeam
+          };
           // Fresh lead creation: if multiple business partners are selected, create a separate lead for each partner!
           if (effectivePartners.length > 1) {
             for (const partner of effectivePartners) {
               await api.post(`/records/${apiPath}`, {
                 ...data,
+                ...freshDialPayload,
                 businessPartner: partner,
                 bankPartner: partner,
                 bank: partner,
@@ -863,7 +885,10 @@ export default function RecordForm() {
               });
             }
           } else {
-            await api.post(`/records/${apiPath}`, data);
+            await api.post(`/records/${apiPath}`, {
+              ...data,
+              ...freshDialPayload
+            });
           }
         }
       }
