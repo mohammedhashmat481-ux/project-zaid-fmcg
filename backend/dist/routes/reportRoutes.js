@@ -218,9 +218,13 @@ router.get('/campaign-matrix', async (req, res) => {
                 targetUserNames.add(full);
             }
         });
-        // Helper: Strictly resolve a lead/assignment to exactly one canonical caller/creator name
+        const campaignNameSet = new Set(registeredCampaignNames.map((n) => n.toLowerCase().trim()).filter(Boolean));
+        // Helper: Strictly resolve a lead/assignment to exactly one canonical real user name
+        // Never resolves to campaign names (e.g. KPTCL-DEMO, TEST 90K-29-10) or non-user strings
         const resolveCallerName = (item, metricType) => {
             const d = item.data || {};
+            const itemCamp1 = (d.campaign || '').toString().trim().toLowerCase();
+            const itemCamp2 = (d.campaignName || '').toString().trim().toLowerCase();
             let candidateList = [];
             if (metricType === 'callsMade' || metricType === 'leadsCalled') {
                 // Person who actually initiated, dialed, or created/updated the lead
@@ -282,20 +286,20 @@ router.get('/campaign-matrix', async (req, res) => {
                 if (!cand)
                     continue;
                 const str = String(cand).trim();
-                if (!str || ['unassigned', 'n/a', 'null', 'excel import', 'system', 'undefined'].includes(str.toLowerCase())) {
+                const lower = str.toLowerCase();
+                if (!str ||
+                    ['unassigned', 'n/a', 'null', 'excel import', 'system', 'undefined', 'telecaller', 'ink crm', 'direct'].includes(lower) ||
+                    campaignNameSet.has(lower) ||
+                    (itemCamp1 && lower === itemCamp1) ||
+                    (itemCamp2 && lower === itemCamp2)) {
                     continue;
                 }
-                const lower = str.toLowerCase();
                 if (callerLookup.has(lower)) {
                     return callerLookup.get(lower);
                 }
                 for (const c of orderedCallersList) {
                     if (c.toLowerCase() === lower)
                         return c;
-                }
-                // If not found in users table, but is a valid readable human name (not a mongo/UUID hash)
-                if (!/^[0-9a-f]{24}$/i.test(str) && !/^[0-9a-f-]{36}$/i.test(str)) {
-                    return str;
                 }
             }
             return null;
@@ -316,18 +320,6 @@ router.get('/campaign-matrix', async (req, res) => {
         }
         else {
             callerNames = [...orderedCallersList];
-            filteredLeads.forEach((l) => {
-                const caller = resolveCallerName(l, 'callsMade');
-                if (caller && !callerNames.includes(caller)) {
-                    callerNames.push(caller);
-                }
-            });
-            filteredAssignments.forEach((a) => {
-                const caller = resolveCallerName(a, 'callsMade');
-                if (caller && !callerNames.includes(caller)) {
-                    callerNames.push(caller);
-                }
-            });
         }
         if (callerNames.length === 0) {
             callerNames = isFilteredByUserOrRole ? ['Selected User'] : ['Super Admin', 'Telecaller'];
@@ -337,7 +329,9 @@ router.get('/campaign-matrix', async (req, res) => {
             '',
             'new',
             'yet to call',
+            'yet to dial',
             'not called',
+            'not dialed',
             'unassigned',
             'null',
             'undefined'
@@ -360,9 +354,6 @@ router.get('/campaign-matrix', async (req, res) => {
             // Dashboard lead status check (Hot, Warm, Cool, Followup, Login, Document Pending, Status Pending, Approved, Disbursed, Rejected, etc.)
             const st = (d.status || lead.status || '').toString().toLowerCase().trim();
             if (st && !UNCALLED_STATUSES.has(st))
-                return true;
-            const cat = (d.leadCategory || '').toString().toLowerCase().trim();
-            if (cat && !UNCALLED_STATUSES.has(cat))
                 return true;
             return false;
         };
