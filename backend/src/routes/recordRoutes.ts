@@ -2652,6 +2652,8 @@ router.get('/transfer/lead-counts', async (req: Request, res: Response): Promise
       return;
     }
 
+    const realLeadRegexStr = await getRealLeadRegex(req.organizationId);
+
     const [users, rows] = await Promise.all([
       User.find({ organizationId: req.organizationId })
         .select('_id firstName lastName name email')
@@ -2662,9 +2664,14 @@ router.get('/transfer/lead-counts', async (req: Request, res: Response): Promise
            LOWER(TRIM(COALESCE(data->>'assignedToName', ''))) AS assigned_to_name,
            COUNT(*)::int AS cnt
          FROM custom_records
-         WHERE organization_id = $1 AND module_id = $2
+         WHERE organization_id = $1
+           AND module_id = $2
+           AND (
+             COALESCE(data->>'status', '') ~* $3
+             OR COALESCE(data->>'leadStatus', '') ~* $3
+           )
          GROUP BY 1, 2`,
-        [req.organizationId, moduleDef._id]
+        [req.organizationId, moduleDef._id, realLeadRegexStr]
       )
     ]);
 
@@ -2729,6 +2736,8 @@ router.post('/transfer/leads', async (req: Request, res: Response): Promise<void
       )
     );
 
+    const realLeadRegexStr = await getRealLeadRegex(req.organizationId);
+
     const patchJson = JSON.stringify({
       assignedTo: toAgentName,
       assignedToName: toAgentName
@@ -2744,8 +2753,12 @@ router.post('/transfer/leads', async (req: Request, res: Response): Promise<void
            LOWER(TRIM(COALESCE(data->>'assignedTo', ''))) = ANY($4::text[])
            OR LOWER(TRIM(COALESCE(data->>'assignedToName', ''))) = ANY($4::text[])
          )
+         AND (
+           COALESCE(data->>'status', '') ~* $5
+           OR COALESCE(data->>'leadStatus', '') ~* $5
+         )
        RETURNING id`,
-      [patchJson, req.organizationId, moduleDef._id, sourceKeys]
+      [patchJson, req.organizationId, moduleDef._id, sourceKeys, realLeadRegexStr]
     );
     const modifiedCount = updatedRows ? updatedRows.length : 0;
 
