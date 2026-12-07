@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import * as Icons from 'lucide-react';
@@ -161,10 +161,21 @@ export default function FunnelAnalyticsDashboard({
   const [fromDate, setFromDate] = useState<string>(getTodayStr);
   const [toDate, setToDate] = useState<string>(getTodayStr);
   const [selectedMonth, setSelectedMonth] = useState<string>(() => {
-    const m = new Date().getMonth() + 1;
-    return m < 10 ? `0${m}` : `${m}`;
+    try {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', month: '2-digit' }).format(new Date());
+    } catch {
+      const m = new Date().getMonth() + 1;
+      return m < 10 ? `0${m}` : `${m}`;
+    }
   });
-  const [selectedYear, setSelectedYear] = useState<string>(() => String(new Date().getFullYear()));
+  const [selectedYear, setSelectedYear] = useState<string>(() => {
+    try {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric' }).format(new Date());
+    } catch {
+      return String(new Date().getFullYear());
+    }
+  });
+  const forceRefreshRef = useRef<boolean>(false);
 
   const [usersList, setUsersList] = useState<any[]>([]);
   const [rolesList, setRolesList] = useState<any[]>([]);
@@ -220,6 +231,8 @@ export default function FunnelAnalyticsDashboard({
   const { data: matrixResponse, isLoading: loading, refetch } = useQuery({
     queryKey: ['campaign-matrix-report', period, selectedCampaign, fromDate, toDate, selectedMonth, selectedYear, selectedUser, selectedRole],
     queryFn: async () => {
+      const shouldRefresh = forceRefreshRef.current;
+      forceRefreshRef.current = false;
       const res = await api.get('/reports/campaign-matrix', {
         params: {
           period,
@@ -231,7 +244,8 @@ export default function FunnelAnalyticsDashboard({
           month: selectedMonth,
           year: selectedYear,
           userId: selectedUser,
-          roleId: selectedRole
+          roleId: selectedRole,
+          ...(shouldRefresh ? { refresh: 'true' } : {})
         }
       });
       return res.data;
@@ -240,6 +254,11 @@ export default function FunnelAnalyticsDashboard({
     gcTime: 15 * 60 * 1000,
     placeholderData: keepPreviousData
   });
+
+  const handleLiveRefresh = () => {
+    forceRefreshRef.current = true;
+    refetch();
+  };
 
   const activeMetricConfig = useMemo(
     () => METRIC_CONFIGS.find((c) => c.key === selectedMetric) || METRIC_CONFIGS[2],
@@ -370,7 +389,7 @@ export default function FunnelAnalyticsDashboard({
 
             <button
               type="button"
-              onClick={() => refetch()}
+              onClick={handleLiveRefresh}
               disabled={loading}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700/60 text-slate-700 dark:text-slate-200 transition-colors shadow-2xs cursor-pointer"
               title="Refresh live funnel data"
@@ -403,7 +422,7 @@ export default function FunnelAnalyticsDashboard({
 
             <button
               type="button"
-              onClick={() => refetch()}
+              onClick={handleLiveRefresh}
               disabled={loading}
               className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-xs font-black text-white bg-[#0284c7] hover:bg-[#0369a1] active:scale-[0.98] transition-all shadow-sm shadow-sky-600/20 cursor-pointer self-start sm:self-auto"
             >

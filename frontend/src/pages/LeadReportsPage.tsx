@@ -15,7 +15,13 @@ export default function LeadReportsPage() {
   const { showToast } = useToastStore();
   // Multi-Select Filter States with Checkboxes
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
-  const [selectedYears, setSelectedYears] = useState<string[]>(['2026']);
+  const [selectedYears, setSelectedYears] = useState<string[]>(() => {
+    try {
+      return [new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric' }).format(new Date())];
+    } catch {
+      return ['2026'];
+    }
+  });
   const [selectedStatuses, setSelectedStatuses] = useState<string[]>([]);
   const [selectedLoanTypes, setSelectedLoanTypes] = useState<string[]>([]);
   const [selectedKpiCard, setSelectedKpiCard] = useState<string>('ALL LEADS');
@@ -26,45 +32,50 @@ export default function LeadReportsPage() {
     'July', 'August', 'September', 'October', 'November', 'December'
   ];
   const years = ['2024', '2025', '2026', '2027'];
-  
-  const statusOptions = [
+
+  const fallbackStatusOptions = [
     'HOT LEADS',
     'WARM LEADS',
-    'CEBIL PENDING',
+    'COOL LEAD',
+    'CALL BACK',
+    'GIVEN LOGIN',
+    'CIBIL PENDING',
     'DOCUMENT PENDING',
+    'STATUS PENDING',
     'APPROVAL PENDING',
     'APPROVED BUT NOT DISBUSE',
     'DISBUSED',
     'REJECTED',
     'FOLLOWUP',
     'DROPPED',
-    'PENDING'
+    'PENDING',
+    'DEMO LEADS'
   ];
 
-  // Master Product Names matching website database (from Products module)
-  const loanTypes = [
+  // Fallback master product names merged with configured DB products
+  const fallbackLoanTypes = [
     'SALARIED PERSONAL LOAN',
     'BUSINESS LOAN',
     'HOME LOAN',
     'LAP'
   ];
 
-  // High performance React Query with cache
-  const { data: reportData, isLoading: loading, refetch: fetchReportData } = useQuery<{ leads: any[]; campaignsList: string[] }>({
+  // High performance React Query backed by /reports/lead-reports (full pipeline leads, no 100-record cap)
+  const { data: reportData, isLoading: loading, refetch: fetchReportData } = useQuery<{
+    leads: any[];
+    campaignsList: string[];
+    statusesList: string[];
+    loanTypesList: string[];
+  }>({
     queryKey: ['lead-reports-dataset'],
     queryFn: async () => {
-      const [leadsRes, campRes] = await Promise.all([
-        api.get('/records/leads?limit=100').catch(() => ({ data: [] })),
-        api.get('/records/campaigns?limit=100').catch(() => ({ data: [] }))
-      ]);
-
-      const allRecords: any[] = leadsRes.data?.records || leadsRes.data || [];
-      const fetchedCampaigns = (campRes.data?.records || []).map((c: any) => c.data?.campaignName || c.name).filter(Boolean);
-      const leadCampaigns = allRecords.map((l: any) => l.data?.campaign || l.data?.campaignName || l.campaignName).filter(Boolean);
-
+      const res = await api.get('/reports/lead-reports');
+      const d = res.data || {};
       return {
-        leads: allRecords,
-        campaignsList: Array.from(new Set([...fetchedCampaigns, ...leadCampaigns]))
+        leads: Array.isArray(d.leads) ? d.leads : [],
+        campaignsList: Array.isArray(d.campaignsList) ? d.campaignsList : [],
+        statusesList: Array.isArray(d.statusesList) ? d.statusesList : [],
+        loanTypesList: Array.isArray(d.loanTypesList) ? d.loanTypesList : []
       };
     },
     staleTime: 60000,
@@ -74,67 +85,69 @@ export default function LeadReportsPage() {
 
   const leads: any[] = reportData?.leads || [];
   const campaignsList: string[] = reportData?.campaignsList || [];
+  const statusOptions: string[] = reportData?.statusesList?.length
+    ? Array.from(new Set([...reportData.statusesList, ...fallbackStatusOptions]))
+    : fallbackStatusOptions;
+  const loanTypes: string[] = reportData?.loanTypesList?.length
+    ? Array.from(new Set([...reportData.loanTypesList, ...fallbackLoanTypes]))
+    : fallbackLoanTypes;
 
   const handleFilterClick = () => {
     fetchReportData();
     showToast('Applied multi-select filter conditions.', 'info');
   };
 
-  // Filter leads based on selected criteria and active KPI card
-  const filteredLeads = leads.filter((item) => {
+  // Helper: check KPI card stage match for a lead record
+  const matchesKpiStage = (item: any, label: string): boolean => {
+    const s = (item.data?.status || item.status || '').toUpperCase().trim();
+    if (!label || label === 'ALL LEADS' || label === 'PIPELINE VALUE') return true;
+    if (label === 'HOT LEAD') return s.includes('HOT');
+    if (label === 'WARM LEAD') return s.includes('WARM');
+    if (label === 'COOL LEAD') return s.includes('COOL');
+    if (label === 'CALL BACK') return s.includes('CALL BACK') || s.includes('CALLBACK');
+    if (label === 'GIVEN LOGIN') return s.includes('LOGIN');
+    if (label === 'CIBIL PENDING') return s.includes('CIBIL') || s.includes('CEBIL');
+    if (label === 'DOCCUMENT PENDING') return s.includes('DOC') || s.includes('DOCUMENT');
+    if (label === 'STATUS PENDING') return s.includes('STATUS PENDING');
+    if (label === 'APPROVED') return s.includes('APPROVED') && !s.includes('NOT DISBUSE');
+    if (label === 'DISBURSED') return s.includes('DISBURS') || s.includes('DISBUSED');
+    if (label === 'REJECT') return s.includes('REJECT');
+    if (label === 'FOLLOW-UP') return s.includes('FOLLOW');
+    if (label === 'DROPPED') return s.includes('DROP');
+    if (label === 'PENDING') return s === 'PENDING' || (s.includes('PENDING') && !s.includes('CIBIL') && !s.includes('CEBIL') && !s.includes('DOC') && !s.includes('STATUS') && !s.includes('APPROVAL'));
+    if (label === 'DEMO LEADS') return s.includes('DEMO');
+    return false;
+  };
+
+  // First apply dropdown filters (Month, Year, Campaign, Status, Loan Type) in IST so both KPI cards and table stay in sync
+  const dropdownFilteredLeads = leads.filter((item) => {
     const data = item.data || {};
     const itemStatus = (data.status || '').toLowerCase().trim();
-    const itemStatusUpper = (data.status || '').toUpperCase().trim();
 
-    // 1. Interactive 17-Card Status Match
-    if (selectedKpiCard && selectedKpiCard !== 'ALL LEADS' && selectedKpiCard !== 'PIPELINE VALUE') {
-      let cardMatch = false;
-      if (selectedKpiCard === 'HOT LEAD') cardMatch = itemStatusUpper.includes('HOT');
-      else if (selectedKpiCard === 'WARM LEAD') cardMatch = itemStatusUpper.includes('WARM');
-      else if (selectedKpiCard === 'COOL LEAD') cardMatch = itemStatusUpper.includes('COOL');
-      else if (selectedKpiCard === 'CALL BACK') cardMatch = itemStatusUpper.includes('CALL BACK') || itemStatusUpper.includes('CALLBACK');
-      else if (selectedKpiCard === 'GIVEN LOGIN') cardMatch = itemStatusUpper.includes('LOGIN');
-      else if (selectedKpiCard === 'CIBIL PENDING') cardMatch = itemStatusUpper.includes('CIBIL') || itemStatusUpper.includes('CEBIL');
-      else if (selectedKpiCard === 'DOCCUMENT PENDING') cardMatch = itemStatusUpper.includes('DOC') || itemStatusUpper.includes('DOCUMENT');
-      else if (selectedKpiCard === 'STATUS PENDING') cardMatch = itemStatusUpper.includes('STATUS PENDING');
-      else if (selectedKpiCard === 'APPROVED') cardMatch = itemStatusUpper.includes('APPROVED') && !itemStatusUpper.includes('NOT DISBUSE');
-      else if (selectedKpiCard === 'DISBURSED') cardMatch = itemStatusUpper.includes('DISBURS') || itemStatusUpper.includes('DISBUSED');
-      else if (selectedKpiCard === 'REJECT') cardMatch = itemStatusUpper.includes('REJECT');
-      else if (selectedKpiCard === 'FOLLOW-UP') cardMatch = itemStatusUpper.includes('FOLLOW');
-      else if (selectedKpiCard === 'DROPPED') cardMatch = itemStatusUpper.includes('DROP');
-      else if (selectedKpiCard === 'PENDING') cardMatch = itemStatusUpper === 'PENDING' || (itemStatusUpper.includes('PENDING') && !itemStatusUpper.includes('CIBIL') && !itemStatusUpper.includes('CEBIL') && !itemStatusUpper.includes('DOC') && !itemStatusUpper.includes('STATUS') && !itemStatusUpper.includes('APPROVAL'));
-      else if (selectedKpiCard === 'DEMO LEADS') cardMatch = itemStatusUpper.includes('DEMO');
-      
-      if (!cardMatch) return false;
-    }
-
-    // 2. Multi-Select Status Dropdown match
     const statusMatch = selectedStatuses.length === 0 || selectedStatuses.some(s => {
       const sLower = s.toLowerCase().trim();
       return itemStatus === sLower || itemStatus.includes(sLower) || sLower.includes(itemStatus);
     });
-    
-    // 3. Campaign match
+
     const leadCamp = (data.campaign || data.campaignName || item.campaignName || '').trim();
     const campaignMatch = selectedCampaigns.length === 0 || selectedCampaigns.some(c => c.toLowerCase() === leadCamp.toLowerCase() || leadCamp.toLowerCase().includes(c.toLowerCase()));
 
-    // 4. Match product/loanType with tolerance for defaults & substrings
-    const rawLoan = (data.loanType || data.serviceType || data.product || 'SALARIED PERSONAL LOAN').trim().toLowerCase();
-    const loanMatch = selectedLoanTypes.length === 0 || selectedLoanTypes.some(l => {
+    const rawLoan = (data.loanType || data.serviceType || data.product || '').trim().toLowerCase();
+    const loanMatch = selectedLoanTypes.length === 0 || (!!rawLoan && selectedLoanTypes.some(l => {
       const selected = l.trim().toLowerCase();
       if (selected.includes('personal') && (rawLoan.includes('personal') || rawLoan.includes('salaried'))) return true;
       if (selected.includes('lap') && (rawLoan.includes('lap') || rawLoan.includes('property'))) return true;
       return rawLoan.includes(selected) || selected.includes(rawLoan);
-    });
+    }));
 
-    // 5. Date (month & year) match
     let dateMatch = true;
     const rawDate = item.createdAt || data.createdAt || data.date;
     if (rawDate && (selectedMonths.length > 0 || selectedYears.length > 0)) {
       const d = new Date(rawDate);
       if (!isNaN(d.getTime())) {
-        const itemYear = String(d.getFullYear());
-        const itemMonth = months[d.getMonth()];
+        const istDate = new Date(d.getTime() + 5.5 * 60 * 60 * 1000);
+        const itemYear = String(istDate.getUTCFullYear());
+        const itemMonth = months[istDate.getUTCMonth()];
         if (selectedYears.length > 0 && !selectedYears.includes(itemYear)) dateMatch = false;
         if (selectedMonths.length > 0 && !selectedMonths.includes(itemMonth)) dateMatch = false;
       }
@@ -142,6 +155,9 @@ export default function LeadReportsPage() {
 
     return statusMatch && loanMatch && campaignMatch && dateMatch;
   });
+
+  // Then apply selected KPI card filter for the table & pipeline volume
+  const filteredLeads = dropdownFilteredLeads.filter((item) => matchesKpiStage(item, selectedKpiCard));
 
   const exportCSV = () => {
     if (filteredLeads.length === 0) {
@@ -173,44 +189,18 @@ export default function LeadReportsPage() {
     return `${m[d.getMonth()]} ${d.getDate()} ${d.getFullYear()}, ${hours}:${minutes} ${ampm}`;
   };
 
-  // Compute summary stats for the hero cards
+  // Compute summary stats for the hero cards from real filtered records (no synthetic fallbacks)
   const totalAmount = filteredLeads.reduce((acc, item) => {
     const data = item.data || {};
-    const amt = Number(data.amount || data.loanAmount || data.budget || 250000);
+    const amt = Number(data.amount || data.loanAmount || data.budget || 0);
     return acc + (isNaN(amt) ? 0 : amt);
   }, 0);
 
-  const hotAndConvertedCount = filteredLeads.filter((item) => {
-    const st = (item.data?.status || item.status || '').toLowerCase();
-    return st.includes('hot') || st.includes('approved') || st.includes('disburs');
-  }).length;
+  // Compute counts and percentage for all 17 KPI cards respecting active dropdown filters
+  const totalLeadsCount = dropdownFilteredLeads.length;
 
-  const hotRate = filteredLeads.length > 0 ? Math.round((hotAndConvertedCount / filteredLeads.length) * 100) : 0;
-
-  // Compute counts and percentage for all 17 KPI cards from live leads data
-  const totalLeadsCount = leads.length;
-  
   const getCardCount = (label: string): number => {
-    return leads.filter((item) => {
-      const s = (item.data?.status || item.status || '').toUpperCase().trim();
-      if (label === 'ALL LEADS') return true;
-      if (label === 'HOT LEAD') return s.includes('HOT');
-      if (label === 'WARM LEAD') return s.includes('WARM');
-      if (label === 'COOL LEAD') return s.includes('COOL');
-      if (label === 'CALL BACK') return s.includes('CALL BACK') || s.includes('CALLBACK');
-      if (label === 'GIVEN LOGIN') return s.includes('LOGIN');
-      if (label === 'CIBIL PENDING') return s.includes('CIBIL') || s.includes('CEBIL');
-      if (label === 'DOCCUMENT PENDING') return s.includes('DOC') || s.includes('DOCUMENT');
-      if (label === 'STATUS PENDING') return s.includes('STATUS PENDING');
-      if (label === 'APPROVED') return s.includes('APPROVED') && !s.includes('NOT DISBUSE');
-      if (label === 'DISBURSED') return s.includes('DISBURS') || s.includes('DISBUSED');
-      if (label === 'REJECT') return s.includes('REJECT');
-      if (label === 'FOLLOW-UP') return s.includes('FOLLOW');
-      if (label === 'DROPPED') return s.includes('DROP');
-      if (label === 'PENDING') return s === 'PENDING' || (s.includes('PENDING') && !s.includes('CIBIL') && !s.includes('CEBIL') && !s.includes('DOC') && !s.includes('STATUS') && !s.includes('APPROVAL'));
-      if (label === 'DEMO LEADS') return s.includes('DEMO');
-      return false;
-    }).length;
+    return dropdownFilteredLeads.filter((item) => matchesKpiStage(item, label)).length;
   };
 
   const statusCardsList = [
@@ -512,14 +502,8 @@ export default function LeadReportsPage() {
                   const loanType = (data.loanType || data.loanProduct || data.product || 'SALARIED PERSONAL LOAN').toUpperCase();
                   const bankNames = data.bankNames || data.bank || data.businessPartner || 'N/A';
                   
-                  // Source (Creator Name)
-                  const campaignNames = [
-                    'Q3 SME Business Expansion Drive',
-                    'Salaried Personal Loan Express',
-                    'Diwali Festive Loan Bonanza',
-                    'Home Loan Super Saver Scheme',
-                    'Ink CRM'
-                  ];
+                  // Source (Creator Name) - never fall back to registered campaign names
+                  const registeredCampLower = new Set(campaignsList.map((c) => c.toLowerCase().trim()));
                   const assignedPerson = String(
                     (data.assignedTo && typeof data.assignedTo === 'object' ? `${data.assignedTo.firstName || ''} ${data.assignedTo.lastName || ''}`.trim() : data.assignedTo) ||
                     (data.assignedAgent && typeof data.assignedAgent === 'object' ? `${data.assignedAgent.firstName || ''} ${data.assignedAgent.lastName || ''}`.trim() : data.assignedAgent) ||
@@ -529,13 +513,15 @@ export default function LeadReportsPage() {
                     ''
                   ).trim();
 
-                  let source = data.creatorName || (data.source && !campaignNames.includes(data.source) ? data.source : '');
+                  const rawSrc = String(data.source || '').trim();
+                  const isCampSrc = rawSrc && (registeredCampLower.has(rawSrc.toLowerCase()) || rawSrc === campName);
+                  let source = data.creatorName || data.createdByName || (!isCampSrc ? rawSrc : '');
                   if (!source || (source.toLowerCase() === 'super admin' && assignedPerson && assignedPerson.toLowerCase() !== 'super admin') || source === 'Ink CRM') {
                     source = assignedPerson || source || 'Telecaller';
                   }
 
                   // PSM
-                  let psm = data.psm || data.psmName || 'Vikram Patel';
+                  let psm = data.psm || data.psmName || 'N/A';
                   if (typeof psm === 'string' && psm.includes(',')) {
                     psm = Array.from(new Set(psm.split(',').map(s => s.trim()))).join(', ');
                   }

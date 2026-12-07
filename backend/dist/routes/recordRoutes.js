@@ -3281,17 +3281,38 @@ router.put('/:apiPath/:id', async (req, res) => {
             const prevStatusUpper = String(oldValues.status || '').trim().toUpperCase();
             const nextStatusUpper = String(updateData.status ?? oldValues.status ?? '').trim().toUpperCase();
             const updateNowIso = new Date().toISOString();
-            if (nextStatusUpper.includes('HOT') && (!prevStatusUpper.includes('HOT') || !oldValues.hotDate) && !updateData.hotDate) {
-                updateData.hotDate = updateNowIso;
+            const legacyFallbackIso = oldValues.dialedAt || record.updatedAt || record.createdAt || updateNowIso;
+            if (nextStatusUpper.includes('HOT') && !updateData.hotDate) {
+                if (!prevStatusUpper.includes('HOT')) {
+                    updateData.hotDate = updateNowIso;
+                }
+                else if (!oldValues.hotDate) {
+                    updateData.hotDate = legacyFallbackIso;
+                }
             }
-            if (nextStatusUpper === 'GIVEN LOGIN' && (prevStatusUpper !== 'GIVEN LOGIN' || !oldValues.loginDate) && !updateData.loginDate) {
-                updateData.loginDate = updateNowIso;
+            if (nextStatusUpper === 'GIVEN LOGIN' && !updateData.loginDate) {
+                if (prevStatusUpper !== 'GIVEN LOGIN') {
+                    updateData.loginDate = updateNowIso;
+                }
+                else if (!oldValues.loginDate) {
+                    updateData.loginDate = legacyFallbackIso;
+                }
             }
-            if (nextStatusUpper.includes('APPROV') && !nextStatusUpper.includes('PENDING') && (!prevStatusUpper.includes('APPROV') || prevStatusUpper.includes('PENDING') || !oldValues.approvalDate) && !updateData.approvalDate) {
-                updateData.approvalDate = updateNowIso;
+            if (nextStatusUpper.includes('APPROV') && !nextStatusUpper.includes('PENDING') && !updateData.approvalDate) {
+                if (!prevStatusUpper.includes('APPROV') || prevStatusUpper.includes('PENDING')) {
+                    updateData.approvalDate = updateNowIso;
+                }
+                else if (!oldValues.approvalDate) {
+                    updateData.approvalDate = legacyFallbackIso;
+                }
             }
-            if ((nextStatusUpper.includes('DISBUS') || nextStatusUpper.includes('DISBURS')) && (!prevStatusUpper.includes('DISBUS') && !prevStatusUpper.includes('DISBURS') || !oldValues.disbursalDate) && !updateData.disbursalDate) {
-                updateData.disbursalDate = updateNowIso;
+            if ((nextStatusUpper.includes('DISBUS') || nextStatusUpper.includes('DISBURS')) && !updateData.disbursalDate) {
+                if (!prevStatusUpper.includes('DISBUS') && !prevStatusUpper.includes('DISBURS')) {
+                    updateData.disbursalDate = updateNowIso;
+                }
+                else if (!oldValues.disbursalDate) {
+                    updateData.disbursalDate = legacyFallbackIso;
+                }
             }
             // Whenever a user works/updates a lead (status, dialStatus, followUpDate, remarks/notes, or explicit dial),
             // keep dialedAt current AND preserve prior dial timestamps in dialHistory so today's follow-up calls count today

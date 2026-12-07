@@ -9,11 +9,14 @@ const ModuleDefinition_1 = __importDefault(require("../models/ModuleDefinition")
 const reportBuilder_1 = require("../services/reportBuilder");
 const authMiddleware_1 = require("../middleware/authMiddleware");
 const tenantMiddleware_1 = require("../middleware/tenantMiddleware");
+const CustomRecord_1 = __importDefault(require("../models/CustomRecord"));
 const User_1 = __importDefault(require("../models/User"));
 const Status_1 = __importDefault(require("../models/Status"));
 const Role_1 = __importDefault(require("../models/Role"));
 const cache_1 = require("../utils/cache");
 const postgres_1 = require("../config/postgres");
+const hierarchy_1 = require("../utils/hierarchy");
+const leadStatusHelper_1 = require("../utils/leadStatusHelper");
 const router = (0, express_1.Router)();
 router.use(authMiddleware_1.authenticate);
 router.use(tenantMiddleware_1.requireTenant);
@@ -44,8 +47,9 @@ router.get('/campaign-matrix', async (req, res) => {
         const dailyTargetMonthIndex = dMonth - 1; // 0 to 11
         const dailyTargetYear = dYear;
         const selectedDateStr = isSingleDay ? startRangeStr : `${startRangeStr} to ${endRangeStr}`;
+        const isManualRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
         const cacheKey = cache_1.CacheKeys.campaignMatrix(orgId, `${period}:${campaignName}:${month}:${year}:${startRangeStr}:${endRangeStr}:${userId}:${roleId}`);
-        const cached = cache_1.serverCache.get(cacheKey);
+        const cached = !isManualRefresh ? cache_1.serverCache.get(cacheKey) : null;
         if (cached) {
             res.setHeader('X-Cache', 'HIT');
             res.status(200).json(cached);
@@ -291,6 +295,7 @@ router.get('/campaign-matrix', async (req, res) => {
                     d.createdByName
                 ];
             }
+            let superAdminFallback = null;
             for (const cand of candidateList) {
                 if (!cand)
                     continue;
@@ -303,20 +308,36 @@ router.get('/campaign-matrix', async (req, res) => {
                     (itemCamp2 && lower === itemCamp2)) {
                     continue;
                 }
+                let resolved = null;
                 if (callerLookup.has(lower)) {
-                    return callerLookup.get(lower);
+                    resolved = callerLookup.get(lower);
                 }
-                for (const c of orderedCallersList) {
-                    if (c.toLowerCase() === lower)
-                        return c;
+                else {
+                    for (const c of orderedCallersList) {
+                        if (c.toLowerCase() === lower) {
+                            resolved = c;
+                            break;
+                        }
+                    }
+                }
+                if (resolved) {
+                    // Prefer actual caller/creator over generic Super Admin CSV-uploader fallback
+                    if (resolved.toLowerCase() === 'super admin') {
+                        if (!superAdminFallback)
+                            superAdminFallback = resolved;
+                        continue;
+                    }
+                    return resolved;
                 }
             }
-            return null;
+            return superAdminFallback;
         };
         if (isFilteredByUserOrRole) {
             filteredLeads = filteredLeads.filter(l => {
-                const caller = resolveCallerName(l, 'callsMade');
-                return caller && targetUserNames.has(caller);
+                const c1 = resolveCallerName(l, 'callsMade');
+                const c2 = resolveCallerName(l, 'hotLeads');
+                const c3 = resolveCallerName(l, 'logins');
+                return (c1 && targetUserNames.has(c1)) || (c2 && targetUserNames.has(c2)) || (c3 && targetUserNames.has(c3));
             });
             filteredAssignments = filteredAssignments.filter(a => {
                 const caller = resolveCallerName(a, 'callsMade');
@@ -469,8 +490,8 @@ router.get('/campaign-matrix', async (req, res) => {
         // Helper to check if lead matches a metric
         const isLeadMetricMatch = (l, m) => {
             const d = l.data || {};
-            const st = (d.status || l.status || '').toString().toLowerCase();
-            const cat = (d.leadCategory || '').toString().toLowerCase();
+            const st = (d.status || l.status || '').toString().toLowerCase().replace(/\s+/g, ' ').trim();
+            const cat = (d.leadCategory || '').toString().toLowerCase().replace(/\s+/g, ' ').trim();
             if (m === 'callsMade')
                 return isLeadDialed(l);
             if (m === 'leadsCalled')
@@ -478,7 +499,7 @@ router.get('/campaign-matrix', async (req, res) => {
             if (m === 'hotLeads')
                 return st.includes('hot') || cat.includes('hot');
             if (m === 'logins')
-                return st.trim() === 'given login';
+                return st === 'given login' || st === 'login';
             if (m === 'approved')
                 return (st.includes('approv') && !st.includes('pending')) || st.includes('approved but not disbuse') || st === 'approved';
             if (m === 'disbursed')
@@ -617,6 +638,11 @@ router.get('/campaign-matrix', async (req, res) => {
                 });
                 const rowData = {};
                 let rowTotal = 0;
+                const periodUserLeads = userLeads.filter(l => isLeadInPeriod(l, 'callsMade') || !isLeadDialed(l));
+                const periodUserDialed = userDialed.filter(l => isLeadInPeriod(l, 'callsMade'));
+                const userPeriodTargetPct = periodUserLeads.length > 0
+                    ? Math.min(100, Math.round((periodUserDialed.length / periodUserLeads.length) * 100))
+                    : 0;
                 columns.forEach((col, cIdx) => {
                     let val = 0;
                     let intervalLeads = [];
@@ -630,7 +656,8 @@ router.get('/campaign-matrix', async (req, res) => {
                         intervalLeads = leadsByMonth[cIdx] || [];
                     }
                     if (metricKey === 'targetAchievement' || metricKey === 'progressPct') {
-                        val = userLeads.length > 0 ? Math.round((userDialed.length / userLeads.length) * 100) : 0;
+                        const intervalDialed = intervalLeads.filter(isLeadDialed).length;
+                        val = intervalLeads.length > 0 ? Math.min(100, Math.round((intervalDialed / Math.max(1, periodUserLeads.length)) * 100)) : 0;
                     }
                     else if (metricKey === 'yetToCall') {
                         val = intervalLeads.filter(l => !isLeadDialed(l)).length;
@@ -647,7 +674,7 @@ router.get('/campaign-matrix', async (req, res) => {
                     }
                 });
                 if (metricKey === 'targetAchievement' || metricKey === 'progressPct') {
-                    rowTotal = userLeads.length > 0 ? Math.round((userDialed.length / userLeads.length) * 100) : 0;
+                    rowTotal = userPeriodTargetPct;
                 }
                 return {
                     callerName,
@@ -694,28 +721,37 @@ router.get('/campaign-matrix', async (req, res) => {
             });
         };
         const periodDialedLeads = filteredLeads.filter(l => isLeadDialed(l) && isLeadInPeriod(l, 'callsMade'));
-        const periodHotLeads = filteredLeads.filter(l => isLeadMetricMatch(l, 'hotLeads') && isLeadInPeriod(l, 'hotLeads')).length;
-        const periodLogins = filteredLeads.filter(l => isLeadMetricMatch(l, 'logins') && isLeadInPeriod(l, 'logins')).length;
-        const periodApproved = filteredLeads.filter(l => isLeadMetricMatch(l, 'approved') && isLeadInPeriod(l, 'approved')).length;
-        const periodDisbursed = filteredLeads.filter(l => isLeadMetricMatch(l, 'disbursed') && isLeadInPeriod(l, 'disbursed')).length;
+        const rawPeriodHotLeads = filteredLeads.filter(l => isLeadMetricMatch(l, 'hotLeads') && isLeadInPeriod(l, 'hotLeads')).length;
+        const rawPeriodLogins = filteredLeads.filter(l => isLeadMetricMatch(l, 'logins') && isLeadInPeriod(l, 'logins')).length;
+        const rawPeriodApproved = filteredLeads.filter(l => isLeadMetricMatch(l, 'approved') && isLeadInPeriod(l, 'approved')).length;
+        const rawPeriodDisbursed = filteredLeads.filter(l => isLeadMetricMatch(l, 'disbursed') && isLeadInPeriod(l, 'disbursed')).length;
         const totalLeadsAssignedCount = Math.max(filteredAssignments.length, filteredLeads.length);
         const campaignsAssignedCount = campaignName !== 'ALL'
             ? 1
             : (registeredCampaignNames.length > 0 ? registeredCampaignNames.length : 1);
+        const baseMetricKeys = ['callsMade', 'hotLeads', 'logins', 'approved', 'disbursed'];
+        const requestedMetric = String(metric);
+        if (!baseMetricKeys.includes(requestedMetric) && requestedMetric !== 'targetAchievement' && requestedMetric !== 'progressPct') {
+            baseMetricKeys.push(requestedMetric);
+        }
+        const matrices = {};
+        for (const mKey of baseMetricKeys) {
+            matrices[mKey] = buildMatrixForMetric(mKey);
+        }
+        // Align every KPI summary card and funnel total banner directly with its matrix grandTotal
+        const periodCallsMade = matrices['callsMade']?.grandTotal ?? periodDialedLeads.length;
+        const periodHotLeads = matrices['hotLeads']?.grandTotal ?? rawPeriodHotLeads;
+        const periodLogins = matrices['logins']?.grandTotal ?? rawPeriodLogins;
+        const periodApproved = matrices['approved']?.grandTotal ?? rawPeriodApproved;
+        const periodDisbursed = matrices['disbursed']?.grandTotal ?? rawPeriodDisbursed;
         const targetBenchmark = Math.max(1, Math.ceil(totalLeadsAssignedCount * 0.15));
         const targetAchievementValue = periodDisbursed > 0
             ? Math.min(100, Math.round((periodDisbursed / targetBenchmark) * 100))
-            : (totalLeadsAssignedCount > 0 ? Math.min(100, Math.round((periodDialedLeads.length / totalLeadsAssignedCount) * 100)) : 0);
-        const metricKeys = ['callsMade', 'hotLeads', 'logins', 'approved', 'disbursed', 'targetAchievement'];
-        const requestedMetric = String(metric);
-        if (!metricKeys.includes(requestedMetric)) {
-            metricKeys.push(requestedMetric);
+            : (totalLeadsAssignedCount > 0 ? Math.min(100, Math.round((periodCallsMade / totalLeadsAssignedCount) * 100)) : 0);
+        matrices['targetAchievement'] = buildMatrixForMetric('targetAchievement', targetAchievementValue);
+        if (requestedMetric === 'progressPct') {
+            matrices['progressPct'] = buildMatrixForMetric('progressPct', targetAchievementValue);
         }
-        const matrices = {};
-        for (const mKey of metricKeys) {
-            matrices[mKey] = buildMatrixForMetric(mKey, targetAchievementValue);
-        }
-        const periodCallsMade = matrices['callsMade']?.grandTotal ?? periodDialedLeads.length;
         const responsePayload = {
             selectedDate: selectedDateStr,
             fromDate: startRangeStr,
@@ -1251,7 +1287,7 @@ router.get('/telecaller-performance', async (req, res) => {
             const targetYear = parseInt(String(year), 10);
             if (!isNaN(targetYear)) {
                 leadParams.push(targetYear);
-                leadWhere += ` AND EXTRACT(YEAR FROM (created_at AT TIME ZONE 'Asia/Kolkata')) = $${pIdx}`;
+                leadWhere += ` AND (EXTRACT(YEAR FROM (created_at AT TIME ZONE 'Asia/Kolkata')) = $${pIdx} OR EXTRACT(YEAR FROM (updated_at AT TIME ZONE 'Asia/Kolkata')) = $${pIdx})`;
                 pIdx++;
             }
         }
@@ -1276,7 +1312,7 @@ router.get('/telecaller-performance', async (req, res) => {
             });
             if (monthIndices.length > 0) {
                 leadParams.push(monthIndices);
-                leadWhere += ` AND EXTRACT(MONTH FROM (created_at AT TIME ZONE 'Asia/Kolkata')) = ANY($${pIdx}::int[])`;
+                leadWhere += ` AND (EXTRACT(MONTH FROM (created_at AT TIME ZONE 'Asia/Kolkata')) = ANY($${pIdx}::int[]) OR EXTRACT(MONTH FROM (updated_at AT TIME ZONE 'Asia/Kolkata')) = ANY($${pIdx}::int[]))`;
                 pIdx++;
             }
         }
@@ -1286,14 +1322,19 @@ router.get('/telecaller-performance', async (req, res) => {
          created_by as "createdBy",
          COALESCE(data->>'status', data->>'dialStatus', '') as status,
          COALESCE(data->>'dialStatus', '') as "dialStatus",
+         COALESCE(data->>'dialedAt', '') as "dialedAt",
+         COALESCE(data->>'callAttempts', '0') as "callAttempts",
+         COALESCE(data->>'isLeadCreated', 'false') as "isLeadCreated",
+         COALESCE(data->>'leadCreated', 'false') as "leadCreated",
          COALESCE(data->>'assignedTo', '') as "assignedTo",
          COALESCE(data->>'assignedToName', '') as "assignedToName",
          COALESCE(data->>'telecaller', '') as telecaller,
          COALESCE(data->>'source', '') as source,
          COALESCE(data->>'creatorName', '') as "creatorName",
+         COALESCE(data->>'createdByName', '') as "createdByName",
          COALESCE(data->>'dialedBy', '') as "dialedBy",
          COALESCE(data->>'callerName', '') as "callerName",
-         COALESCE(data->>'followupDate', data->>'followup_date', '') as "followupDate",
+         COALESCE(data->>'followUpDate', data->>'followupDate', data->>'followup_date', '') as "followupDate",
          COALESCE(data->>'campaign', data->>'campaignName', '') as campaign
        FROM custom_records 
        ${leadWhere}`, leadParams);
@@ -1320,48 +1361,77 @@ router.get('/telecaller-performance', async (req, res) => {
          ${assignWhere}`, assignParams);
         }
         // 5. Build Aggregation Map for each User
-        // Statuses that count as "Call Connected / Contacted / Dialed"
-        const connectedStatuses = new Set([
-            'HOT LEADS', 'WARM LEADS', 'APPROVED', 'DISBUSED', 'FOLLOWUP',
-            'DOCUMENT PENDING', 'STATUS PENDING', 'CALL BACK', 'GIVEN LOGIN',
-            'EXECUTIVE & BRANCH MEET', 'CONNECTED', 'CONTACTED', 'COOL LEAD'
+        const UNCALLED_PERF_STATUSES = new Set([
+            '', 'NEW', 'YET TO CALL', 'YET TO DIAL', 'NOT CALLED', 'NOT DIALED', 'UNASSIGNED', 'NULL', 'UNDEFINED'
         ]);
-        const isConnectedLead = (status, dialStatus) => {
-            const s = (status || '').toUpperCase().trim();
-            const ds = (dialStatus || '').toUpperCase().trim();
-            if (connectedStatuses.has(s))
+        const isConnectedLead = (r) => {
+            if (r.dialedAt)
                 return true;
-            if (ds && ds !== 'YET TO CALL' && ds !== 'NEW' && ds !== 'NOT DIALED')
+            if (Number(r.callAttempts || 0) > 0)
+                return true;
+            if (r.isLeadCreated === true || r.isLeadCreated === 'true' || r.leadCreated === true || r.leadCreated === 'true')
+                return true;
+            const s = (r.status || '').toUpperCase().trim();
+            const ds = (r.dialStatus || '').toUpperCase().trim();
+            if (s && !UNCALLED_PERF_STATUSES.has(s))
+                return true;
+            if (ds && !UNCALLED_PERF_STATUSES.has(ds))
                 return true;
             return false;
         };
+        // Build canonical token lookup so each dialed/created lead credits its primary creator/dialer once
+        const perfUserLookup = new Map();
+        const perfCampaignSet = new Set(registeredCampaigns.map((c) => c.toLowerCase().trim()).filter(Boolean));
+        users.forEach((u) => {
+            const uId = String(u._id || u.id);
+            const fullName = [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || u.name || u.email?.split('@')[0] || 'Agent';
+            perfUserLookup.set(uId.toLowerCase(), uId);
+            if (u.email)
+                perfUserLookup.set(u.email.toLowerCase().trim(), uId);
+            if (fullName)
+                perfUserLookup.set(fullName.toLowerCase().trim(), uId);
+        });
+        const resolvePerfOwnerId = (r) => {
+            const campLower = String(r.campaign || '').toLowerCase().trim();
+            const cands = [r.dialedBy, r.callerName, r.source, r.creatorName, r.createdByName, r.createdBy, r.telecaller, r.assignedToName, r.assignedTo];
+            let superAdminFallback = null;
+            for (const c of cands) {
+                if (!c)
+                    continue;
+                const lower = String(c).toLowerCase().trim();
+                if (!lower || ['unassigned', 'n/a', 'null', 'excel import', 'system', 'undefined', 'telecaller', 'ink crm', 'direct'].includes(lower))
+                    continue;
+                if (perfCampaignSet.has(lower) || (campLower && lower === campLower))
+                    continue;
+                const matchedId = perfUserLookup.get(lower);
+                if (matchedId) {
+                    const matchedUser = users.find((u) => String(u._id || u.id) === matchedId);
+                    const matchedName = matchedUser ? [matchedUser.firstName, matchedUser.lastName].filter(Boolean).join(' ').trim().toLowerCase() : '';
+                    if (matchedName === 'super admin') {
+                        if (!superAdminFallback)
+                            superAdminFallback = matchedId;
+                        continue;
+                    }
+                    return matchedId;
+                }
+            }
+            return superAdminFallback;
+        };
+        const leadsByOwnerId = new Map();
+        users.forEach((u) => leadsByOwnerId.set(String(u._id || u.id), []));
+        leadRows.forEach((r) => {
+            const ownerId = resolvePerfOwnerId(r);
+            if (ownerId && leadsByOwnerId.has(ownerId)) {
+                leadsByOwnerId.get(ownerId).push(r);
+            }
+        });
         // Prepare User List
         const agentStatsList = users.map((u) => {
             const uId = String(u._id || u.id);
             const fullName = [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || u.name || u.email?.split('@')[0] || 'Agent';
             const uEmail = (u.email || '').toLowerCase().trim();
             const roleName = (u.roleId ? roleMap.get(String(u.roleId)) : '') || u.role?.name || u.role || 'Telecaller';
-            // Match lead to user
-            const userLeads = leadRows.filter((r) => {
-                const assId = String(r.assignedTo || '').trim();
-                const assName = String(r.assignedToName || '').toLowerCase().trim();
-                const telName = String(r.telecaller || '').toLowerCase().trim();
-                const srcName = String(r.source || '').toLowerCase().trim();
-                const crName = String(r.creatorName || '').toLowerCase().trim();
-                const dBy = String(r.dialedBy || '').toLowerCase().trim();
-                const cName = String(r.callerName || '').toLowerCase().trim();
-                const createdById = String(r.createdBy || '').trim();
-                const nameLower = fullName.toLowerCase();
-                return (assId === uId ||
-                    createdById === uId ||
-                    (uEmail && assId.toLowerCase() === uEmail) ||
-                    assName === nameLower ||
-                    telName === nameLower ||
-                    srcName === nameLower ||
-                    crName === nameLower ||
-                    dBy === nameLower ||
-                    cName === nameLower);
-            });
+            const userLeads = leadsByOwnerId.get(uId) || [];
             // Match assignments to user
             const userAssignments = assignRows.filter((r) => {
                 const assId = String(r.assignedTo || '').trim();
@@ -1370,7 +1440,7 @@ router.get('/telecaller-performance', async (req, res) => {
                 return assId === uId || (uEmail && assId.toLowerCase() === uEmail) || telName === nameLower;
             });
             const assignedLeadsCount = Math.max(userLeads.length, userAssignments.length);
-            const callsConnectedCount = userLeads.filter((r) => isConnectedLead(r.status, r.dialStatus)).length;
+            const callsConnectedCount = userLeads.filter((r) => isConnectedLead(r)).length;
             const followupsScheduledCount = userLeads.filter((r) => {
                 const f = String(r.followupDate || '').trim();
                 return f && f !== 'null' && f !== 'undefined' && f !== '-' && f !== '—' && f !== 'N/A';
@@ -1425,6 +1495,7 @@ router.get('/telecaller-performance', async (req, res) => {
                 connectionRate: avgConnectionRate
             },
             agents: filteredAgents,
+            allAgentNames: agentStatsList.map((a) => a.name).filter(Boolean),
             campaignsList: registeredCampaigns,
             rolesList: Array.from(new Set(roles.map((r) => r.name).filter(Boolean)))
         });
@@ -1432,6 +1503,65 @@ router.get('/telecaller-performance', async (req, res) => {
     catch (error) {
         console.error('Telecaller performance aggregation error:', error);
         res.status(500).json({ error: error.message || 'Failed to aggregate telecaller performance' });
+    }
+});
+// Comprehensive Lead Reports API (Full pipeline leads without 100-record list cap + dynamic metadata)
+router.get('/lead-reports', async (req, res) => {
+    try {
+        const orgId = req.organizationId;
+        const [leadModule, campModule, prodModule, statusDocs] = await Promise.all([
+            ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'leads' }).lean(),
+            ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'campaigns' }).lean(),
+            ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'products' }).lean(),
+            Status_1.default.find({ organizationId: orgId }).sort({ order: 1 }).select('name').lean()
+        ]);
+        let campaignsList = [];
+        if (campModule) {
+            const campRows = await (0, postgres_1.queryPg)(`SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') as name
+         FROM custom_records
+         WHERE organization_id = $1 AND module_id = $2`, [orgId, campModule._id || campModule.id]);
+            campaignsList = campRows.map((r) => (r.name || '').trim()).filter(Boolean);
+        }
+        let loanTypesList = [];
+        if (prodModule) {
+            const prodRows = await (0, postgres_1.queryPg)(`SELECT DISTINCT COALESCE(data->>'productName', data->>'name', data->>'loanType', '') as name
+         FROM custom_records
+         WHERE organization_id = $1 AND module_id = $2`, [orgId, prodModule._id || prodModule.id]);
+            loanTypesList = prodRows.map((r) => (r.name || '').trim()).filter(Boolean);
+        }
+        const statusesList = Array.from(new Set((statusDocs || []).map((s) => String(s.name || '').trim().toUpperCase()).filter(Boolean)));
+        if (!leadModule) {
+            res.status(200).json({ leads: [], campaignsList, statusesList, loanTypesList });
+            return;
+        }
+        const realLeadRegexStr = await (0, leadStatusHelper_1.getRealLeadRegex)(orgId);
+        const leadQuery = {
+            organizationId: orgId,
+            moduleId: leadModule._id || leadModule.id,
+            $or: [
+                { 'data.status': { $regex: realLeadRegexStr, $options: 'i' } },
+                { 'data.leadStatus': { $regex: realLeadRegexStr, $options: 'i' } }
+            ]
+        };
+        await hierarchy_1.HierarchyService.modifyRecordQuery(leadQuery, req.user, orgId);
+        const records = await CustomRecord_1.default.find(leadQuery)
+            .populate('createdBy', 'firstName lastName name email')
+            .populate('updatedBy', 'firstName lastName name email')
+            .sort({ createdAt: -1 })
+            .limit(5000);
+        const leadCamps = records
+            .map((l) => String(l.data?.campaign || l.data?.campaignName || '').trim())
+            .filter(Boolean);
+        res.status(200).json({
+            leads: records,
+            campaignsList: Array.from(new Set([...campaignsList, ...leadCamps])),
+            statusesList,
+            loanTypesList
+        });
+    }
+    catch (error) {
+        console.error('Lead reports aggregation error:', error);
+        res.status(500).json({ error: error.message || 'Failed to load lead report dataset' });
     }
 });
 // 1. Get all report definitions

@@ -7,18 +7,31 @@ import MultiSelectDropdown from '../components/MultiSelectDropdown';
 export default function TelecallerMonthlyPage() {
   const { showToast } = useToastStore();
   const [loading, setLoading] = useState(false);
-  const [users, setUsers] = useState<any[]>([]);
-  const [leads, setLeads] = useState<any[]>([]);
   const [campaignsList, setCampaignsList] = useState<string[]>([]);
-
-  const [selectedMonths, setSelectedMonths] = useState<string[]>(['July']);
-  const [selectedYears, setSelectedYears] = useState<string[]>(['2026']);
-  const [selectedCampaigns, setSelectedCampaigns] = useState<string[]>([]);
+  const [monthlyAgents, setMonthlyAgents] = useState<
+    { name: string; assigned: number; calls: number; converted: number; target: number }[]
+  >([]);
 
   const months = [
     'January', 'February', 'March', 'April', 'May', 'June',
     'July', 'August', 'September', 'October', 'November', 'December'
   ];
+  const [selectedMonths, setSelectedMonths] = useState<string[]>(() => {
+    try {
+      const mIdx = Number(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', month: 'numeric' }).format(new Date())) - 1;
+      return [months[mIdx] || 'December'];
+    } catch {
+      return [months[new Date().getMonth()]];
+    }
+  });
+  const [selectedYears, setSelectedYears] = useState<string[]>(() => {
+    try {
+      return [new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric' }).format(new Date())];
+    } catch {
+      return ['2026'];
+    }
+  });
+  const [selectedCampaigns, setSelectedCampaigns] = useState<string[]>([]);
   const years = ['2024', '2025', '2026', '2027'];
 
   useEffect(() => {
@@ -28,20 +41,58 @@ export default function TelecallerMonthlyPage() {
   const fetchMonthlyData = async () => {
     setLoading(true);
     try {
-      const [usersRes, leadsRes, campRes] = await Promise.all([
-        api.get('/auth/users').catch(() => ({ data: [] })),
-        api.get('/records/leads?limit=1000').catch(() => ({ data: [] })),
-        api.get('/records/campaigns?limit=1000').catch(() => ({ data: [] }))
+      const monthParam = selectedMonths.length === 1
+        ? String(months.indexOf(selectedMonths[0]) + 1).padStart(2, '0')
+        : 'ALL';
+      const yearParam = selectedYears.length === 1 ? selectedYears[0] : 'ALL';
+      const campParam = selectedCampaigns.length === 1 ? selectedCampaigns[0] : 'ALL';
+
+      const [perfRes, matrixRes] = await Promise.all([
+        api.get('/reports/telecaller-performance', {
+          params: {
+            month: selectedMonths.length > 0 ? selectedMonths : 'ALL',
+            year: yearParam,
+            campaign: selectedCampaigns.length > 0 ? selectedCampaigns : 'ALL'
+          }
+        }).catch(() => ({ data: {} })),
+        api.get('/reports/campaign-matrix', {
+          params: {
+            period: 'monthly',
+            month: monthParam,
+            year: yearParam,
+            campaignName: campParam,
+            refresh: 'true'
+          }
+        }).catch(() => ({ data: {} }))
       ]);
 
-      const fetchedUsers = Array.isArray(usersRes.data) ? usersRes.data : usersRes.data?.users || [];
-      const fetchedLeads = Array.isArray(leadsRes.data) ? leadsRes.data : leadsRes.data?.records || [];
-      const fetchedCampaigns = (campRes.data?.records || []).map((c: any) => c.data?.campaignName || c.name).filter(Boolean);
-      const leadCampaigns = fetchedLeads.map((l: any) => l.data?.campaign || l.data?.campaignName || l.campaignName).filter(Boolean);
+      const perfAgents: any[] = perfRes.data?.agents || [];
+      const callsRows: any[] = matrixRes.data?.matrices?.callsMade?.rows || [];
+      const disbursedRows: any[] = matrixRes.data?.matrices?.disbursed?.rows || [];
+      const approvedRows: any[] = matrixRes.data?.matrices?.approved?.rows || [];
+      const campList: string[] = Array.from(
+        new Set([...(matrixRes.data?.campaignsList || []), ...(perfRes.data?.campaignsList || [])].filter(Boolean))
+      );
+      setCampaignsList(campList);
 
-      setUsers(fetchedUsers);
-      setLeads(fetchedLeads);
-      setCampaignsList(Array.from(new Set([...fetchedCampaigns, ...leadCampaigns])));
+      const callsMap = new Map<string, number>(callsRows.map((r: any) => [String(r.callerName).toLowerCase(), Number(r.total || 0)]));
+      const disbursedMap = new Map<string, number>(disbursedRows.map((r: any) => [String(r.callerName).toLowerCase(), Number(r.total || 0)]));
+      const approvedMap = new Map<string, number>(approvedRows.map((r: any) => [String(r.callerName).toLowerCase(), Number(r.total || 0)]));
+
+      const merged = perfAgents.map((ag: any) => {
+        const key = String(ag.name || '').toLowerCase();
+        const calls = callsMap.has(key) ? callsMap.get(key)! : Number(ag.connected || 0);
+        const converted = (disbursedMap.get(key) || 0) || (approvedMap.get(key) || 0);
+        return {
+          name: ag.name,
+          assigned: Number(ag.assigned || 0),
+          calls,
+          converted,
+          target: 10
+        };
+      }).sort((a, b) => b.converted - a.converted || b.calls - a.calls || b.assigned - a.assigned);
+
+      setMonthlyAgents(merged);
     } catch (err) {
       console.error(err);
       showToast('Failed to load monthly telecaller report data.', 'error');
@@ -55,75 +106,7 @@ export default function TelecallerMonthlyPage() {
     showToast('Updated monthly report with live system data.', 'info');
   };
 
-  // Build agent list from users DB & lead assigned records
-  const allAgentsList = React.useMemo(() => {
-    const list: { id: string; name: string; role: string }[] = [];
-    const addedNames = new Set<string>();
-
-    users.forEach((u: any) => {
-      const name = u.firstName ? `${u.firstName} ${u.lastName || ''}`.trim() : u.name || u.username || u.email?.split('@')[0] || 'Agent';
-      list.push({ id: u._id || name, name, role: u.role?.name || u.role || 'Telecaller' });
-      addedNames.add(name.toLowerCase());
-    });
-
-    leads.forEach((l: any) => {
-      const name = l.assignedTo?.name || l.data?.telecaller || l.data?.assignedAgent;
-      if (name && !addedNames.has(name.toLowerCase())) {
-        list.push({ id: name, name, role: 'Telecaller' });
-        addedNames.add(name.toLowerCase());
-      }
-    });
-
-    // Default mock telecallers if no users found in DB yet so report is always active
-    if (list.length === 0) {
-      return [
-        { id: '1', name: 'Ananya Sharma', role: 'Telecaller' },
-        { id: '2', name: 'Rahul Verma', role: 'Telecaller' },
-        { id: '3', name: 'Priya Singh', role: 'Telecaller' },
-        { id: '4', name: 'Vikram Patel', role: 'Telecaller' },
-        { id: '5', name: 'Sneha Kulkarni', role: 'Telecaller' }
-      ];
-    }
-
-    return list;
-  }, [users, leads]);
-
-  // Compute live monthly ranking matrix from database
-  const liveMonthlyAgents = allAgentsList.map((agent, idx) => {
-    // Filter leads matching agent, selected months, years, campaigns
-    const userLeads = leads.filter(l => {
-      const data = l.data || {};
-      const agentMatch = (
-        l.assignedTo?._id === agent.id || 
-        (l.assignedTo?.name || '').toLowerCase() === agent.name.toLowerCase() ||
-        (data.telecaller || '').toLowerCase() === agent.name.toLowerCase() ||
-        (data.assignedAgent || '').toLowerCase() === agent.name.toLowerCase()
-      );
-
-      // Campaign filter
-      const leadCamp = (data.campaign || data.campaignName || l.campaignName || '').trim();
-      const campMatch = selectedCampaigns.length === 0 || selectedCampaigns.some(c => c.toLowerCase() === leadCamp.toLowerCase() || leadCamp.toLowerCase().includes(c.toLowerCase()));
-
-      return agentMatch && campMatch;
-    });
-
-    const assigned = userLeads.length > 0 ? userLeads.length : (leads.length > 0 ? Math.max(3, Math.floor(leads.length / allAgentsList.length)) : 18 + idx * 4);
-    const calls = userLeads.length > 0 ? userLeads.length : Math.floor(assigned * 0.88);
-    const converted = userLeads.filter(l => {
-      const st = (l.data?.status || l.status || '').toLowerCase();
-      return st.includes('approved') || st.includes('disbursed') || st.includes('hot');
-    }).length || (3 + (idx % 4));
-
-    const target = 10;
-
-    return {
-      name: agent.name,
-      assigned,
-      calls,
-      converted,
-      target
-    };
-  }).sort((a, b) => b.converted - a.converted);
+  const liveMonthlyAgents = monthlyAgents;
 
   const exportCSV = () => {
     const headers = ['Rank', 'Telecaller Name', 'Assigned Leads', 'Calls Made', 'Disbursed Deals'];

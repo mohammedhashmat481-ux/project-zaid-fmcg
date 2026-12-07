@@ -30,7 +30,13 @@ export default function TelecallerReportsPage() {
 
   // Filter States
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
-  const [selectedYears, setSelectedYears] = useState<string[]>(['2026']);
+  const [selectedYears, setSelectedYears] = useState<string[]>(() => {
+    try {
+      return [new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric' }).format(new Date())];
+    } catch {
+      return ['2026'];
+    }
+  });
   const [selectedCampaigns, setSelectedCampaigns] = useState<string[]>([]);
   const [selectedRoleTypes, setSelectedRoleTypes] = useState<string[]>([]);
   const [selectedAgents, setSelectedAgents] = useState<string[]>([]);
@@ -45,6 +51,7 @@ export default function TelecallerReportsPage() {
     connectionRate: 0
   });
   const [agents, setAgents] = useState<AgentReport[]>([]);
+  const [allAgentNames, setAllAgentNames] = useState<string[]>([]);
   const [campaignsList, setCampaignsList] = useState<string[]>([]);
   const [rolesList, setRolesList] = useState<string[]>([]);
 
@@ -92,6 +99,9 @@ export default function TelecallerReportsPage() {
         }
       );
       setAgents(data.agents || []);
+      if (Array.isArray(data.allAgentNames) && data.allAgentNames.length > 0) {
+        setAllAgentNames(data.allAgentNames);
+      }
       if (Array.isArray(data.campaignsList) && data.campaignsList.length > 0) {
         setCampaignsList(data.campaignsList);
       }
@@ -149,8 +159,9 @@ export default function TelecallerReportsPage() {
   };
 
   const agentNamesList = useMemo(() => {
+    if (allAgentNames.length > 0) return allAgentNames;
     return Array.from(new Set(agents.map((u) => u.name)));
-  }, [agents]);
+  }, [allAgentNames, agents]);
 
   const availableRoles = useMemo(() => {
     return rolesList.length > 0
