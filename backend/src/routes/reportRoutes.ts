@@ -298,21 +298,30 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
           item.assignedTo?.name,
           item.assignedTo
         ];
-      } else if (metricType === 'hotLeads' || metricType === 'warmLeads') {
-        // Person who created or sourced the hot/warm lead
+      } else if (
+        metricType === 'hotLeads' ||
+        metricType === 'warmLeads' ||
+        metricType === 'logins' ||
+        metricType === 'approved' ||
+        metricType === 'disbursed'
+      ) {
+        // Person who created, sourced, or dialed the lead (not overridden by reporting manager / ops assignedTo)
         candidateList = [
           d.source,
           d.creatorName,
           d.createdByName,
-          item.createdBy,
           d.dialedBy,
           d.callerName,
+          d.lastDialedBy,
+          item.createdBy,
           item.updatedBy,
+          d.telecaller,
           d.assignedTo?.name,
           d.assignedTo?.email,
           d.assignedTo?._id,
           d.assignedTo,
-          d.telecaller
+          item.assignedTo?.name,
+          item.assignedTo
         ];
       } else {
         // General resolution

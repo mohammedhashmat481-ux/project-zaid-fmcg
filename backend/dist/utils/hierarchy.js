@@ -93,10 +93,15 @@ class HierarchyService {
         });
         const tokenArray = Array.from(allowedTokens);
         // High-performance index-compatible search criteria using functional LOWER(TRIM(...))
+        // Include creator/source/dialer fields so reporting managers always see leads created or worked by subordinates
         const searchCriteria = [
             { createdBy: { $in: allowedUserIds } },
             { 'lower(trim(data.assignedTo))': { $in: tokenArray } },
-            { 'lower(trim(data.telecaller))': { $in: tokenArray } }
+            { 'lower(trim(data.telecaller))': { $in: tokenArray } },
+            { 'lower(trim(data.source))': { $in: tokenArray } },
+            { 'lower(trim(data.creatorName))': { $in: tokenArray } },
+            { 'lower(trim(data.createdByName))': { $in: tokenArray } },
+            { 'lower(trim(data.dialedBy))': { $in: tokenArray } }
         ];
         const hierarchyFilter = { $or: searchCriteria };
         if (query.$or) {
