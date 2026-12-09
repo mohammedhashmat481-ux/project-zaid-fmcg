@@ -60,7 +60,7 @@ export default function LeadReportsPage() {
   ];
 
   // High-scale React Query: SQL-aggregated KPI counts across ALL leads (500k+) + 100-row paginated table
-  const { data: reportData, isLoading: loading, refetch: fetchReportData } = useQuery<{
+  const { data: reportData, isLoading: loading, isError, error: queryError, refetch: fetchReportData } = useQuery<{
     summary: { totalLeads: number; filteredTotal: number; pipelineValue: number; cardCounts: Record<string, number> };
     pagination: { page: number; limit: number; total: number; totalPages: number };
     leads: any[];
@@ -429,7 +429,20 @@ export default function LeadReportsPage() {
           </button>
         </div>
 
-        {loading ? (
+        {isError ? (
+          <div className="p-10 text-center">
+            <p className="font-bold text-sm text-rose-600 dark:text-rose-400">
+              {(queryError as any)?.response?.data?.error || (queryError as any)?.message || 'Failed to load lead reports.'}
+            </p>
+            <button
+              type="button"
+              onClick={handleFilterClick}
+              className="mt-3 px-4 py-1.5 text-xs font-bold rounded-lg bg-rose-600 text-white hover:bg-rose-700 cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        ) : loading ? (
           <div className="p-14 text-center text-xs text-slate-400">Loading lead report data...</div>
         ) : filteredLeads.length === 0 ? (
           <div className="py-14 text-center">

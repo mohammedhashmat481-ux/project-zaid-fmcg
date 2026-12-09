@@ -1817,7 +1817,7 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
 
     if (selectedCampaigns.length > 0) {
       const campPatterns = selectedCampaigns.map((c) => `%${c.toLowerCase()}%`);
-      whereClauses.push(`LOWER(TRIM(COALESCE(r.data->>'campaign', r.data->>'campaignName', ''))) LIKE ANY($${pIdx}::text[])`);
+      whereClauses.push(`LOWER(TRIM(COALESCE(NULLIF(TRIM(r.data->>'campaign'), ''), NULLIF(TRIM(r.data->>'campaignName'), ''), ''))) LIKE ANY($${pIdx}::text[])`);
       sqlParams.push(campPatterns);
       pIdx++;
     }
@@ -1841,12 +1841,15 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
           loanPatterns.push('%lap%', '%property%');
         }
       });
-      whereClauses.push(`LOWER(TRIM(COALESCE(r.data->>'loanType', r.data->>'serviceType', r.data->>'product', ''))) LIKE ANY($${pIdx}::text[])`);
+      whereClauses.push(`LOWER(TRIM(COALESCE(NULLIF(TRIM(r.data->>'loanType'), ''), NULLIF(TRIM(r.data->>'serviceType'), ''), NULLIF(TRIM(r.data->>'product'), ''), ''))) LIKE ANY($${pIdx}::text[])`);
       sqlParams.push(Array.from(new Set(loanPatterns)));
       pIdx++;
     }
 
     const baseWhereSql = `WHERE ${whereClauses.join(' AND ')}`;
+
+    const amtTextExpr = `COALESCE(NULLIF(TRIM(r.data->>'amount'), ''), NULLIF(TRIM(r.data->>'loanAmount'), ''), NULLIF(TRIM(r.data->>'budget'), ''), '')`;
+    const cleanAmtExpr = `NULLIF(REGEXP_REPLACE(${amtTextExpr}, '[^0-9.-]', '', 'g'), '')`;
 
     // 1. Run fast SQL GROUP BY aggregation + metadata queries in parallel
     const [groupRows, campRows, prodRows, leadCampRows] = await Promise.all([
@@ -1856,8 +1859,8 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
            COUNT(*)::bigint AS cnt,
            COALESCE(SUM(
              CASE
-               WHEN NULLIF(REGEXP_REPLACE(COALESCE(r.data->>'amount', r.data->>'loanAmount', r.data->>'budget', ''), '[^0-9.-]', '', 'g'), '') ~ '^-?[0-9]+(\\.[0-9]+)?$'
-               THEN NULLIF(REGEXP_REPLACE(COALESCE(r.data->>'amount', r.data->>'loanAmount', r.data->>'budget', ''), '[^0-9.-]', '', 'g'), '')::numeric
+               WHEN ${cleanAmtExpr} ~ '^-?[0-9]+(\\.[0-9]+)?$'
+               THEN ${cleanAmtExpr}::numeric
                ELSE 0
              END
            ), 0) AS total_amt
@@ -1975,7 +1978,6 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
          r.data,
          u.first_name AS "cbFirstName",
          u.last_name AS "cbLastName",
-         u.name AS "cbName",
          u.email AS "cbEmail"
        FROM custom_records r
        LEFT JOIN users u ON u.id = r.created_by
@@ -1995,7 +1997,7 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
             _id: r.createdBy,
             firstName: r.cbFirstName,
             lastName: r.cbLastName,
-            name: [r.cbFirstName, r.cbLastName].filter(Boolean).join(' ') || r.cbName || r.cbEmail || ''
+            name: [r.cbFirstName, r.cbLastName].filter(Boolean).join(' ') || r.cbEmail || ''
           }
         : undefined,
       data: r.data || {}
