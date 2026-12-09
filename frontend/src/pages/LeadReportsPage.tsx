@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import * as Icons from 'lucide-react';
@@ -13,19 +13,17 @@ export default function LeadReportsPage() {
   const initialCamp = searchParams.get('campaign');
 
   const { showToast } = useToastStore();
-  // Multi-Select Filter States with Checkboxes
+  // Multi-Select Filter States with Checkboxes (default All Years to match Dashboard totals)
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
-  const [selectedYears, setSelectedYears] = useState<string[]>(() => {
-    try {
-      return [new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric' }).format(new Date())];
-    } catch {
-      return ['2026'];
-    }
-  });
+  const [selectedYears, setSelectedYears] = useState<string[]>([]);
   const [selectedStatuses, setSelectedStatuses] = useState<string[]>([]);
   const [selectedLoanTypes, setSelectedLoanTypes] = useState<string[]>([]);
   const [selectedKpiCard, setSelectedKpiCard] = useState<string>('ALL LEADS');
   const [selectedCampaigns, setSelectedCampaigns] = useState<string[]>(initialCamp ? [initialCamp] : []);
+  const [page, setPage] = useState<number>(1);
+  const [exporting, setExporting] = useState<boolean>(false);
+  const forceRefreshRef = useRef<boolean>(false);
+  const pageSize = 100;
 
   const months = [
     'January', 'February', 'March', 'April', 'May', 'June',
@@ -49,6 +47,7 @@ export default function LeadReportsPage() {
     'FOLLOWUP',
     'DROPPED',
     'PENDING',
+    'EXECUTIVE & BRANCH MEET',
     'DEMO LEADS'
   ];
 
@@ -60,18 +59,46 @@ export default function LeadReportsPage() {
     'LAP'
   ];
 
-  // High performance React Query backed by /reports/lead-reports (full pipeline leads, no 100-record cap)
+  // High-scale React Query: SQL-aggregated KPI counts across ALL leads (500k+) + 100-row paginated table
   const { data: reportData, isLoading: loading, refetch: fetchReportData } = useQuery<{
+    summary: { totalLeads: number; filteredTotal: number; pipelineValue: number; cardCounts: Record<string, number> };
+    pagination: { page: number; limit: number; total: number; totalPages: number };
     leads: any[];
     campaignsList: string[];
     statusesList: string[];
     loanTypesList: string[];
   }>({
-    queryKey: ['lead-reports-dataset'],
+    queryKey: [
+      'lead-reports-dataset',
+      page,
+      pageSize,
+      selectedKpiCard,
+      selectedMonths,
+      selectedYears,
+      selectedCampaigns,
+      selectedStatuses,
+      selectedLoanTypes
+    ],
     queryFn: async () => {
-      const res = await api.get('/reports/lead-reports');
+      const shouldRefresh = forceRefreshRef.current;
+      forceRefreshRef.current = false;
+      const res = await api.get('/reports/lead-reports', {
+        params: {
+          page,
+          limit: pageSize,
+          kpiCard: selectedKpiCard,
+          ...(selectedMonths.length > 0 ? { months: selectedMonths.join(',') } : {}),
+          ...(selectedYears.length > 0 ? { years: selectedYears.join(',') } : {}),
+          ...(selectedCampaigns.length > 0 ? { campaigns: selectedCampaigns.join(',') } : {}),
+          ...(selectedStatuses.length > 0 ? { statuses: selectedStatuses.join(',') } : {}),
+          ...(selectedLoanTypes.length > 0 ? { loanTypes: selectedLoanTypes.join(',') } : {}),
+          ...(shouldRefresh ? { refresh: 'true' } : {})
+        }
+      });
       const d = res.data || {};
       return {
+        summary: d.summary || { totalLeads: 0, filteredTotal: 0, pipelineValue: 0, cardCounts: { 'ALL LEADS': 0 } },
+        pagination: d.pagination || { page: 1, limit: pageSize, total: 0, totalPages: 1 },
         leads: Array.isArray(d.leads) ? d.leads : [],
         campaignsList: Array.isArray(d.campaignsList) ? d.campaignsList : [],
         statusesList: Array.isArray(d.statusesList) ? d.statusesList : [],
@@ -83,7 +110,9 @@ export default function LeadReportsPage() {
     placeholderData: keepPreviousData
   });
 
-  const leads: any[] = reportData?.leads || [];
+  const filteredLeads: any[] = reportData?.leads || [];
+  const pagination = reportData?.pagination || { page: 1, limit: pageSize, total: 0, totalPages: 1 };
+  const cardCounts = reportData?.summary?.cardCounts || { 'ALL LEADS': 0 };
   const campaignsList: string[] = reportData?.campaignsList || [];
   const statusOptions: string[] = reportData?.statusesList?.length
     ? Array.from(new Set([...reportData.statusesList, ...fallbackStatusOptions]))
@@ -93,79 +122,44 @@ export default function LeadReportsPage() {
     : fallbackLoanTypes;
 
   const handleFilterClick = () => {
+    setPage(1);
+    forceRefreshRef.current = true;
     fetchReportData();
     showToast('Applied multi-select filter conditions.', 'info');
   };
 
-  // Helper: check KPI card stage match for a lead record
-  const matchesKpiStage = (item: any, label: string): boolean => {
-    const s = (item.data?.status || item.status || '').toUpperCase().trim();
-    if (!label || label === 'ALL LEADS' || label === 'PIPELINE VALUE') return true;
-    if (label === 'HOT LEAD') return s.includes('HOT');
-    if (label === 'WARM LEAD') return s.includes('WARM');
-    if (label === 'COOL LEAD') return s.includes('COOL');
-    if (label === 'CALL BACK') return s.includes('CALL BACK') || s.includes('CALLBACK');
-    if (label === 'GIVEN LOGIN') return s.includes('LOGIN');
-    if (label === 'CIBIL PENDING') return s.includes('CIBIL') || s.includes('CEBIL');
-    if (label === 'DOCCUMENT PENDING') return s.includes('DOC') || s.includes('DOCUMENT');
-    if (label === 'STATUS PENDING') return s.includes('STATUS PENDING');
-    if (label === 'APPROVED') return s.includes('APPROVED') && !s.includes('NOT DISBUSE');
-    if (label === 'DISBURSED') return s.includes('DISBURS') || s.includes('DISBUSED');
-    if (label === 'REJECT') return s.includes('REJECT');
-    if (label === 'FOLLOW-UP') return s.includes('FOLLOW');
-    if (label === 'DROPPED') return s.includes('DROP');
-    if (label === 'PENDING') return s === 'PENDING' || (s.includes('PENDING') && !s.includes('CIBIL') && !s.includes('CEBIL') && !s.includes('DOC') && !s.includes('STATUS') && !s.includes('APPROVAL'));
-    if (label === 'DEMO LEADS') return s.includes('DEMO');
-    return false;
-  };
-
-  // First apply dropdown filters (Month, Year, Campaign, Status, Loan Type) in IST so both KPI cards and table stay in sync
-  const dropdownFilteredLeads = leads.filter((item) => {
-    const data = item.data || {};
-    const itemStatus = (data.status || '').toLowerCase().trim();
-
-    const statusMatch = selectedStatuses.length === 0 || selectedStatuses.some(s => {
-      const sLower = s.toLowerCase().trim();
-      return itemStatus === sLower || itemStatus.includes(sLower) || sLower.includes(itemStatus);
-    });
-
-    const leadCamp = (data.campaign || data.campaignName || item.campaignName || '').trim();
-    const campaignMatch = selectedCampaigns.length === 0 || selectedCampaigns.some(c => c.toLowerCase() === leadCamp.toLowerCase() || leadCamp.toLowerCase().includes(c.toLowerCase()));
-
-    const rawLoan = (data.loanType || data.serviceType || data.product || '').trim().toLowerCase();
-    const loanMatch = selectedLoanTypes.length === 0 || (!!rawLoan && selectedLoanTypes.some(l => {
-      const selected = l.trim().toLowerCase();
-      if (selected.includes('personal') && (rawLoan.includes('personal') || rawLoan.includes('salaried'))) return true;
-      if (selected.includes('lap') && (rawLoan.includes('lap') || rawLoan.includes('property'))) return true;
-      return rawLoan.includes(selected) || selected.includes(rawLoan);
-    }));
-
-    let dateMatch = true;
-    const rawDate = item.createdAt || data.createdAt || data.date;
-    if (rawDate && (selectedMonths.length > 0 || selectedYears.length > 0)) {
-      const d = new Date(rawDate);
-      if (!isNaN(d.getTime())) {
-        const istDate = new Date(d.getTime() + 5.5 * 60 * 60 * 1000);
-        const itemYear = String(istDate.getUTCFullYear());
-        const itemMonth = months[istDate.getUTCMonth()];
-        if (selectedYears.length > 0 && !selectedYears.includes(itemYear)) dateMatch = false;
-        if (selectedMonths.length > 0 && !selectedMonths.includes(itemMonth)) dateMatch = false;
-      }
-    }
-
-    return statusMatch && loanMatch && campaignMatch && dateMatch;
-  });
-
-  // Then apply selected KPI card filter for the table & pipeline volume
-  const filteredLeads = dropdownFilteredLeads.filter((item) => matchesKpiStage(item, selectedKpiCard));
-
-  const exportCSV = () => {
-    if (filteredLeads.length === 0) {
+  const exportCSV = async () => {
+    if ((pagination.total || 0) === 0) {
       showToast('No lead data available for export.', 'warning');
       return;
     }
-    exportLeadReportXLSX(filteredLeads, 'Lead_Report');
-    showToast(`Exported ${filteredLeads.length} lead records to Excel!`, 'success');
+    try {
+      setExporting(true);
+      showToast(`Preparing Excel export for ${pagination.total.toLocaleString('en-IN')} leads...`, 'info');
+      const res = await api.get('/reports/lead-reports', {
+        params: {
+          export: 'true',
+          kpiCard: selectedKpiCard,
+          ...(selectedMonths.length > 0 ? { months: selectedMonths.join(',') } : {}),
+          ...(selectedYears.length > 0 ? { years: selectedYears.join(',') } : {}),
+          ...(selectedCampaigns.length > 0 ? { campaigns: selectedCampaigns.join(',') } : {}),
+          ...(selectedStatuses.length > 0 ? { statuses: selectedStatuses.join(',') } : {}),
+          ...(selectedLoanTypes.length > 0 ? { loanTypes: selectedLoanTypes.join(',') } : {})
+        }
+      });
+      const allExportLeads: any[] = res.data?.leads || [];
+      if (allExportLeads.length === 0) {
+        showToast('No lead data available for export.', 'warning');
+        return;
+      }
+      exportLeadReportXLSX(allExportLeads, 'Lead_Report');
+      showToast(`Exported ${allExportLeads.length.toLocaleString('en-IN')} lead records to Excel!`, 'success');
+    } catch (err: any) {
+      console.error('Export failed:', err);
+      showToast(err.response?.data?.error || 'Failed to export lead report.', 'error');
+    } finally {
+      setExporting(false);
+    }
   };
 
   // Helper date formatters matching spreadsheet
@@ -189,18 +183,12 @@ export default function LeadReportsPage() {
     return `${m[d.getMonth()]} ${d.getDate()} ${d.getFullYear()}, ${hours}:${minutes} ${ampm}`;
   };
 
-  // Compute summary stats for the hero cards from real filtered records (no synthetic fallbacks)
-  const totalAmount = filteredLeads.reduce((acc, item) => {
-    const data = item.data || {};
-    const amt = Number(data.amount || data.loanAmount || data.budget || 0);
-    return acc + (isNaN(amt) ? 0 : amt);
-  }, 0);
-
-  // Compute counts and percentage for all 17 KPI cards respecting active dropdown filters
-  const totalLeadsCount = dropdownFilteredLeads.length;
+  // SQL-aggregated summary stats across ALL matching leads (supports 500k+ records)
+  const totalAmount = reportData?.summary?.pipelineValue ?? 0;
+  const totalLeadsCount = reportData?.summary?.totalLeads ?? 0;
 
   const getCardCount = (label: string): number => {
-    return dropdownFilteredLeads.filter((item) => matchesKpiStage(item, label)).length;
+    return cardCounts[label] ?? 0;
   };
 
   const statusCardsList = [
@@ -225,6 +213,9 @@ export default function LeadReportsPage() {
     { label: 'DROPPED', icon: Icons.ArrowDownCircle, topColor: 'border-t-rose-500', iconColor: 'text-rose-500' },
     { label: 'PENDING', icon: Icons.Hourglass, topColor: 'border-t-amber-400', iconColor: 'text-amber-500' },
     { label: 'DEMO LEADS', icon: Icons.Sparkles, topColor: 'border-t-purple-500', iconColor: 'text-purple-500' },
+    ...(cardCounts['EXECUTIVE & BRANCH MEET'] > 0
+      ? [{ label: 'EXECUTIVE & BRANCH MEET', icon: Icons.Briefcase, topColor: 'border-t-sky-500', iconColor: 'text-sky-600' }]
+      : []),
     { label: 'PIPELINE VALUE', icon: Icons.IndianRupee, topColor: 'border-t-amber-600', iconColor: 'text-amber-600', isValue: true }
   ];
 
@@ -261,11 +252,12 @@ export default function LeadReportsPage() {
         <div className="flex items-center gap-2 self-start md:self-center">
           <button
             onClick={exportCSV}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg text-white bg-[#0284c7] hover:bg-[#0369a1] active:scale-[0.98] transition-all shadow-2xs cursor-pointer"
+            disabled={exporting}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg text-white bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-50 active:scale-[0.98] transition-all shadow-2xs cursor-pointer"
             title="Export official 19-column Lead Report spreadsheet"
           >
             <Icons.Download className="w-3.5 h-3.5 text-sky-100" />
-            <span>Export Excel</span>
+            <span>{exporting ? 'Exporting...' : 'Export Excel'}</span>
           </button>
         </div>
       </div>
@@ -287,11 +279,11 @@ export default function LeadReportsPage() {
             badgeText = 'Est. Volume';
           } else if (card.isAll) {
             countVal = totalLeadsCount;
-            displayVal = String(countVal);
+            displayVal = countVal.toLocaleString('en-IN');
             badgeText = '100% Total';
           } else {
             countVal = getCardCount(card.label);
-            displayVal = String(countVal);
+            displayVal = countVal.toLocaleString('en-IN');
             const pct = totalLeadsCount > 0 ? ((countVal / totalLeadsCount) * 100).toFixed(1) : '0.0';
             badgeText = `${pct}%`;
           }
@@ -300,6 +292,7 @@ export default function LeadReportsPage() {
             <div
               key={card.label}
               onClick={() => {
+                setPage(1);
                 if (selectedKpiCard === card.label && card.label !== 'ALL LEADS') {
                   setSelectedKpiCard('ALL LEADS');
                 } else {
@@ -367,35 +360,35 @@ export default function LeadReportsPage() {
             label="Select Month"
             options={months}
             selectedValues={selectedMonths}
-            onChange={setSelectedMonths}
+            onChange={(vals) => { setSelectedMonths(vals); setPage(1); }}
             placeholder="-All Months-"
           />
           <MultiSelectDropdown
             label="Select Year"
             options={years}
             selectedValues={selectedYears}
-            onChange={setSelectedYears}
+            onChange={(vals) => { setSelectedYears(vals); setPage(1); }}
             placeholder="-All Years-"
           />
           <MultiSelectDropdown
             label="Campaign Filter"
             options={campaignsList.length > 0 ? campaignsList : ['No Active Campaigns']}
             selectedValues={selectedCampaigns}
-            onChange={setSelectedCampaigns}
+            onChange={(vals) => { setSelectedCampaigns(vals); setPage(1); }}
             placeholder="-All Campaigns-"
           />
           <MultiSelectDropdown
             label="Lead Status"
             options={statusOptions}
             selectedValues={selectedStatuses}
-            onChange={setSelectedStatuses}
+            onChange={(vals) => { setSelectedStatuses(vals); setPage(1); }}
             placeholder="-All Statuses-"
           />
           <MultiSelectDropdown
             label="Loan Type"
             options={loanTypes}
             selectedValues={selectedLoanTypes}
-            onChange={setSelectedLoanTypes}
+            onChange={(vals) => { setSelectedLoanTypes(vals); setPage(1); }}
             placeholder="-All Loan Types-"
           />
         </div>
@@ -421,15 +414,18 @@ export default function LeadReportsPage() {
               Detailed Lead Audit Matrix (19 Columns)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Showing {filteredLeads.length} real pipeline records matching official report structure
+              Showing {filteredLeads.length > 0 ? ((pagination.page - 1) * pagination.limit + 1).toLocaleString('en-IN') : 0}–
+              {((pagination.page - 1) * pagination.limit + filteredLeads.length).toLocaleString('en-IN')} of{' '}
+              {(pagination.total || 0).toLocaleString('en-IN')} real pipeline records
             </p>
           </div>
           <button
             onClick={exportCSV}
-            className="h-8 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:hover:bg-emerald-900 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold uppercase rounded-lg transition-all flex items-center gap-1.5 cursor-pointer"
+            disabled={exporting}
+            className="h-8 px-3 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-700 dark:bg-emerald-950/60 dark:hover:bg-emerald-900 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold uppercase rounded-lg transition-all flex items-center gap-1.5 cursor-pointer"
           >
             <Icons.FileSpreadsheet className="w-3.5 h-3.5" />
-            Download XLSX
+            {exporting ? 'Exporting...' : 'Download XLSX'}
           </button>
         </div>
 
@@ -475,7 +471,7 @@ export default function LeadReportsPage() {
                 {filteredLeads.map((item, idx) => {
                   const data = item.data || {};
                   
-                  const slNo = idx + 1;
+                  const slNo = (pagination.page - 1) * pagination.limit + idx + 1;
                   const createdDate = formatDateShort(item.createdAt || data.createdAt);
                   const campName = data.campaignName || data.campaign || (data.source && data.source.includes('DEMO') ? data.source : '');
                   const cleanCamp = campName ? String(campName).trim().toUpperCase().replace(/[^A-Z0-9]/g, '-').replace(/-+/g, '-') : '';
@@ -580,6 +576,48 @@ export default function LeadReportsPage() {
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+        {!loading && pagination.totalPages > 1 && (
+          <div className="px-5 py-3.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50/60 dark:bg-slate-900/60">
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Page <strong className="text-slate-800 dark:text-slate-200">{pagination.page}</strong> of{' '}
+              <strong className="text-slate-800 dark:text-slate-200">{pagination.totalPages.toLocaleString('en-IN')}</strong> ({pagination.total.toLocaleString('en-IN')} leads)
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPage(1)}
+                disabled={pagination.page <= 1}
+                className="px-2.5 py-1 text-xs font-bold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+              >
+                First
+              </button>
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                disabled={pagination.page <= 1}
+                className="px-2.5 py-1 text-xs font-bold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.min(pagination.totalPages, p + 1))}
+                disabled={pagination.page >= pagination.totalPages}
+                className="px-2.5 py-1 text-xs font-bold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+              >
+                Next
+              </button>
+              <button
+                type="button"
+                onClick={() => setPage(pagination.totalPages)}
+                disabled={pagination.page >= pagination.totalPages}
+                className="px-2.5 py-1 text-xs font-bold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+              >
+                Last
+              </button>
+            </div>
           </div>
         )}
       </div>

@@ -9,7 +9,6 @@ const ModuleDefinition_1 = __importDefault(require("../models/ModuleDefinition")
 const reportBuilder_1 = require("../services/reportBuilder");
 const authMiddleware_1 = require("../middleware/authMiddleware");
 const tenantMiddleware_1 = require("../middleware/tenantMiddleware");
-const CustomRecord_1 = __importDefault(require("../models/CustomRecord"));
 const User_1 = __importDefault(require("../models/User"));
 const Status_1 = __importDefault(require("../models/Status"));
 const Role_1 = __importDefault(require("../models/Role"));
@@ -1505,59 +1504,367 @@ router.get('/telecaller-performance', async (req, res) => {
         res.status(500).json({ error: error.message || 'Failed to aggregate telecaller performance' });
     }
 });
-// Comprehensive Lead Reports API (Full pipeline leads without 100-record list cap + dynamic metadata)
+// High-Scale Lead Reports API (Full SQL Aggregation across all leads + Paginated Table + On-demand Full Export)
 router.get('/lead-reports', async (req, res) => {
     try {
         const orgId = req.organizationId;
-        const [leadModule, campModule, prodModule, statusDocs] = await Promise.all([
+        const isExport = String(req.query.export || '').toLowerCase() === 'true';
+        const isManualRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
+        const pageNum = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+        const limitNum = Math.max(10, Math.min(500, parseInt(String(req.query.limit || '100'), 10) || 100));
+        const kpiCard = String(req.query.kpiCard || 'ALL LEADS').trim().toUpperCase();
+        const parseMultiParam = (val) => {
+            if (!val)
+                return [];
+            const arr = Array.isArray(val) ? val : String(val).split(',');
+            return arr.map((s) => String(s).trim()).filter(Boolean);
+        };
+        const selectedMonths = parseMultiParam(req.query.months);
+        const selectedYears = parseMultiParam(req.query.years);
+        const selectedCampaigns = parseMultiParam(req.query.campaigns);
+        const selectedStatuses = parseMultiParam(req.query.statuses);
+        const selectedLoanTypes = parseMultiParam(req.query.loanTypes);
+        const userScopeKey = req.user?.id ? `${req.user.id}:${req.user.roleId || 'role'}` : 'anon';
+        const cacheKey = cache_1.CacheKeys.leadReports(orgId, JSON.stringify({ userScopeKey, pageNum, limitNum, kpiCard, selectedMonths, selectedYears, selectedCampaigns, selectedStatuses, selectedLoanTypes }));
+        if (!isExport && !isManualRefresh) {
+            const cached = cache_1.serverCache.get(cacheKey);
+            if (cached) {
+                res.setHeader('X-Cache', 'HIT');
+                res.status(200).json(cached);
+                return;
+            }
+        }
+        const [leadModule, campModule, prodModule, statusDocs, realLeadStatuses, visibility] = await Promise.all([
             ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'leads' }).lean(),
             ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'campaigns' }).lean(),
             ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'products' }).lean(),
-            Status_1.default.find({ organizationId: orgId }).sort({ order: 1 }).select('name').lean()
+            Status_1.default.find({ organizationId: orgId }).sort({ order: 1 }).select('name').lean(),
+            (0, leadStatusHelper_1.getRealLeadStatuses)(orgId),
+            hierarchy_1.HierarchyService.getVisibilityScope(req.user, orgId)
         ]);
-        let campaignsList = [];
-        if (campModule) {
-            const campRows = await (0, postgres_1.queryPg)(`SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') as name
-         FROM custom_records
-         WHERE organization_id = $1 AND module_id = $2`, [orgId, campModule._id || campModule.id]);
-            campaignsList = campRows.map((r) => (r.name || '').trim()).filter(Boolean);
-        }
-        let loanTypesList = [];
-        if (prodModule) {
-            const prodRows = await (0, postgres_1.queryPg)(`SELECT DISTINCT COALESCE(data->>'productName', data->>'name', data->>'loanType', '') as name
-         FROM custom_records
-         WHERE organization_id = $1 AND module_id = $2`, [orgId, prodModule._id || prodModule.id]);
-            loanTypesList = prodRows.map((r) => (r.name || '').trim()).filter(Boolean);
-        }
         const statusesList = Array.from(new Set((statusDocs || []).map((s) => String(s.name || '').trim().toUpperCase()).filter(Boolean)));
         if (!leadModule) {
-            res.status(200).json({ leads: [], campaignsList, statusesList, loanTypesList });
+            res.status(200).json({
+                summary: { totalLeads: 0, filteredTotal: 0, pipelineValue: 0, cardCounts: { 'ALL LEADS': 0 } },
+                pagination: { page: 1, limit: limitNum, total: 0, totalPages: 1 },
+                leads: [],
+                campaignsList: [],
+                statusesList,
+                loanTypesList: []
+            });
             return;
         }
-        const realLeadRegexStr = await (0, leadStatusHelper_1.getRealLeadRegex)(orgId);
-        const leadQuery = {
-            organizationId: orgId,
-            moduleId: leadModule._id || leadModule.id,
-            $or: [
-                { 'data.status': { $regex: realLeadRegexStr, $options: 'i' } },
-                { 'data.leadStatus': { $regex: realLeadRegexStr, $options: 'i' } }
-            ]
+        const leadModId = String(leadModule._id || leadModule.id);
+        // Allowed lowercase statuses matching Dashboard's getRealLeadStatuses minus RAW_CAMPAIGN_DISPOSITIONS
+        const allowedStatusLowerSet = new Set();
+        realLeadStatuses.forEach((s) => {
+            const upper = String(s || '').trim().toUpperCase();
+            const stripped = upper.replace(/\s+LEADS?$/i, '').trim();
+            if (!upper || leadStatusHelper_1.RAW_CAMPAIGN_DISPOSITIONS.has(upper) || leadStatusHelper_1.RAW_CAMPAIGN_DISPOSITIONS.has(stripped) || upper === 'NEW' || upper === 'NEWS') {
+                return;
+            }
+            allowedStatusLowerSet.add(upper.toLowerCase());
+        });
+        const allowedStatusLowerArr = Array.from(allowedStatusLowerSet);
+        // Canonicalize status identically to dashboardRoutes.ts so card counts match Dashboard 1:1
+        const canonicalizeLeadStatus = (raw) => {
+            const upper = raw.trim().toUpperCase();
+            if (upper === 'HOT' || upper === 'HOT LEAD' || upper === 'HOT LEADS')
+                return 'HOT LEADS';
+            if (upper === 'WARM' || upper === 'WARM LEAD' || upper === 'WARM LEADS' || upper === 'DEMO')
+                return 'WARM LEADS';
+            if (upper === 'DEMO LEAD' || upper === 'DEMO LEADS')
+                return 'DEMO LEADS';
+            if (upper === 'COOL' || upper === 'COOL LEAD' || upper === 'COOL LEADS')
+                return 'COOL LEAD';
+            if (upper === 'CEDIL PENDING' || upper === 'CEBIL PENDING' || upper === 'CIBIL PENDING' || upper === 'CEDIL' || upper === 'CEBIL' || upper === 'CIBIL')
+                return 'CEBIL PENDING';
+            if (upper === 'DOCUMENT PENDING' || upper === 'DOCUMENTS PENDING' || upper === 'DOCS PENDING')
+                return 'DOCUMENT PENDING';
+            if (upper === 'STATUS PENDING' || upper === 'APPROVAL PENDING' || upper === 'APPROVALS PENDING')
+                return 'STATUS PENDING';
+            if (upper === 'APPROVED' || upper === 'APPROVED BUT NOT DISBUSE' || upper === 'APPROVED BUT NOT DISBURSED' || upper === 'APPROVED BUT NOT DISBURSE')
+                return 'APPROVED';
+            if (upper === 'DISBUSED' || upper === 'DISBURSED' || upper === 'DISBURSED PENDING')
+                return 'DISBUSED';
+            if (upper === 'REJECTED' || upper === 'REJECT' || upper === 'REJECT PENDING')
+                return 'REJECTED';
+            if (upper === 'FOLLOWUP' || upper === 'FOLLOW-UP' || upper === 'FOLLOW UP')
+                return 'FOLLOWUP';
+            if (upper === 'DROPPED' || upper === 'DROP' || upper === 'DEAD LEADS' || upper === 'CLOSED')
+                return 'DROPPED';
+            if (upper === 'PENDING')
+                return 'PENDING';
+            if (upper === 'GIVEN LOGIN' || upper === 'LOGIN' || upper === 'LOGIN PENDING')
+                return 'GIVEN LOGIN';
+            if (upper === 'CALL BACK' || upper === 'CALLBACK')
+                return 'CALL BACK';
+            return upper;
         };
-        await hierarchy_1.HierarchyService.modifyRecordQuery(leadQuery, req.user, orgId);
-        const records = await CustomRecord_1.default.find(leadQuery)
-            .populate('createdBy', 'firstName lastName name email')
-            .populate('updatedBy', 'firstName lastName name email')
-            .sort({ createdAt: -1 })
-            .limit(5000);
-        const leadCamps = records
-            .map((l) => String(l.data?.campaign || l.data?.campaignName || '').trim())
-            .filter(Boolean);
-        res.status(200).json({
-            leads: records,
-            campaignsList: Array.from(new Set([...campaignsList, ...leadCamps])),
+        const canonicalToCardLabel = (canonical) => {
+            if (canonical === 'HOT LEADS')
+                return 'HOT LEAD';
+            if (canonical === 'WARM LEADS')
+                return 'WARM LEAD';
+            if (canonical === 'COOL LEAD')
+                return 'COOL LEAD';
+            if (canonical === 'CALL BACK')
+                return 'CALL BACK';
+            if (canonical === 'GIVEN LOGIN')
+                return 'GIVEN LOGIN';
+            if (canonical === 'CEBIL PENDING')
+                return 'CIBIL PENDING';
+            if (canonical === 'DOCUMENT PENDING')
+                return 'DOCCUMENT PENDING';
+            if (canonical === 'STATUS PENDING')
+                return 'STATUS PENDING';
+            if (canonical === 'APPROVED')
+                return 'APPROVED';
+            if (canonical === 'DISBUSED')
+                return 'DISBURSED';
+            if (canonical === 'REJECTED')
+                return 'REJECT';
+            if (canonical === 'FOLLOWUP')
+                return 'FOLLOW-UP';
+            if (canonical === 'DROPPED')
+                return 'DROPPED';
+            if (canonical === 'PENDING')
+                return 'PENDING';
+            if (canonical === 'DEMO LEADS')
+                return 'DEMO LEADS';
+            return canonical;
+        };
+        // Build shared SQL WHERE clause (uses idx_cr_org_mod_lower_status + idx_cr_org_mod_created)
+        const whereClauses = [
+            `r.organization_id = $1`,
+            `r.module_id = $2`,
+            `lower(r.data->>'status') = ANY($3::text[])`
+        ];
+        const sqlParams = [orgId, leadModId, allowedStatusLowerArr];
+        let pIdx = 4;
+        if (!visibility.isSuper) {
+            whereClauses.push(`(
+        r.created_by = ANY($${pIdx}::text[]) OR
+        LOWER(TRIM(COALESCE(r.data->>'assignedTo', ''))) = ANY($${pIdx + 1}::text[]) OR
+        LOWER(TRIM(COALESCE(r.data->>'telecaller', ''))) = ANY($${pIdx + 1}::text[]) OR
+        LOWER(TRIM(COALESCE(r.data->>'source', ''))) = ANY($${pIdx + 1}::text[]) OR
+        LOWER(TRIM(COALESCE(r.data->>'creatorName', ''))) = ANY($${pIdx + 1}::text[]) OR
+        LOWER(TRIM(COALESCE(r.data->>'createdByName', ''))) = ANY($${pIdx + 1}::text[]) OR
+        LOWER(TRIM(COALESCE(r.data->>'dialedBy', ''))) = ANY($${pIdx + 1}::text[])
+      )`);
+            sqlParams.push(visibility.allowedUserIds, visibility.tokenArray);
+            pIdx += 2;
+        }
+        if (selectedYears.length > 0) {
+            const yearInts = selectedYears.map((y) => parseInt(y, 10)).filter((n) => !isNaN(n));
+            if (yearInts.length > 0) {
+                whereClauses.push(`EXTRACT(YEAR FROM (r.created_at AT TIME ZONE 'Asia/Kolkata')) = ANY($${pIdx}::int[])`);
+                sqlParams.push(yearInts);
+                pIdx++;
+            }
+        }
+        if (selectedMonths.length > 0) {
+            const monthNames = [
+                'january', 'february', 'march', 'april', 'may', 'june',
+                'july', 'august', 'september', 'october', 'november', 'december'
+            ];
+            const monthInts = [];
+            selectedMonths.forEach((m) => {
+                const idx = monthNames.indexOf(m.toLowerCase().trim());
+                if (idx !== -1)
+                    monthInts.push(idx + 1);
+            });
+            if (monthInts.length > 0) {
+                whereClauses.push(`EXTRACT(MONTH FROM (r.created_at AT TIME ZONE 'Asia/Kolkata')) = ANY($${pIdx}::int[])`);
+                sqlParams.push(monthInts);
+                pIdx++;
+            }
+        }
+        if (selectedCampaigns.length > 0) {
+            const campPatterns = selectedCampaigns.map((c) => `%${c.toLowerCase()}%`);
+            whereClauses.push(`LOWER(TRIM(COALESCE(r.data->>'campaign', r.data->>'campaignName', ''))) LIKE ANY($${pIdx}::text[])`);
+            sqlParams.push(campPatterns);
+            pIdx++;
+        }
+        if (selectedStatuses.length > 0) {
+            const statusPatterns = selectedStatuses.map((s) => `%${s.toLowerCase()}%`);
+            whereClauses.push(`(LOWER(TRIM(COALESCE(r.data->>'status', ''))) LIKE ANY($${pIdx}::text[]) OR LOWER(TRIM(COALESCE(r.data->>'status', ''))) = ANY($${pIdx + 1}::text[]))`);
+            sqlParams.push(statusPatterns, selectedStatuses.map((s) => s.toLowerCase()));
+            pIdx += 2;
+        }
+        if (selectedLoanTypes.length > 0) {
+            const loanPatterns = [];
+            selectedLoanTypes.forEach((lt) => {
+                const clean = lt.toLowerCase().trim();
+                loanPatterns.push(`%${clean}%`);
+                if (clean.includes('personal') || clean.includes('salaried')) {
+                    loanPatterns.push('%personal%', '%salaried%');
+                }
+                if (clean.includes('lap') || clean.includes('property')) {
+                    loanPatterns.push('%lap%', '%property%');
+                }
+            });
+            whereClauses.push(`LOWER(TRIM(COALESCE(r.data->>'loanType', r.data->>'serviceType', r.data->>'product', ''))) LIKE ANY($${pIdx}::text[])`);
+            sqlParams.push(Array.from(new Set(loanPatterns)));
+            pIdx++;
+        }
+        const baseWhereSql = `WHERE ${whereClauses.join(' AND ')}`;
+        // 1. Run fast SQL GROUP BY aggregation + metadata queries in parallel
+        const [groupRows, campRows, prodRows, leadCampRows] = await Promise.all([
+            (0, postgres_1.queryPg)(`SELECT
+           lower(r.data->>'status') AS raw_lower,
+           COUNT(*)::bigint AS cnt,
+           COALESCE(SUM(
+             CASE
+               WHEN NULLIF(REGEXP_REPLACE(COALESCE(r.data->>'amount', r.data->>'loanAmount', r.data->>'budget', ''), '[^0-9.-]', '', 'g'), '') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+               THEN NULLIF(REGEXP_REPLACE(COALESCE(r.data->>'amount', r.data->>'loanAmount', r.data->>'budget', ''), '[^0-9.-]', '', 'g'), '')::numeric
+               ELSE 0
+             END
+           ), 0) AS total_amt
+         FROM custom_records r
+         ${baseWhereSql}
+         GROUP BY lower(r.data->>'status')`, sqlParams),
+            campModule
+                ? (0, postgres_1.queryPg)(`SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') AS name
+             FROM custom_records
+             WHERE organization_id = $1 AND module_id = $2`, [orgId, String(campModule._id || campModule.id)])
+                : Promise.resolve([]),
+            prodModule
+                ? (0, postgres_1.queryPg)(`SELECT DISTINCT COALESCE(data->>'productName', data->>'name', data->>'loanType', '') AS name
+             FROM custom_records
+             WHERE organization_id = $1 AND module_id = $2`, [orgId, String(prodModule._id || prodModule.id)])
+                : Promise.resolve([]),
+            (0, postgres_1.queryPg)(`SELECT DISTINCT COALESCE(NULLIF(TRIM(r.data->>'campaign'), ''), NULLIF(TRIM(r.data->>'campaignName'), '')) AS name
+         FROM custom_records r
+         WHERE r.organization_id = $1 AND r.module_id = $2 AND lower(r.data->>'status') = ANY($3::text[])
+           AND COALESCE(NULLIF(TRIM(r.data->>'campaign'), ''), NULLIF(TRIM(r.data->>'campaignName'), '')) IS NOT NULL
+         LIMIT 200`, [orgId, leadModId, allowedStatusLowerArr])
+        ]);
+        let totalPipelineLeads = 0;
+        let totalPipelineValue = 0;
+        const cardCounts = {};
+        const cardAmounts = {};
+        const cardRawLowerMap = {};
+        groupRows.forEach((gr) => {
+            const rawLower = String(gr.raw_lower || '');
+            const upper = rawLower.trim().toUpperCase();
+            const stripped = upper.replace(/\s+LEADS?$/i, '').trim();
+            if (!upper || leadStatusHelper_1.RAW_CAMPAIGN_DISPOSITIONS.has(upper) || leadStatusHelper_1.RAW_CAMPAIGN_DISPOSITIONS.has(stripped) || upper === 'NEW' || upper === 'NEWS') {
+                return;
+            }
+            const canonical = canonicalizeLeadStatus(upper);
+            const cardLabel = canonicalToCardLabel(canonical);
+            const cnt = Number(gr.cnt || 0);
+            const amt = Number(gr.total_amt || 0);
+            totalPipelineLeads += cnt;
+            totalPipelineValue += amt;
+            cardCounts[cardLabel] = (cardCounts[cardLabel] || 0) + cnt;
+            cardAmounts[cardLabel] = (cardAmounts[cardLabel] || 0) + amt;
+            if (!cardRawLowerMap[cardLabel])
+                cardRawLowerMap[cardLabel] = [];
+            cardRawLowerMap[cardLabel].push(rawLower);
+        });
+        cardCounts['ALL LEADS'] = totalPipelineLeads;
+        // Determine active table filter from clicked KPI card
+        const isAllOrValueCard = !kpiCard || kpiCard === 'ALL LEADS' || kpiCard === 'PIPELINE VALUE';
+        const activeCardTotal = isAllOrValueCard ? totalPipelineLeads : (cardCounts[kpiCard] || 0);
+        const activePipelineValue = isAllOrValueCard ? totalPipelineValue : (cardAmounts[kpiCard] || 0);
+        let tableWhereSql = baseWhereSql;
+        const tableParams = [...sqlParams];
+        if (!isAllOrValueCard) {
+            const matchingRawLowers = cardRawLowerMap[kpiCard] || [];
+            if (matchingRawLowers.length === 0) {
+                // Fast short-circuit: 0 records match this KPI card
+                const campaignsList = Array.from(new Set([
+                    ...campRows.map((c) => String(c.name || '').trim()),
+                    ...leadCampRows.map((c) => String(c.name || '').trim())
+                ].filter(Boolean)));
+                const loanTypesList = prodRows.map((p) => String(p.name || '').trim()).filter(Boolean);
+                const emptyPayload = {
+                    summary: {
+                        totalLeads: totalPipelineLeads,
+                        filteredTotal: 0,
+                        pipelineValue: 0,
+                        cardCounts
+                    },
+                    pagination: { page: pageNum, limit: limitNum, total: 0, totalPages: 1 },
+                    leads: [],
+                    campaignsList,
+                    statusesList,
+                    loanTypesList
+                };
+                if (!isExport) {
+                    cache_1.serverCache.set(cacheKey, emptyPayload, 60);
+                    res.setHeader('X-Cache', 'MISS');
+                }
+                res.status(200).json(emptyPayload);
+                return;
+            }
+            tableWhereSql += ` AND lower(r.data->>'status') = ANY($${pIdx}::text[])`;
+            tableParams.push(matchingRawLowers);
+            pIdx++;
+        }
+        const offsetNum = (pageNum - 1) * limitNum;
+        const limitClause = isExport ? '' : `LIMIT $${pIdx} OFFSET $${pIdx + 1}`;
+        const finalTableParams = isExport ? tableParams : [...tableParams, limitNum, offsetNum];
+        const recordRows = await (0, postgres_1.queryPg)(`SELECT
+         r.id AS _id,
+         r.created_at AS "createdAt",
+         r.updated_at AS "updatedAt",
+         r.created_by AS "createdBy",
+         r.data,
+         u.first_name AS "cbFirstName",
+         u.last_name AS "cbLastName",
+         u.name AS "cbName",
+         u.email AS "cbEmail"
+       FROM custom_records r
+       LEFT JOIN users u ON u.id = r.created_by
+       ${tableWhereSql}
+       ORDER BY r.created_at DESC
+       ${limitClause}`, finalTableParams);
+        const formattedLeads = recordRows.map((r) => ({
+            _id: r._id,
+            id: r._id,
+            createdAt: r.createdAt,
+            updatedAt: r.updatedAt,
+            createdBy: r.createdBy
+                ? {
+                    _id: r.createdBy,
+                    firstName: r.cbFirstName,
+                    lastName: r.cbLastName,
+                    name: [r.cbFirstName, r.cbLastName].filter(Boolean).join(' ') || r.cbName || r.cbEmail || ''
+                }
+                : undefined,
+            data: r.data || {}
+        }));
+        const campaignsList = Array.from(new Set([
+            ...campRows.map((c) => String(c.name || '').trim()),
+            ...leadCampRows.map((c) => String(c.name || '').trim())
+        ].filter(Boolean)));
+        const loanTypesList = prodRows.map((p) => String(p.name || '').trim()).filter(Boolean);
+        const payload = {
+            summary: {
+                totalLeads: totalPipelineLeads,
+                filteredTotal: activeCardTotal,
+                pipelineValue: activePipelineValue,
+                cardCounts
+            },
+            pagination: {
+                page: pageNum,
+                limit: limitNum,
+                total: activeCardTotal,
+                totalPages: Math.max(1, Math.ceil(activeCardTotal / limitNum))
+            },
+            leads: formattedLeads,
+            campaignsList,
             statusesList,
             loanTypesList
-        });
+        };
+        if (!isExport) {
+            cache_1.serverCache.set(cacheKey, payload, 60);
+            res.setHeader('X-Cache', 'MISS');
+        }
+        res.status(200).json(payload);
     }
     catch (error) {
         console.error('Lead reports aggregation error:', error);

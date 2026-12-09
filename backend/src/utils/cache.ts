@@ -125,6 +125,7 @@ export const CacheKeys = {
   campaigns: (orgId: string, userKey: string) => `campaigns:my:${orgId}:${userKey}`,
   campaignDetails: (orgId: string, campaignName: string) => `campaigns:details:${orgId}:${campaignName.toLowerCase().trim()}`,
   campaignMatrix: (orgId: string, queryStr: string) => `reports:matrix:${orgId}:${queryStr}`,
+  leadReports: (orgId: string, queryStr: string) => `reports:lead:${orgId}:${queryStr}`,
   tenantById: (id: string) => `tenant:id:${id}`,
   tenantBySubdomain: (subdomain: string) => `tenant:subdomain:${subdomain.toLowerCase().trim()}`
 };
@@ -135,18 +136,18 @@ export const CacheInvalidators = {
     if (subdomain) serverCache.delete(`tenant:subdomain:${subdomain.toLowerCase().trim()}`);
   },
   invalidateDashboard: (orgId: string) => {
-    serverCache.invalidatePattern(new RegExp(`^reports:matrix:${orgId}(:|$)`));
+    serverCache.invalidatePattern(new RegExp(`^reports:(matrix|lead):${orgId}(:|$)`));
     return serverCache.invalidatePattern(new RegExp(`^dash:metrics:${orgId}(:|$)`));
   },
   invalidateCampaigns: (orgId: string, campaignName?: string) => {
     if (campaignName) {
       serverCache.invalidatePattern(new RegExp(`^campaigns:details:${orgId}:${campaignName.toLowerCase().trim()}`));
     }
-    serverCache.invalidatePattern(new RegExp(`^reports:matrix:${orgId}(:|$)`));
+    serverCache.invalidatePattern(new RegExp(`^reports:(matrix|lead):${orgId}(:|$)`));
     return serverCache.invalidatePattern(new RegExp(`^campaigns:.*:${orgId}(:|$)`));
   },
   invalidateReports: (orgId: string) => {
-    return serverCache.invalidatePattern(new RegExp(`^reports:matrix:${orgId}(:|$)`));
+    return serverCache.invalidatePattern(new RegExp(`^reports:(matrix|lead):${orgId}(:|$)`));
   },
   invalidateMaster: (orgId: string, apiPath?: string) => {
     if (apiPath) {

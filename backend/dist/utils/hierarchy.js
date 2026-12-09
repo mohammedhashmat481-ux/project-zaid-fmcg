@@ -48,27 +48,14 @@ class HierarchyService {
         }
         return descendants;
     }
-    static async modifyRecordQuery(query, reqUser, orgId) {
-        // Skip hierarchy filtering for settings/metadata modules
-        if (query.moduleId) {
-            try {
-                const moduleDef = await ModuleDefinition_1.default.findById(query.moduleId);
-                if (moduleDef && moduleDef.apiPath) {
-                    const settingsPaths = ['bankmasters', 'bankingpartners', 'products', 'departments'];
-                    if (settingsPaths.includes(moduleDef.apiPath.toLowerCase())) {
-                        return;
-                    }
-                }
-            }
-            catch (e) {
-                // ignore and continue
-            }
+    static async getVisibilityScope(reqUser, orgId) {
+        if (!reqUser || !reqUser.id) {
+            return { isSuper: true, allowedUserIds: [], tokenArray: [] };
         }
-        if (!reqUser || !reqUser.id)
-            return;
         const isSuper = await this.isSuperAdmin(reqUser.roleId);
-        if (isSuper)
-            return;
+        if (isSuper) {
+            return { isSuper: true, allowedUserIds: [], tokenArray: [] };
+        }
         const descendants = await this.getSubordinateUserIds(reqUser.id, orgId);
         const allowedUserIds = [String(reqUser.id), ...descendants];
         const allowedUsers = await User_1.default.find({ _id: { $in: allowedUserIds } }).select('_id firstName lastName email userCode');
@@ -91,7 +78,27 @@ class HierarchyService {
             if (u.userCode)
                 allowedTokens.add(u.userCode.trim().toLowerCase());
         });
-        const tokenArray = Array.from(allowedTokens);
+        return { isSuper: false, allowedUserIds, tokenArray: Array.from(allowedTokens) };
+    }
+    static async modifyRecordQuery(query, reqUser, orgId) {
+        // Skip hierarchy filtering for settings/metadata modules
+        if (query.moduleId) {
+            try {
+                const moduleDef = await ModuleDefinition_1.default.findById(query.moduleId);
+                if (moduleDef && moduleDef.apiPath) {
+                    const settingsPaths = ['bankmasters', 'bankingpartners', 'products', 'departments'];
+                    if (settingsPaths.includes(moduleDef.apiPath.toLowerCase())) {
+                        return;
+                    }
+                }
+            }
+            catch (e) {
+                // ignore and continue
+            }
+        }
+        const { isSuper, allowedUserIds, tokenArray } = await this.getVisibilityScope(reqUser, orgId);
+        if (isSuper)
+            return;
         // High-performance index-compatible search criteria using functional LOWER(TRIM(...))
         // Include creator/source/dialer fields so reporting managers always see leads created or worked by subordinates
         const searchCriteria = [
