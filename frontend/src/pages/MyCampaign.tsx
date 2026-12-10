@@ -187,13 +187,14 @@ export default function MyCampaign() {
 
   const campaignError = queryError ? (queryError as any).message || 'Failed to load campaigns.' : null;
 
-  // React Query for status options
-  const { data: statuses = [] } = useQuery<string[]>({
-    queryKey: ['master-statuses-list'],
+  // React Query for status options (shared ['statuses'] cache key)
+  const { data: statuses = [] } = useQuery<any[], Error, string[]>({
+    queryKey: ['statuses'],
     queryFn: async () => {
       const res = await api.get('/statuses').catch(() => ({ data: [] }));
-      return Array.isArray(res.data) ? res.data.map((s: any) => s.name) : [];
+      return Array.isArray(res.data) ? res.data : [];
     },
+    select: (data) => (Array.isArray(data) ? data.map((s: any) => s.name) : []),
     staleTime: 10 * 60 * 1000,
     placeholderData: keepPreviousData
   });

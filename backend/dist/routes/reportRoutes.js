@@ -798,7 +798,16 @@ router.get('/funnel-analytics', async (req, res) => {
         const curMonth = istNow.getUTCMonth(); // 0 to 11
         const curDate = istNow.getUTCDate();
         const istNowStr = `${curYear}-${String(curMonth + 1).padStart(2, '0')}-${String(curDate).padStart(2, '0')}`;
-        const { period = 'daily', datePreset, date, month, year, startDate, endDate, campaign = 'ALL', agent = 'ALL', stage = 'ALL', search = '', page = '1', limit = '25' } = req.query;
+        const { period = 'daily', datePreset, date, month, year, startDate, endDate, campaign = 'ALL', agent = 'ALL', stage = 'ALL', refresh, search = '', page = '1', limit = '25' } = req.query;
+        const funnelCacheKey = `funnel:${orgId}:${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}:${JSON.stringify(req.query)}`;
+        if (refresh !== 'true') {
+            const cachedFunnel = cache_1.serverCache.get(funnelCacheKey);
+            if (cachedFunnel) {
+                res.setHeader('X-Cache', 'HIT');
+                res.status(200).json(cachedFunnel);
+                return;
+            }
+        }
         const isExport = req.query.export === 'true' || req.query.all === 'true';
         const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
         const limitNum = isExport ? 50000 : Math.max(1, Math.min(500, parseInt(String(limit), 10) || 25));
@@ -1227,6 +1236,8 @@ router.get('/funnel-analytics', async (req, res) => {
                 leads: pagedLeads
             }
         };
+        cache_1.serverCache.set(funnelCacheKey, responsePayload, 60);
+        res.setHeader('X-Cache', 'MISS');
         res.status(200).json(responsePayload);
     }
     catch (error) {
@@ -1238,7 +1249,16 @@ router.get('/funnel-analytics', async (req, res) => {
 router.get('/telecaller-performance', async (req, res) => {
     try {
         const orgId = req.organizationId;
-        const { month = 'ALL', year = '2026', campaign = 'ALL', role = 'ALL', agent = 'ALL' } = req.query;
+        const { month = 'ALL', year = '2026', campaign = 'ALL', role = 'ALL', agent = 'ALL', refresh } = req.query;
+        const telePerfCacheKey = `teleperf:${orgId}:${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}:${JSON.stringify(req.query)}`;
+        if (refresh !== 'true') {
+            const cachedPerf = cache_1.serverCache.get(telePerfCacheKey);
+            if (cachedPerf) {
+                res.setHeader('X-Cache', 'HIT');
+                res.status(200).json(cachedPerf);
+                return;
+            }
+        }
         // 1. Fetch Users, Roles, and Modules in Parallel
         const [users, roles, leadModule, assignModule, campModule] = await Promise.all([
             User_1.default.find({ organizationId: orgId }).select('_id id firstName lastName name email roleId').lean(),
@@ -1485,7 +1505,7 @@ router.get('/telecaller-performance', async (req, res) => {
         const avgConnectionRate = totalAssignedLeads > 0
             ? Math.round((totalCallsConnected / totalAssignedLeads) * 100)
             : 0;
-        res.status(200).json({
+        const telePerfPayload = {
             summary: {
                 totalActiveTelecallers,
                 totalCallsConnected,
@@ -1497,7 +1517,10 @@ router.get('/telecaller-performance', async (req, res) => {
             allAgentNames: agentStatsList.map((a) => a.name).filter(Boolean),
             campaignsList: registeredCampaigns,
             rolesList: Array.from(new Set(roles.map((r) => r.name).filter(Boolean)))
-        });
+        };
+        cache_1.serverCache.set(telePerfCacheKey, telePerfPayload, 60);
+        res.setHeader('X-Cache', 'MISS');
+        res.status(200).json(telePerfPayload);
     }
     catch (error) {
         console.error('Telecaller performance aggregation error:', error);

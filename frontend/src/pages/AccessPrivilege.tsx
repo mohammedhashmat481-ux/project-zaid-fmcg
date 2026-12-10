@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useMemo } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import * as Icons from 'lucide-react';
 import api from '../services/api';
 import { useModuleStore } from '../store/moduleStore';
@@ -192,6 +193,7 @@ export default function AccessPrivilege() {
   const { modules } = useModuleStore();
   const { showToast, showAlertModal } = useToastStore();
   const { fetchProfile, setRole, role, user } = useAuthStore();
+  const queryClient = useQueryClient();
 
   const [roles, setRoles] = useState<Role[]>([]);
   const [selectedRoleId, setSelectedRoleId] = useState('');
@@ -208,11 +210,20 @@ export default function AccessPrivilege() {
     fetchRoles();
   }, []);
 
-  const fetchRoles = async () => {
+  const fetchRoles = async (forceRefresh = false) => {
     try {
       setLoading(true);
-      const res = await api.get('/auth/roles');
-      const fetchedRoles: Role[] = res.data || [];
+      const fetchedRoles: Role[] = forceRefresh
+        ? await (async () => {
+            const res = await api.get('/auth/roles');
+            queryClient.setQueryData(['roles'], res.data || []);
+            return res.data || [];
+          })()
+        : await queryClient.fetchQuery({
+            queryKey: ['roles'],
+            queryFn: async () => (await api.get('/auth/roles')).data || [],
+            staleTime: 10 * 60 * 1000
+          });
       setRoles(fetchedRoles);
       if (fetchedRoles.length > 0) {
         const currentUserRoleId = (typeof user?.roleId === 'object' ? (user?.roleId as any)?._id : user?.roleId) || role?._id;
@@ -387,6 +398,8 @@ export default function AccessPrivilege() {
         }
       });
 
+      queryClient.invalidateQueries({ queryKey: ['roles'] });
+
       showAlertModal({
         title: 'Saved Successfully',
         message: 'Access privileges and role permissions have been saved successfully.',
@@ -464,7 +477,7 @@ export default function AccessPrivilege() {
 
         <div className="flex items-center gap-2">
           <button
-            onClick={fetchRoles}
+            onClick={() => fetchRoles(true)}
             disabled={loading}
             className="flex items-center gap-1.5 px-3 h-8 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60 shadow-2xs transition-all cursor-pointer"
           >

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import * as Icons from 'lucide-react';
 import api from '../services/api';
 import { useThemeStore } from '../store/themeStore';
@@ -23,6 +24,7 @@ interface Lead {
 export default function LeadTransfer() {
   const { branding } = useThemeStore();
   const { showToast, showAlertModal, showConfirm } = useToastStore();
+  const queryClient = useQueryClient();
   const [users, setUsers] = useState<User[]>([]);
   const [agentCounts, setAgentCounts] = useState<Record<string, number>>({});
   const [totalLeads, setTotalLeads] = useState<number>(0);
@@ -33,23 +35,36 @@ export default function LeadTransfer() {
   const [transferring, setTransferring] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchData();
+    fetchData(false);
   }, []);
 
-  const fetchData = async () => {
+  const fetchData = async (force = true) => {
     try {
       setLoading(true);
       const [usersResult, countsResult] = await Promise.allSettled([
-        api.get('/auth/users?purpose=dropdown'),
-        api.get('/records/transfer/lead-counts')
+        queryClient.fetchQuery({
+          queryKey: ['users-dropdown'],
+          queryFn: async () => (await api.get('/auth/users?purpose=dropdown')).data || [],
+          staleTime: 5 * 60 * 1000
+        }),
+        force
+          ? api.get('/records/transfer/lead-counts').then((r) => {
+              queryClient.setQueryData(['transfer-lead-counts'], r.data);
+              return r.data;
+            })
+          : queryClient.fetchQuery({
+              queryKey: ['transfer-lead-counts'],
+              queryFn: async () => (await api.get('/records/transfer/lead-counts')).data,
+              staleTime: 30 * 1000
+            })
       ]);
 
       if (usersResult.status === 'fulfilled') {
-        setUsers(usersResult.value.data || []);
+        setUsers(usersResult.value || []);
       }
       if (countsResult.status === 'fulfilled') {
-        setAgentCounts(countsResult.value.data?.agentCounts || {});
-        setTotalLeads(Number(countsResult.value.data?.totalLeads || 0));
+        setAgentCounts(countsResult.value?.agentCounts || {});
+        setTotalLeads(Number(countsResult.value?.totalLeads || 0));
       } else {
         console.error('Failed to load lead allocation counts:', countsResult.reason);
         showToast('Failed to load lead allocation counts.', 'error');
@@ -191,7 +206,7 @@ export default function LeadTransfer() {
 
         <button
           type="button"
-          onClick={fetchData}
+          onClick={() => fetchData(true)}
           disabled={loading}
           className="flex items-center gap-1.5 px-3 h-8 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/60 shadow-2xs transition-all cursor-pointer flex-shrink-0"
         >

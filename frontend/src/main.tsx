@@ -57,11 +57,11 @@ window.confirm = (message?: string): boolean => {
   return true;
 };
 
-// Bootstrapper: Load White-Label settings before mounting App
+// Bootstrapper: Load White-Label branding & Auth session in parallel without blocking initial React mount
 const bootstrap = async () => {
   const host = window.location.host;
   const parts = host.split('.');
-  
+
   let subdomain = '';
   // Check if we are running on a subdomain, e.g. sales.localhost:5173
   if (parts.length > 1 && parts[0] !== 'www' && parts[0] !== 'localhost') {
@@ -70,12 +70,12 @@ const bootstrap = async () => {
 
   // Load from local storage fallback if no subdomain
   const cachedSubdomain = localStorage.getItem('tenantSubdomain') || 'sales';
-  
-  // Fetch theme specifications
-  await useThemeStore.getState().fetchBranding(subdomain || cachedSubdomain);
-  
-  // Initialize Auth user session
-  await useAuthStore.getState().initialize();
+
+  // Run branding and auth initialization in parallel
+  await Promise.allSettled([
+    useThemeStore.getState().fetchBranding(subdomain || cachedSubdomain),
+    useAuthStore.getState().initialize(),
+  ]);
 
   // If user is already authenticated, prefetch master data in background
   if (useAuthStore.getState().isAuthenticated) {
@@ -83,31 +83,32 @@ const bootstrap = async () => {
   }
 };
 
-bootstrap().finally(() => {
-  ReactDOM.createRoot(document.getElementById('root')!).render(
-    <React.StrictMode>
-      <PersistQueryClientProvider
-        client={queryClient}
-        persistOptions={{
-          persister,
-          maxAge: 1000 * 60 * 60 * 24, // 24 hours
-          dehydrateOptions: {
-            shouldDehydrateQuery: (query) => {
-              // Never persist sensitive queries, mutations, or error states
-              const queryKey = query.queryKey[0];
-              if (
-                typeof queryKey === 'string' &&
-                (queryKey.includes('auth') || queryKey.includes('token') || queryKey.includes('password'))
-              ) {
-                return false;
-              }
-              return query.state.status === 'success';
+// Mount React immediately for fast FCP/LCP while bootstrap initializes in parallel
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <PersistQueryClientProvider
+      client={queryClient}
+      persistOptions={{
+        persister,
+        maxAge: 1000 * 60 * 60 * 24, // 24 hours
+        dehydrateOptions: {
+          shouldDehydrateQuery: (query) => {
+            // Never persist sensitive queries, mutations, or error states
+            const queryKey = query.queryKey[0];
+            if (
+              typeof queryKey === 'string' &&
+              (queryKey.includes('auth') || queryKey.includes('token') || queryKey.includes('password'))
+            ) {
+              return false;
             }
+            return query.state.status === 'success';
           }
-        }}
-      >
-        <App />
-      </PersistQueryClientProvider>
-    </React.StrictMode>
-  );
-});
+        }
+      }}
+    >
+      <App />
+    </PersistQueryClientProvider>
+  </React.StrictMode>
+);
+
+bootstrap();

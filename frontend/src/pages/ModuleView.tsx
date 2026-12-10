@@ -659,16 +659,28 @@ export default function ModuleView() {
         : '/records/campaigns/allocation-stats';
 
       const [campaignsRes, rolesRes, statsRes, usersRes] = await Promise.allSettled([
-        api.get('/records/campaigns?limit=100'),
-        api.get('/auth/roles'),
-        api.get(statsUrl),
-        api.get('/auth/users?purpose=dropdown')
+        queryClient.fetchQuery({
+          queryKey: ['campaigns-dropdown-100'],
+          queryFn: async () => (await api.get('/records/campaigns?limit=100')).data,
+          staleTime: 60 * 1000
+        }),
+        queryClient.fetchQuery({
+          queryKey: ['roles'],
+          queryFn: async () => (await api.get('/auth/roles')).data,
+          staleTime: 10 * 60 * 1000
+        }),
+        api.get(statsUrl).then(r => r.data),
+        queryClient.fetchQuery({
+          queryKey: ['users-dropdown'],
+          queryFn: async () => (await api.get('/auth/users?purpose=dropdown')).data,
+          staleTime: 5 * 60 * 1000
+        })
       ]);
 
       let loadedCampaigns = caCampaigns;
       let activeCampaign = campToQuery;
       if (campaignsRes.status === 'fulfilled') {
-        const records = campaignsRes.value.data?.records || [];
+        const records = campaignsRes.value?.records || [];
         loadedCampaigns = records;
         setCaCampaigns(records);
         if (records.length > 0 && !activeCampaign) {
@@ -679,11 +691,11 @@ export default function ModuleView() {
       }
 
       if (rolesRes.status === 'fulfilled') {
-        setCaRoles(rolesRes.value.data || []);
+        setCaRoles(rolesRes.value || []);
       }
 
       if (statsRes.status === 'fulfilled') {
-        const data = statsRes.value.data || {};
+        const data = statsRes.value || {};
         const agentStatsByCamp = data.campaignAgentStats || {};
         setCaCampaignAgentStats(agentStatsByCamp);
         setCaDialedStats(data.dialedStats || {});
@@ -697,7 +709,7 @@ export default function ModuleView() {
       }
 
       if (usersRes.status === 'fulfilled') {
-        const allUsers = usersRes.value.data || [];
+        const allUsers = usersRes.value || [];
         const activeUsers = allUsers.filter((u: any) => u.isActive !== false);
         setCaAgents(activeUsers);
         setCaSelectedAgents(activeUsers.map((u: any) => u._id));
@@ -1636,7 +1648,6 @@ export default function ModuleView() {
     enabled: !!apiPath,
     placeholderData: keepPreviousData,
     staleTime: 60000,
-    refetchInterval: (query) => (query.state.error ? false : 60000),
     refetchOnWindowFocus: false
   });
 

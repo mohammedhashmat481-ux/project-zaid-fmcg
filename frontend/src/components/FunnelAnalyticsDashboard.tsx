@@ -177,28 +177,23 @@ export default function FunnelAnalyticsDashboard({
   });
   const forceRefreshRef = useRef<boolean>(false);
 
-  const [usersList, setUsersList] = useState<any[]>([]);
-  const [rolesList, setRolesList] = useState<any[]>([]);
+  const { data: usersList = [] } = useQuery<any[]>({
+    queryKey: ['users-dropdown'],
+    queryFn: async () => (await api.get('/auth/users?purpose=dropdown').catch(() => ({ data: [] }))).data || [],
+    staleTime: 5 * 60 * 1000,
+    placeholderData: keepPreviousData
+  });
+
+  const { data: rolesList = [] } = useQuery<any[]>({
+    queryKey: ['roles'],
+    queryFn: async () => (await api.get('/auth/roles').catch(() => ({ data: [] }))).data || [],
+    staleTime: 10 * 60 * 1000,
+    placeholderData: keepPreviousData
+  });
 
   useEffect(() => {
     setPeriod(normalizePeriod(defaultPeriod));
   }, [defaultPeriod]);
-
-  useEffect(() => {
-    const fetchDropdownData = async () => {
-      try {
-        const [usersRes, rolesRes] = await Promise.all([
-          api.get('/auth/users?purpose=dropdown').catch(() => ({ data: [] })),
-          api.get('/auth/roles').catch(() => ({ data: [] }))
-        ]);
-        setUsersList(usersRes.data || []);
-        setRolesList(rolesRes.data || []);
-      } catch (e) {
-        console.error('Failed to load filter users/roles', e);
-      }
-    };
-    fetchDropdownData();
-  }, []);
 
   const filteredUsers = useMemo(() => {
     if (!selectedRole || selectedRole === 'ALL') return usersList;

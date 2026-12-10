@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import * as Icons from 'lucide-react';
 import * as XLSX from 'xlsx';
 import api from '../services/api';
@@ -61,6 +62,7 @@ const CRM_FIELDS = [
 export default function LeadImportDelete() {
   const { branding } = useThemeStore();
   const { showToast, showAlertModal } = useToastStore();
+  const queryClient = useQueryClient();
 
   const [activeTab, setActiveTab] = useState<'import' | 'delete'>('import');
 
@@ -266,8 +268,12 @@ export default function LeadImportDelete() {
   const fetchUsers = async () => {
     try {
       setLoadingUsers(true);
-      const res = await api.get('/auth/users?purpose=dropdown');
-      setUsers(res.data || []);
+      const data = await queryClient.fetchQuery({
+        queryKey: ['users-dropdown'],
+        queryFn: async () => (await api.get('/auth/users?purpose=dropdown')).data || [],
+        staleTime: 5 * 60 * 1000
+      });
+      setUsers(data || []);
     } catch (err) {
       console.error('Failed to load users:', err);
     } finally {
@@ -277,22 +283,30 @@ export default function LeadImportDelete() {
 
   const fetchFilterMeta = async () => {
     try {
-      const [metaRes, statusRes] = await Promise.all([
-        api.get('/records/leads/filters-meta'),
-        api.get('/statuses').catch(() => ({ data: [] }))
+      const [metaData, dbStatuses] = await Promise.all([
+        queryClient.fetchQuery({
+          queryKey: ['leads-filters-meta'],
+          queryFn: async () => (await api.get('/records/leads/filters-meta')).data || {},
+          staleTime: 60 * 1000
+        }),
+        queryClient.fetchQuery({
+          queryKey: ['statuses'],
+          queryFn: async () => (await api.get('/statuses').catch(() => ({ data: [] }))).data || [],
+          staleTime: 10 * 60 * 1000
+        })
       ]);
 
-      setCampaignOptions(metaRes.data?.campaigns || []);
+      setCampaignOptions(metaData?.campaigns || []);
 
       // Pull actual lead statuses directly from Dashboard configured statuses
-      const dbStatuses: any[] = Array.isArray(statusRes.data) ? statusRes.data : [];
-      let cleanStatuses = dbStatuses
+      const statusArray: any[] = Array.isArray(dbStatuses) ? dbStatuses : [];
+      let cleanStatuses = statusArray
         .filter((s: any) => s.dashboardVisibility !== false)
         .map((s: any) => (s.name || '').trim().toUpperCase())
         .filter(Boolean);
 
-      if (cleanStatuses.length === 0 && metaRes.data?.statuses) {
-        cleanStatuses = (metaRes.data.statuses as string[]).filter((st: string) => {
+      if (cleanStatuses.length === 0 && metaData?.statuses) {
+        cleanStatuses = (metaData.statuses as string[]).filter((st: string) => {
           const upper = st.trim().toUpperCase();
           return ![
             'CALL BACK', 'CALL REJECT', 'NO ANSWER', 'NO INCOMING CALLS',
@@ -311,11 +325,11 @@ export default function LeadImportDelete() {
       }
 
       setStatusOptions(Array.from(new Set(cleanStatuses)));
-      const srcList: string[] = metaRes.data?.sources || [];
+      const srcList: string[] = metaData?.sources || [];
       if (!srcList.includes('Super Admin')) srcList.unshift('Super Admin');
       if (!srcList.includes('Main Admin')) srcList.unshift('Main Admin');
       setSourceOptions(Array.from(new Set(srcList)).filter(Boolean));
-      setTotalLeadsCount(metaRes.data?.totalLeads || 0);
+      setTotalLeadsCount(metaData?.totalLeads || 0);
     } catch (err) {
       console.error('Failed to fetch filter metadata:', err);
     }

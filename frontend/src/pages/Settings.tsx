@@ -362,9 +362,12 @@ export default function Settings() {
         await fetchModules().catch(() => {});
       }
 
-      // Load Roles from backend
-      const resRoles = await api.get('/auth/roles');
-      const fetchedRoles = resRoles.data || [];
+      // Load Roles from backend (shared cache)
+      const fetchedRoles = await queryClient.fetchQuery({
+        queryKey: ['roles'],
+        queryFn: async () => (await api.get('/auth/roles')).data || [],
+        staleTime: 10 * 60 * 1000
+      });
       setRoles(fetchedRoles);
       
       if (fetchedRoles.length > 0 && !selectedRoleId) {
@@ -372,36 +375,60 @@ export default function Settings() {
         setRolePermissions(fetchedRoles[0].permissions?.modules || []);
       }
 
-      // Load specific tab data
+      // Load specific tab data (using shared React Query cache)
       if (currentTab === 'status') {
-        const resStatus = await api.get('/statuses');
-        setStatuses(resStatus.data || []);
+        const resStatus = await queryClient.fetchQuery({
+          queryKey: ['statuses'],
+          queryFn: async () => (await api.get('/statuses')).data || [],
+          staleTime: 10 * 60 * 1000
+        });
+        setStatuses(resStatus || []);
       } else if (currentTab === 'users') {
-        const resUsers = await api.get('/auth/users');
-        setUsers(resUsers.data || []);
+        const resUsers = await queryClient.fetchQuery({
+          queryKey: ['users-list'],
+          queryFn: async () => (await api.get('/auth/users')).data || [],
+          staleTime: 60 * 1000
+        });
+        setUsers(resUsers || []);
       } else if (tabToApiPath[currentTab]) {
         const apiPath = tabToApiPath[currentTab];
-        const resModRecords = await api.get(`/records/${apiPath}?limit=1000`);
-        setModuleRecords(resModRecords.data?.records || []);
+        const resModRecords = await queryClient.fetchQuery({
+          queryKey: [`master-${apiPath}`],
+          queryFn: async () => (await api.get(`/records/${apiPath}?limit=1000`)).data?.records || [],
+          staleTime: 5 * 60 * 1000
+        });
+        setModuleRecords(resModRecords || []);
 
         if (currentTab === 'bankingpartner') {
-          // Fetch users for PSM dropdown (always, independent of bank masters)
+          // Fetch users for PSM dropdown (shared cache)
           try {
-            const resUsers = await api.get('/auth/users');
-            setUsers(resUsers.data || []);
+            const resUsers = await queryClient.fetchQuery({
+              queryKey: ['users-dropdown'],
+              queryFn: async () => (await api.get('/auth/users?purpose=dropdown')).data || [],
+              staleTime: 5 * 60 * 1000
+            });
+            setUsers(resUsers || []);
           } catch { console.warn('Could not load users for PSM'); }
-          // Fetch bank masters list
+          // Fetch bank masters list (shared cache)
           try {
-            const resBM = await api.get('/records/bankmasters?limit=1000');
-            const apiNames: string[] = (resBM.data?.records || []).map((r: any) => r.data?.bankName || r.data?.name).filter(Boolean);
+            const bmRecords = await queryClient.fetchQuery({
+              queryKey: ['master-bankmasters'],
+              queryFn: async () => (await api.get('/records/bankmasters?limit=1000')).data?.records || [],
+              staleTime: 5 * 60 * 1000
+            });
+            const apiNames: string[] = (bmRecords || []).map((r: any) => r.data?.bankName || r.data?.name).filter(Boolean);
             setBankMastersList(apiNames);
           } catch {
             setBankMastersList([]);
           }
-          // Fetch products for loan types
+          // Fetch products for loan types (shared cache)
           try {
-            const resProducts = await api.get('/records/products?limit=1000');
-            const productNames: string[] = (resProducts.data?.records || []).map((r: any) => r.data?.name || r.data?.productName).filter(Boolean);
+            const prodRecords = await queryClient.fetchQuery({
+              queryKey: ['master-products'],
+              queryFn: async () => (await api.get('/records/products?limit=1000')).data?.records || [],
+              staleTime: 5 * 60 * 1000
+            });
+            const productNames: string[] = (prodRecords || []).map((r: any) => r.data?.name || r.data?.productName).filter(Boolean);
             setBpProductsList(productNames.map((n: string) => n.toUpperCase()));
           } catch {
             setBpProductsList(['HOME LOAN', 'LOAN AGAINST PROPERTY LOAN', 'BUSINESS LOAN', 'PERSONAL LOAN']);

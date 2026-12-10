@@ -873,10 +873,21 @@ router.get('/funnel-analytics', async (req: Request, res: Response): Promise<voi
       campaign = 'ALL',
       agent = 'ALL',
       stage = 'ALL',
+      refresh,
       search = '',
       page = '1',
       limit = '25'
     } = req.query;
+
+    const funnelCacheKey = `funnel:${orgId}:${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}:${JSON.stringify(req.query)}`;
+    if (refresh !== 'true') {
+      const cachedFunnel = serverCache.get(funnelCacheKey);
+      if (cachedFunnel) {
+        res.setHeader('X-Cache', 'HIT');
+        res.status(200).json(cachedFunnel);
+        return;
+      }
+    }
 
     const isExport = req.query.export === 'true' || req.query.all === 'true';
     const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
@@ -1343,6 +1354,8 @@ router.get('/funnel-analytics', async (req: Request, res: Response): Promise<voi
       }
     };
 
+    serverCache.set(funnelCacheKey, responsePayload, 60);
+    res.setHeader('X-Cache', 'MISS');
     res.status(200).json(responsePayload);
   } catch (error: any) {
     console.error('Funnel analytics aggregation error:', error);
@@ -1359,8 +1372,19 @@ router.get('/telecaller-performance', async (req: Request, res: Response): Promi
       year = '2026',
       campaign = 'ALL',
       role = 'ALL',
-      agent = 'ALL'
+      agent = 'ALL',
+      refresh
     } = req.query;
+
+    const telePerfCacheKey = `teleperf:${orgId}:${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}:${JSON.stringify(req.query)}`;
+    if (refresh !== 'true') {
+      const cachedPerf = serverCache.get(telePerfCacheKey);
+      if (cachedPerf) {
+        res.setHeader('X-Cache', 'HIT');
+        res.status(200).json(cachedPerf);
+        return;
+      }
+    }
 
     // 1. Fetch Users, Roles, and Modules in Parallel
     const [users, roles, leadModule, assignModule, campModule] = await Promise.all([
@@ -1631,7 +1655,7 @@ router.get('/telecaller-performance', async (req: Request, res: Response): Promi
       ? Math.round((totalCallsConnected / totalAssignedLeads) * 100) 
       : 0;
 
-    res.status(200).json({
+    const telePerfPayload = {
       summary: {
         totalActiveTelecallers,
         totalCallsConnected,
@@ -1643,7 +1667,11 @@ router.get('/telecaller-performance', async (req: Request, res: Response): Promi
       allAgentNames: agentStatsList.map((a: any) => a.name).filter(Boolean),
       campaignsList: registeredCampaigns,
       rolesList: Array.from(new Set(roles.map((r: any) => r.name).filter(Boolean)))
-    });
+    };
+
+    serverCache.set(telePerfCacheKey, telePerfPayload, 60);
+    res.setHeader('X-Cache', 'MISS');
+    res.status(200).json(telePerfPayload);
   } catch (error: any) {
     console.error('Telecaller performance aggregation error:', error);
     res.status(500).json({ error: error.message || 'Failed to aggregate telecaller performance' });

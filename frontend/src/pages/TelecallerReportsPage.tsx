@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useMemo } from 'react';
 import * as Icons from 'lucide-react';
+import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import api from '../services/api';
 import { useToastStore } from '../store/toastStore';
 import MultiSelectDropdown from '../components/MultiSelectDropdown';
@@ -26,7 +27,6 @@ interface SummaryStats {
 
 export default function TelecallerReportsPage() {
   const { showToast } = useToastStore();
-  const [loading, setLoading] = useState(false);
 
   // Filter States
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
@@ -43,14 +43,6 @@ export default function TelecallerReportsPage() {
   const [tableSearch, setTableSearch] = useState<string>('');
 
   // Real Database Data
-  const [summary, setSummary] = useState<SummaryStats>({
-    totalActiveTelecallers: 0,
-    totalCallsConnected: 0,
-    totalAssignedLeads: 0,
-    totalFollowups: 0,
-    connectionRate: 0
-  });
-  const [agents, setAgents] = useState<AgentReport[]>([]);
   const [allAgentNames, setAllAgentNames] = useState<string[]>([]);
   const [campaignsList, setCampaignsList] = useState<string[]>([]);
   const [rolesList, setRolesList] = useState<string[]>([]);
@@ -64,64 +56,50 @@ export default function TelecallerReportsPage() {
   );
   const years = useMemo(() => ['2024', '2025', '2026', '2027'], []);
 
-  // Fetch real aggregated metrics from backend API
-  const fetchReportData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params: Record<string, any> = {};
+  const reportQueryParams = useMemo(() => {
+    const params: Record<string, any> = {};
+    if (selectedMonths.length > 0) params.month = selectedMonths;
+    if (selectedYears.length > 0) params.year = selectedYears.length === 1 ? selectedYears[0] : 'ALL';
+    if (selectedCampaigns.length > 0) params.campaign = selectedCampaigns;
+    if (selectedRoleTypes.length > 0) params.role = selectedRoleTypes;
+    if (selectedAgents.length > 0) params.agent = selectedAgents;
+    return params;
+  }, [selectedMonths, selectedYears, selectedCampaigns, selectedRoleTypes, selectedAgents]);
 
-      if (selectedMonths.length > 0) {
-        params.month = selectedMonths;
-      }
-      if (selectedYears.length > 0) {
-        params.year = selectedYears.length === 1 ? selectedYears[0] : 'ALL';
-      }
-      if (selectedCampaigns.length > 0) {
-        params.campaign = selectedCampaigns;
-      }
-      if (selectedRoleTypes.length > 0) {
-        params.role = selectedRoleTypes;
-      }
-      if (selectedAgents.length > 0) {
-        params.agent = selectedAgents;
-      }
+  const { data: reportResponse, isLoading: loading, refetch } = useQuery({
+    queryKey: ['telecaller-performance', reportQueryParams],
+    queryFn: async () => {
+      const res = await api.get('/reports/telecaller-performance', { params: reportQueryParams });
+      return res.data || {};
+    },
+    staleTime: 60 * 1000,
+    placeholderData: keepPreviousData
+  });
 
-      const res = await api.get('/reports/telecaller-performance', { params });
-      const data = res.data || {};
+  const summary: SummaryStats = reportResponse?.summary || {
+    totalActiveTelecallers: 0,
+    totalCallsConnected: 0,
+    totalAssignedLeads: 0,
+    totalFollowups: 0,
+    connectionRate: 0
+  };
+  const agents: AgentReport[] = reportResponse?.agents || [];
 
-      setSummary(
-        data.summary || {
-          totalActiveTelecallers: 0,
-          totalCallsConnected: 0,
-          totalAssignedLeads: 0,
-          totalFollowups: 0,
-          connectionRate: 0
-        }
-      );
-      setAgents(data.agents || []);
-      if (Array.isArray(data.allAgentNames) && data.allAgentNames.length > 0) {
-        setAllAgentNames(data.allAgentNames);
-      }
-      if (Array.isArray(data.campaignsList) && data.campaignsList.length > 0) {
-        setCampaignsList(data.campaignsList);
-      }
-      if (Array.isArray(data.rolesList) && data.rolesList.length > 0) {
-        setRolesList(data.rolesList);
-      }
-    } catch (err: any) {
-      console.error('Failed to load telecaller performance report:', err);
-      showToast(err.response?.data?.error || 'Failed to load telecaller report data.', 'error');
-    } finally {
-      setLoading(false);
+  React.useEffect(() => {
+    if (!reportResponse) return;
+    if (Array.isArray(reportResponse.allAgentNames) && reportResponse.allAgentNames.length > 0) {
+      setAllAgentNames(reportResponse.allAgentNames);
     }
-  }, [selectedMonths, selectedYears, selectedCampaigns, selectedRoleTypes, selectedAgents, showToast]);
-
-  useEffect(() => {
-    fetchReportData();
-  }, [fetchReportData]);
+    if (Array.isArray(reportResponse.campaignsList) && reportResponse.campaignsList.length > 0) {
+      setCampaignsList(reportResponse.campaignsList);
+    }
+    if (Array.isArray(reportResponse.rolesList) && reportResponse.rolesList.length > 0) {
+      setRolesList(reportResponse.rolesList);
+    }
+  }, [reportResponse]);
 
   const handleApplyFilter = () => {
-    fetchReportData();
+    refetch();
     showToast('Updated caller status with live CRM database records.', 'info');
   };
 

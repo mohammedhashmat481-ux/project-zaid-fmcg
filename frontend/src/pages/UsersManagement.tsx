@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import api from '../services/api';
 import * as Icons from 'lucide-react';
 import { useAuthStore } from '../store/authStore';
@@ -24,6 +25,7 @@ const getRoleMeta = (roleName?: string) => {
 export default function UsersManagement() {
   const { user, fetchProfile } = useAuthStore();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { showConfirm, showToast, showAlertModal } = useToastStore();
 
   const [users, setUsers] = useState<any[]>([]);
@@ -162,22 +164,24 @@ export default function UsersManagement() {
   };
 
   useEffect(() => {
-    loadData();
+    loadData(false);
   }, []);
 
-  const loadData = async () => {
+  const loadData = async (force = true) => {
     try {
       setLoading(true);
       const [resUsers, resDropdownUsers, resRoles, resDepts] = await Promise.all([
-        api.get('/auth/users').catch(() => ({ data: [] })),
-        api.get('/auth/users?purpose=dropdown').catch(() => ({ data: [] })),
-        api.get('/auth/roles').catch(() => ({ data: [] })),
-        api.get('/records/departments').catch(() => ({ data: [] }))
+        force
+          ? api.get('/auth/users').then((r) => { queryClient.setQueryData(['users-list'], r.data); return r.data; }).catch(() => [])
+          : queryClient.fetchQuery({ queryKey: ['users-list'], queryFn: async () => (await api.get('/auth/users')).data || [], staleTime: 60 * 1000 }).catch(() => []),
+        queryClient.fetchQuery({ queryKey: ['users-dropdown'], queryFn: async () => (await api.get('/auth/users?purpose=dropdown')).data || [], staleTime: 5 * 60 * 1000 }).catch(() => []),
+        queryClient.fetchQuery({ queryKey: ['roles'], queryFn: async () => (await api.get('/auth/roles')).data || [], staleTime: 10 * 60 * 1000 }).catch(() => []),
+        queryClient.fetchQuery({ queryKey: ['master-departments'], queryFn: async () => (await api.get('/records/departments')).data?.records || [], staleTime: 5 * 60 * 1000 }).catch(() => [])
       ]);
-      setUsers(resUsers.data || []);
-      setAllManagers(resDropdownUsers.data || []);
-      setRoles(resRoles.data || []);
-      setDepartments(resDepts.data?.records || resDepts.data || []);
+      setUsers(resUsers || []);
+      setAllManagers(resDropdownUsers || []);
+      setRoles(resRoles || []);
+      setDepartments(resDepts || []);
     } catch (err) {
       console.error('Failed to load users management data:', err);
     } finally {
@@ -452,7 +456,7 @@ export default function UsersManagement() {
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
-            onClick={loadData}
+            onClick={() => loadData(true)}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3 h-8 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700/60 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold transition-all shadow-2xs cursor-pointer"
             title="Refresh Users"

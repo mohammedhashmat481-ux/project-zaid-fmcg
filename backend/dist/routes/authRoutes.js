@@ -653,10 +653,19 @@ router.get('/me', authMiddleware_1.authenticate, async (req, res) => {
         res.status(500).json({ error: 'Failed to retrieve current user.' });
     }
 });
-// 9. Get tenant roles (Authenticated)
+// 9. Get tenant roles (Authenticated + cached)
 router.get('/roles', authMiddleware_1.authenticate, async (req, res) => {
     try {
+        const cacheKey = `roles:${req.organizationId}`;
+        const cached = cache_1.serverCache.get(cacheKey);
+        if (cached) {
+            res.setHeader('X-Cache', 'HIT');
+            res.status(200).json(cached);
+            return;
+        }
         const roles = await Role_1.default.find({ organizationId: req.organizationId });
+        cache_1.serverCache.set(cacheKey, roles, 300);
+        res.setHeader('X-Cache', 'MISS');
         res.status(200).json(roles);
     }
     catch (error) {
@@ -698,6 +707,7 @@ router.put('/roles/:id', authMiddleware_1.authenticate, async (req, res) => {
             }
         }
         await role.save();
+        cache_1.serverCache.delete(`roles:${req.organizationId}`);
         res.status(200).json({ message: 'Role updated successfully.', role });
     }
     catch (error) {
@@ -739,6 +749,7 @@ router.post('/roles', authMiddleware_1.authenticate, async (req, res) => {
             isSystem: false,
             isActive: typeof isActive === 'boolean' ? isActive : true
         });
+        cache_1.serverCache.delete(`roles:${req.organizationId}`);
         res.status(201).json(newRole);
     }
     catch (error) {
@@ -758,6 +769,7 @@ router.delete('/roles/:id', authMiddleware_1.authenticate, async (req, res) => {
             return;
         }
         await Role_1.default.findByIdAndDelete(role._id);
+        cache_1.serverCache.delete(`roles:${req.organizationId}`);
         res.status(200).json({ message: 'Role deleted successfully.' });
     }
     catch (error) {
@@ -1042,10 +1054,15 @@ router.get('/users', authMiddleware_1.authenticate, async (req, res) => {
         if (!isDropdown) {
             await hierarchy_1.HierarchyService.modifyUserQuery(query, req.user, req.organizationId);
         }
-        const users = await User_1.default.find(query)
-            .populate('roleId', 'name')
-            .populate('reportingManager', 'firstName lastName email')
-            .select('-passwordHash -refreshTokens');
+        const users = isDropdown
+            ? await User_1.default.find(query)
+                .populate('roleId', 'name')
+                .select('_id id firstName lastName email userCode roleId department isActive isApproved reportingManager')
+                .lean()
+            : await User_1.default.find(query)
+                .populate('roleId', 'name')
+                .populate('reportingManager', 'firstName lastName email')
+                .select('-passwordHash -refreshTokens');
         if (cacheKey) {
             cache_1.serverCache.set(cacheKey, users, 300); // 5 minutes cache
             res.setHeader('X-Cache', 'MISS');

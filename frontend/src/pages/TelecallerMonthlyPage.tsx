@@ -60,8 +60,7 @@ export default function TelecallerMonthlyPage() {
             period: 'monthly',
             month: monthParam,
             year: yearParam,
-            campaignName: campParam,
-            refresh: 'true'
+            campaignName: campParam
           }
         }).catch(() => ({ data: {} }))
       ]);

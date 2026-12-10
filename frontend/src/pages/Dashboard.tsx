@@ -116,14 +116,14 @@ export default function Dashboard() {
     return `${clean.slice(0, prefixLen)}${'*'.repeat(Math.max(4, clean.length - prefixLen))}`;
   };
 
-  // Fetch dynamic configured statuses from database (Settings -> Status Settings)
+  // Fetch dynamic configured statuses from database (shared ['statuses'] cache key)
   const { data: configuredStatuses = [] } = useQuery({
-    queryKey: ['dashboard-configured-statuses'],
+    queryKey: ['statuses'],
     queryFn: async () => {
       const res = await api.get('/statuses').catch(() => ({ data: [] }));
       return Array.isArray(res.data) ? res.data : [];
     },
-    staleTime: 30 * 1000, // 30s fresh cache for dynamic responsiveness
+    staleTime: 10 * 60 * 1000,
     placeholderData: keepPreviousData
   });
 

@@ -163,13 +163,14 @@ export default function RecordForm() {
 
   const isInitialLoadRef = React.useRef(true);
 
-  // Master dependencies queries with 5-minute cache for instantaneous form hydration
-  const { data: cachedStatuses = [] } = useQuery<string[]>({
-    queryKey: ['master-statuses-list'],
+  // Master dependencies queries with shared cache keys for instantaneous form hydration
+  const { data: cachedStatuses = [] } = useQuery<any[], Error, string[]>({
+    queryKey: ['statuses'],
     queryFn: async () => {
       const res = await api.get('/statuses');
-      return Array.isArray(res.data) ? res.data.map((s: any) => s.name) : [];
+      return Array.isArray(res.data) ? res.data : [];
     },
+    select: (data) => (Array.isArray(data) ? data.map((s: any) => s.name) : []),
     staleTime: 10 * 60 * 1000,
     placeholderData: keepPreviousData
   });

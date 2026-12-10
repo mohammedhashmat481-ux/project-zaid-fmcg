@@ -212,11 +212,11 @@ export default function Layout({ children }: LayoutProps) {
       return res.data;
     },
     staleTime: 60000,
-    refetchInterval: (query) => (query.state.error ? false : 60000),
+    refetchInterval: (query) => (query.state.error ? false : (location.pathname === '/' ? 60000 : false)),
     refetchOnWindowFocus: false
   });
 
-  // Notifications queries
+  // Notifications queries (poll every 2 minutes instead of 60s to reduce background load)
   const { data: notificationsData } = useQuery({
     queryKey: ['user-notifications'],
     queryFn: async () => {
@@ -224,7 +224,7 @@ export default function Layout({ children }: LayoutProps) {
       return res.data;
     },
     staleTime: 60000,
-    refetchInterval: (query) => (query.state.error ? false : 60000),
+    refetchInterval: (query) => (query.state.error ? false : 120000),
     refetchOnWindowFocus: false,
     enabled: !!user
   });
@@ -236,19 +236,19 @@ export default function Layout({ children }: LayoutProps) {
       return res.data;
     },
     staleTime: 60000,
-    refetchInterval: (query) => (query.state.error ? false : 60000),
+    refetchInterval: (query) => (query.state.error ? false : 120000),
     refetchOnWindowFocus: false,
     enabled: !!user
   });
 
-  // Dynamic configured statuses for Sidebar "Leads Process" submenu
+  // Dynamic configured statuses for Sidebar "Leads Process" submenu (shared cache key with Dashboard & MyCampaign)
   const { data: configuredStatuses = [] } = useQuery({
-    queryKey: ['layout-configured-statuses'],
+    queryKey: ['statuses'],
     queryFn: async () => {
       const res = await api.get('/statuses').catch(() => ({ data: [] }));
       return Array.isArray(res.data) ? res.data : [];
     },
-    staleTime: 30 * 1000
+    staleTime: 10 * 60 * 1000
   });
 
   const fallbackLeadStatuses = [
@@ -983,15 +983,78 @@ export default function Layout({ children }: LayoutProps) {
 
           {/* Page Body Viewport Container */}
           <div className={cn(
-            "flex-1 max-w-[1600px] w-full mx-auto",
+            "flex-1 max-w-[1600px] w-full mx-auto min-w-0",
             location.pathname === '/' 
-              ? "px-3 sm:px-6 pt-2 pb-6" 
-              : "px-3 sm:px-5 pt-1.5 pb-5"
+              ? "px-3 sm:px-6 pt-2 pb-20 lg:pb-6" 
+              : "px-3 sm:px-5 pt-1.5 pb-20 lg:pb-5"
           )}>
             {children}
           </div>
         </main>
       </div>
+
+      {/* Mobile App-Like Bottom Navigation Bar (Visible on < lg viewports) */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-surface-card/95 backdrop-blur-md border-t border-border-subtle px-2 py-1 flex items-center justify-around shadow-[0_-4px_16px_rgba(15,23,42,0.06)]"
+      >
+        {canAccessMenu('dashboard') && (
+          <Link
+            to="/"
+            className={cn(
+              "flex flex-col items-center justify-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors min-w-[56px]",
+              location.pathname === '/' ? "text-brand-600 dark:text-brand-400" : "text-content-muted hover:text-content-primary"
+            )}
+          >
+            <Icons.LayoutDashboard className="w-4.5 h-4.5 stroke-[2]" />
+            <span>Home</span>
+          </Link>
+        )}
+        {canAccessMenu('leads') && (
+          <Link
+            to="/modules/leads"
+            className={cn(
+              "flex flex-col items-center justify-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors min-w-[56px]",
+              location.pathname.startsWith('/modules/leads') ? "text-brand-600 dark:text-brand-400" : "text-content-muted hover:text-content-primary"
+            )}
+          >
+            <Icons.Users className="w-4.5 h-4.5 stroke-[2]" />
+            <span>Leads</span>
+          </Link>
+        )}
+        {canAccessMenu('my_campaign') && (
+          <Link
+            to="/my-campaign"
+            className={cn(
+              "flex flex-col items-center justify-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors min-w-[56px]",
+              location.pathname.startsWith('/my-campaign') ? "text-brand-600 dark:text-brand-400" : "text-content-muted hover:text-content-primary"
+            )}
+          >
+            <Icons.PhoneCall className="w-4.5 h-4.5 stroke-[2]" />
+            <span>Calls</span>
+          </Link>
+        )}
+        {(canAccessMenu('lead_reports') || canAccessMenu('campaign_daily')) && (
+          <Link
+            to={canAccessMenu('lead_reports') ? '/reports/lead-reports' : '/reports/campaign-daily'}
+            className={cn(
+              "flex flex-col items-center justify-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors min-w-[56px]",
+              location.pathname.startsWith('/reports') ? "text-brand-600 dark:text-brand-400" : "text-content-muted hover:text-content-primary"
+            )}
+          >
+            <Icons.BarChart3 className="w-4.5 h-4.5 stroke-[2]" />
+            <span>Reports</span>
+          </Link>
+        )}
+        <button
+          type="button"
+          onClick={() => setMobileDrawerOpen(true)}
+          className="flex flex-col items-center justify-center gap-0.5 py-1 px-2.5 rounded-lg text-[10px] font-semibold text-content-muted hover:text-content-primary transition-colors min-w-[56px] cursor-pointer"
+        >
+          <Icons.Menu className="w-4.5 h-4.5 stroke-[2]" />
+          <span>Menu</span>
+        </button>
+      </nav>
 
       {/* =====================================================================
           3. COMMAND PALETTE MODAL (Ctrl/Cmd+K)

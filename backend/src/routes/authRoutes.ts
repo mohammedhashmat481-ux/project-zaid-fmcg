@@ -736,10 +736,19 @@ router.get('/me', authenticate, async (req: Request, res: Response): Promise<voi
   }
 });
 
-// 9. Get tenant roles (Authenticated)
+// 9. Get tenant roles (Authenticated + cached)
 router.get('/roles', authenticate, async (req: Request, res: Response): Promise<void> => {
   try {
+    const cacheKey = `roles:${req.organizationId}`;
+    const cached = serverCache.get(cacheKey);
+    if (cached) {
+      res.setHeader('X-Cache', 'HIT');
+      res.status(200).json(cached);
+      return;
+    }
     const roles = await Role.find({ organizationId: req.organizationId });
+    serverCache.set(cacheKey, roles, 300);
+    res.setHeader('X-Cache', 'MISS');
     res.status(200).json(roles);
   } catch (error) {
     res.status(500).json({ error: 'Failed to retrieve tenant roles.' });
@@ -779,6 +788,7 @@ router.put('/roles/:id', authenticate, async (req: Request, res: Response): Prom
     }
 
     await role.save();
+    serverCache.delete(`roles:${req.organizationId}`);
     res.status(200).json({ message: 'Role updated successfully.', role });
   } catch (error) {
     res.status(500).json({ error: 'Failed to update role.' });
@@ -824,6 +834,7 @@ router.post('/roles', authenticate, async (req: Request, res: Response): Promise
       isActive: typeof isActive === 'boolean' ? isActive : true
     });
 
+    serverCache.delete(`roles:${req.organizationId}`);
     res.status(201).json(newRole);
   } catch (error) {
     res.status(500).json({ error: 'Failed to create role.' });
@@ -843,6 +854,7 @@ router.delete('/roles/:id', authenticate, async (req: Request, res: Response): P
       return;
     }
     await Role.findByIdAndDelete(role._id);
+    serverCache.delete(`roles:${req.organizationId}`);
     res.status(200).json({ message: 'Role deleted successfully.' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete role.' });
@@ -1167,10 +1179,15 @@ router.get('/users', authenticate, async (req: Request, res: Response): Promise<
       await HierarchyService.modifyUserQuery(query, req.user as any, req.organizationId!);
     }
  
-    const users = await User.find(query)
-      .populate('roleId', 'name')
-      .populate('reportingManager', 'firstName lastName email')
-      .select('-passwordHash -refreshTokens');
+    const users = isDropdown
+      ? await User.find(query)
+          .populate('roleId', 'name')
+          .select('_id id firstName lastName email userCode roleId department isActive isApproved reportingManager')
+          .lean()
+      : await User.find(query)
+          .populate('roleId', 'name')
+          .populate('reportingManager', 'firstName lastName email')
+          .select('-passwordHash -refreshTokens');
 
     if (cacheKey) {
       serverCache.set(cacheKey, users, 300); // 5 minutes cache

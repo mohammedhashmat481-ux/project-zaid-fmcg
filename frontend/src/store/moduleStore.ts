@@ -56,27 +56,41 @@ interface ModuleState {
   modules: ModuleDefinition[];
   loadingModules: boolean;
   activeModule: ModuleDefinition | null;
-  fetchModules: () => Promise<ModuleDefinition[]>;
+  fetchModules: (force?: boolean) => Promise<ModuleDefinition[]>;
   setActiveModuleByPath: (path: string) => Promise<void>;
   addModule: (module: ModuleDefinition) => void;
 }
+
+let inflightModulesPromise: Promise<ModuleDefinition[]> | null = null;
 
 export const useModuleStore = create<ModuleState>((set, get) => ({
   modules: [],
   loadingModules: false,
   activeModule: null,
 
-  fetchModules: async () => {
-    set({ loadingModules: true });
-    try {
-      const res = await api.get('/modules');
-      set({ modules: res.data, loadingModules: false });
-      return res.data;
-    } catch (err) {
-      console.error('Failed to load modules:', err);
-      set({ loadingModules: false });
-      return [];
+  fetchModules: async (force = false) => {
+    const existing = get().modules;
+    if (!force && existing && existing.length > 0) {
+      return existing;
     }
+    if (inflightModulesPromise) {
+      return inflightModulesPromise;
+    }
+    set({ loadingModules: true });
+    inflightModulesPromise = (async () => {
+      try {
+        const res = await api.get('/modules');
+        set({ modules: res.data, loadingModules: false });
+        return res.data;
+      } catch (err) {
+        console.error('Failed to load modules:', err);
+        set({ loadingModules: false });
+        return [];
+      } finally {
+        inflightModulesPromise = null;
+      }
+    })();
+    return inflightModulesPromise;
   },
 
   setActiveModuleByPath: async (path) => {

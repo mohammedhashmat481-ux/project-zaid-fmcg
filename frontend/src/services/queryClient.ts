@@ -29,10 +29,15 @@ export const queryClient = new QueryClient({
 const masterKeys = [
   'statuses',
   'modules',
+  'roles',
   'banks',
   'departments',
   'products',
   'banking-partners',
+  'master-bankmasters',
+  'master-products',
+  'master-departments',
+  'master-bankingpartners',
   'users-dropdown',
   'all-modules',
   'tenant-settings'
