@@ -520,13 +520,18 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
         stLower.includes('disburs') ||
         stLower.includes('closed won');
 
-      // For legacy stage conversions updated before hotDate/dialHistory was tracked, include updatedAt
-      if (
-        (!Array.isArray(d.dialHistory) || d.dialHistory.length === 0) &&
-        ((isStageConversion && !d.hotDate && !d.loginDate && !d.approvalDate && !d.disbursalDate) || !d.dialedAt)
-      ) {
-        if (lead.updatedAt) rawCandidates.push(lead.updatedAt);
-        else if (lead.createdAt) rawCandidates.push(lead.createdAt);
+      // For legacy stage conversions or leads dialed on creation before dialHistory was tracked, include createdAt/updatedAt
+      if (!Array.isArray(d.dialHistory) || d.dialHistory.length === 0) {
+        if (
+          (isStageConversion && !d.hotDate && !d.loginDate && !d.approvalDate && !d.disbursalDate) ||
+          !d.dialedAt
+        ) {
+          if (lead.updatedAt) rawCandidates.push(lead.updatedAt);
+          if (lead.createdAt) rawCandidates.push(lead.createdAt);
+        } else if (lead.createdAt) {
+          // Preserve original creation day if lead was created & dialed earlier and updated on a later day
+          rawCandidates.push(lead.createdAt);
+        }
       }
 
       const byDate = new Map<string, NonNullable<ReturnType<typeof toIstDateParts>>>();
@@ -542,7 +547,7 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
       return Array.from(byDate.values());
     };
 
-    // Helper to check if lead matches a metric
+    // Helper to check if lead matches a metric (preserves historical hotLeads & logins even after advancing stages)
     const isLeadMetricMatch = (l: any, m: string): boolean => {
       const d = l.data || {};
       const st = (d.status || l.status || '').toString().toLowerCase().replace(/\s+/g, ' ').trim();
@@ -550,10 +555,10 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
 
       if (m === 'callsMade') return isLeadDialed(l);
       if (m === 'leadsCalled') return isLeadDialed(l);
-      if (m === 'hotLeads') return st.includes('hot') || cat.includes('hot');
-      if (m === 'logins') return st === 'given login' || st === 'login';
-      if (m === 'approved') return (st.includes('approv') && !st.includes('pending')) || st.includes('approved but not disbuse') || st === 'approved';
-      if (m === 'disbursed') return st.includes('disbus') || st.includes('disburs') || st.includes('closed won');
+      if (m === 'hotLeads') return st.includes('hot') || cat.includes('hot') || Boolean(d.hotDate);
+      if (m === 'logins') return st === 'given login' || st === 'login' || st.includes('given login') || Boolean(d.loginDate);
+      if (m === 'approved') return (st.includes('approv') && !st.includes('pending')) || st.includes('approved but not disbuse') || st === 'approved' || Boolean(d.approvalDate);
+      if (m === 'disbursed') return st.includes('disbus') || st.includes('disburs') || st.includes('closed won') || Boolean(d.disbursalDate);
       if (m === 'yetToCall') return !isLeadDialed(l);
       return true; // assigned, all
     };
@@ -795,12 +800,12 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
       matrices[mKey] = buildMatrixForMetric(mKey);
     }
 
-    // Align every KPI summary card and funnel total banner directly with its matrix grandTotal
-    const periodCallsMade = matrices['callsMade']?.grandTotal ?? periodDialedLeads.length;
-    const periodHotLeads = matrices['hotLeads']?.grandTotal ?? rawPeriodHotLeads;
-    const periodLogins = matrices['logins']?.grandTotal ?? rawPeriodLogins;
-    const periodApproved = matrices['approved']?.grandTotal ?? rawPeriodApproved;
-    const periodDisbursed = matrices['disbursed']?.grandTotal ?? rawPeriodDisbursed;
+    // Align every KPI summary card and funnel total banner with the true period count (never undercounting unattributed leads)
+    const periodCallsMade = Math.max(matrices['callsMade']?.grandTotal ?? 0, periodDialedLeads.length);
+    const periodHotLeads = Math.max(matrices['hotLeads']?.grandTotal ?? 0, rawPeriodHotLeads);
+    const periodLogins = Math.max(matrices['logins']?.grandTotal ?? 0, rawPeriodLogins);
+    const periodApproved = Math.max(matrices['approved']?.grandTotal ?? 0, rawPeriodApproved);
+    const periodDisbursed = Math.max(matrices['disbursed']?.grandTotal ?? 0, rawPeriodDisbursed);
 
     const targetBenchmark = Math.max(1, Math.ceil(totalLeadsAssignedCount * 0.15));
     const targetAchievementValue = periodDisbursed > 0

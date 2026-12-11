@@ -177,15 +177,15 @@ export default function RecordForm() {
 
   const { data: cachedBP = [] } = useQuery({
     queryKey: ['master-bankingpartners'],
-    queryFn: async () => (await api.get('/records/bankingpartners')).data?.records || [],
-    staleTime: 5 * 60 * 1000,
+    queryFn: async () => (await api.get('/records/bankingpartners?limit=1000')).data?.records || [],
+    staleTime: 60 * 1000,
     enabled: apiPath === 'leads',
     placeholderData: keepPreviousData
   });
 
   const { data: cachedBM = [] } = useQuery({
     queryKey: ['master-bankmasters'],
-    queryFn: async () => (await api.get('/records/bankmasters')).data?.records || [],
+    queryFn: async () => (await api.get('/records/bankmasters?limit=1000')).data?.records || [],
     staleTime: 5 * 60 * 1000,
     enabled: apiPath === 'leads',
     placeholderData: keepPreviousData
@@ -193,7 +193,7 @@ export default function RecordForm() {
 
   const { data: cachedProducts = [] } = useQuery({
     queryKey: ['master-products'],
-    queryFn: async () => (await api.get('/records/products')).data?.records || [],
+    queryFn: async () => (await api.get('/records/products?limit=1000')).data?.records || [],
     staleTime: 5 * 60 * 1000,
     enabled: apiPath === 'leads',
     placeholderData: keepPreviousData
@@ -201,7 +201,7 @@ export default function RecordForm() {
 
   const { data: cachedDepts = [] } = useQuery({
     queryKey: ['master-departments'],
-    queryFn: async () => (await api.get('/records/departments')).data?.records || [],
+    queryFn: async () => (await api.get('/records/departments?limit=1000')).data?.records || [],
     staleTime: 5 * 60 * 1000,
     enabled: apiPath === 'leads',
     placeholderData: keepPreviousData
@@ -635,7 +635,9 @@ export default function RecordForm() {
       if (match) {
         const psmVal = match.data?.psm || match.psm;
         if (psmVal) {
-          resolvedPsms.push(psmVal);
+          if (!resolvedPsms.includes(psmVal)) {
+            resolvedPsms.push(psmVal);
+          }
         } else {
           unmappedBanks.push(bank);
         }
@@ -784,9 +786,29 @@ export default function RecordForm() {
         }
         const effectivePartners = partnerList.length > 0 ? partnerList : [''];
 
+        // Resolve each partner's exact PSM so multi-bank / multi-PSM leads route to each PSM individually
+        const resolvePsmForPartner = (partnerName: string): string => {
+          const targetLoan = normalizeLoanForSubmit(data.loanType || location.state?.loanType || '');
+          const targetBank = normalizeBankForSubmit(partnerName);
+          if (!targetBank || bankPartnerMappings.length === 0) return '';
+          const match = bankPartnerMappings.find((bp: any) => {
+            const bpLoan = normalizeLoanForSubmit(bp.data?.loanType || bp.loanType || '');
+            const bpBanks = (bp.data?.bank || bp.bank || '')
+              .split(',')
+              .map((s: string) => normalizeBankForSubmit(s));
+            return (!targetLoan || bpLoan === targetLoan) && bpBanks.includes(targetBank);
+          });
+          return (match?.data?.psm || match?.psm || '').trim();
+        };
+
+        const partnerPsms = effectivePartners.map((p) => resolvePsmForPartner(p)).filter(Boolean);
+        const hasMultipleDistinctPsms = new Set(partnerPsms.map((p) => p.toLowerCase())).size > 1;
+
         if (fromCampaignLeadId) {
           // If this lead was opened from a campaign, UPDATE the existing campaign lead with the first partner!
           const firstPartner = effectivePartners[0];
+          const firstPsm = resolvePsmForPartner(firstPartner) || data.psm || location.state?.psm || '';
+          const firstAssignee = (hasMultipleDistinctPsms && firstPsm) ? firstPsm : data.assignedTo;
           const finalStatus = data.status || location.state?.status || 'HOT LEADS';
           const loggedInName = user
             ? ([user.firstName, user.lastName].filter(Boolean).join(' ') || (user as any).name || (user as any).fullName || user.email?.split('@')[0])
@@ -814,8 +836,9 @@ export default function RecordForm() {
             callAttempts: Math.max(1, (location.state?.callAttempts as number) || 1),
             isLeadCreated: true,
             leadCreated: true,
-            pipelineAssignedTo: data.assignedTo,
-            assignedToName: data.assignedToName || data.assignedTo,
+            assignedTo: firstAssignee,
+            pipelineAssignedTo: firstAssignee,
+            assignedToName: firstAssignee,
             assignToTeam: data.assignToTeam,
             pendingAt: data.assignToTeam,
             notes: data.notes || location.state?.notes || location.state?.remarks || '',
@@ -827,13 +850,16 @@ export default function RecordForm() {
             amount: data.budget || data.loanAmount || location.state?.amount || location.state?.budget || '',
             loanType: data.loanType || location.state?.loanType || location.state?.product || '',
             product: data.loanType || location.state?.loanType || location.state?.product || '',
-            psm: data.psm || location.state?.psm || ''
+            psm: firstPsm,
+            psmName: firstPsm
           });
 
           // If multiple business partners were selected, create separate lead records for each additional partner!
           if (effectivePartners.length > 1) {
             for (let i = 1; i < effectivePartners.length; i++) {
               const partner = effectivePartners[i];
+              const partnerPsm = resolvePsmForPartner(partner) || data.psm || location.state?.psm || '';
+              const partnerAssignee = (hasMultipleDistinctPsms && partnerPsm) ? partnerPsm : data.assignedTo;
               await api.post(`/records/leads`, {
                 ...data,
                 ...(campaignNameVal ? { campaign: campaignNameVal, campaignName: campaignNameVal } : {}),
@@ -850,10 +876,13 @@ export default function RecordForm() {
                 callAttempts: Math.max(1, (location.state?.callAttempts as number) || 1),
                 isLeadCreated: true,
                 leadCreated: true,
-                pipelineAssignedTo: data.assignedTo,
-                assignedToName: data.assignedToName || data.assignedTo,
+                assignedTo: partnerAssignee,
+                pipelineAssignedTo: partnerAssignee,
+                assignedToName: partnerAssignee,
                 assignToTeam: data.assignToTeam,
                 pendingAt: data.assignToTeam,
+                psm: partnerPsm,
+                psmName: partnerPsm,
                 source: finalCaller,
                 creatorName: finalCaller,
                 createdByName: finalCaller
@@ -875,6 +904,8 @@ export default function RecordForm() {
           // Fresh lead creation: if multiple business partners are selected, create a separate lead for each partner!
           if (effectivePartners.length > 1) {
             for (const partner of effectivePartners) {
+              const partnerPsm = resolvePsmForPartner(partner) || data.psm || '';
+              const partnerAssignee = (hasMultipleDistinctPsms && partnerPsm) ? partnerPsm : data.assignedTo;
               await api.post(`/records/${apiPath}`, {
                 ...data,
                 ...freshDialPayload,
@@ -882,7 +913,12 @@ export default function RecordForm() {
                 bankPartner: partner,
                 bank: partner,
                 bankName: partner,
-                bankNames: partner
+                bankNames: partner,
+                psm: partnerPsm,
+                psmName: partnerPsm,
+                assignedTo: partnerAssignee,
+                assignedToName: partnerAssignee,
+                pipelineAssignedTo: partnerAssignee
               });
             }
           } else {

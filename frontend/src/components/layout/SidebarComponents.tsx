@@ -102,23 +102,23 @@ export const SidebarItem = ({
       } else if (to === '/modules/leads/new') {
         queryClient.prefetchQuery({
           queryKey: ['master-bankmasters'],
-          queryFn: async () => (await api.get('/records/bankmasters')).data?.records || [],
+          queryFn: async () => (await api.get('/records/bankmasters?limit=1000')).data?.records || [],
           staleTime: 5 * 60 * 1000
         });
         queryClient.prefetchQuery({
           queryKey: ['master-products'],
-          queryFn: async () => (await api.get('/records/products')).data?.records || [],
+          queryFn: async () => (await api.get('/records/products?limit=1000')).data?.records || [],
           staleTime: 5 * 60 * 1000
         });
         queryClient.prefetchQuery({
           queryKey: ['master-departments'],
-          queryFn: async () => (await api.get('/records/departments')).data?.records || [],
+          queryFn: async () => (await api.get('/records/departments?limit=1000')).data?.records || [],
           staleTime: 5 * 60 * 1000
         });
         queryClient.prefetchQuery({
           queryKey: ['master-bankingpartners'],
-          queryFn: async () => (await api.get('/records/bankingpartners')).data?.records || [],
-          staleTime: 5 * 60 * 1000
+          queryFn: async () => (await api.get('/records/bankingpartners?limit=1000')).data?.records || [],
+          staleTime: 60 * 1000
         });
         queryClient.prefetchQuery({
           queryKey: ['users-dropdown'],

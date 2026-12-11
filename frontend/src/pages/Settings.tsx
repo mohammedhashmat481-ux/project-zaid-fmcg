@@ -308,10 +308,22 @@ export default function Settings() {
     setBpFilterLoanType('');
     setShowAllBp(false);
     setModuleSearchQuery('');
-    loadSettingsData();
+    loadSettingsData(false);
   }, [branding, currentTab]);
 
-  const loadSettingsData = async () => {
+  const loadSettingsData = async (forceRefresh = true) => {
+    if (forceRefresh) {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['roles'] }),
+        queryClient.invalidateQueries({ queryKey: ['statuses'] }),
+        queryClient.invalidateQueries({ queryKey: ['users-list'] }),
+        queryClient.invalidateQueries({ queryKey: ['users-dropdown'] }),
+        queryClient.invalidateQueries({ queryKey: ['master-bankingpartners'] }),
+        queryClient.invalidateQueries({ queryKey: ['master-bankmasters'] }),
+        queryClient.invalidateQueries({ queryKey: ['master-products'] }),
+        queryClient.invalidateQueries({ queryKey: ['master-departments'] })
+      ]);
+    }
     let activeBranding = branding;
     if (!activeBranding) {
       const cachedSub = localStorage.getItem('tenantSubdomain') || 'sales';
