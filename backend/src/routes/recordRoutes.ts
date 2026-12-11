@@ -2884,7 +2884,8 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       ];
       const timeFilter = {
         $and: [
-          { 'data.followUpDate': { $gte: '2000-01-01', $lte: `${istTodayStr}\uffff`, $regex: '^20\\d{2}-\\d{2}-\\d{2}' } },
+          { 'data.followUpDate': { $gte: '2000-01-01', $lte: `${istTodayStr}~` } },
+          { 'data.followUpDate': { $regex: '^20\\d{2}-\\d{2}-\\d{2}' } },
           { 'data.status': { $nin: closedFinalStatuses } }
         ]
       };

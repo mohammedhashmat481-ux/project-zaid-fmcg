@@ -135,7 +135,10 @@ router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
       const followUpQuery: any = {
         organizationId: orgId,
         moduleId: leadModule._id,
-        'data.followUpDate': { $gte: '2000-01-01', $lte: `${istTodayStr}\uffff`, $regex: '^20\\d{2}-\\d{2}-\\d{2}' },
+        $and: [
+          { 'data.followUpDate': { $gte: '2000-01-01', $lte: `${istTodayStr}~` } },
+          { 'data.followUpDate': { $regex: '^20\\d{2}-\\d{2}-\\d{2}' } }
+        ],
         'data.status': { $nin: CLOSED_FINAL_STATUSES }
       };
       await HierarchyService.modifyRecordQuery(followUpQuery, req.user as any, orgId!);
@@ -143,7 +146,10 @@ router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
       const upcomingQuery: any = {
         organizationId: orgId,
         moduleId: leadModule._id,
-        'data.followUpDate': { $gt: `${istTodayStr}\uffff`, $regex: '^20\\d{2}-\\d{2}-\\d{2}' }
+        $and: [
+          { 'data.followUpDate': { $gt: `${istTodayStr}~` } },
+          { 'data.followUpDate': { $regex: '^20\\d{2}-\\d{2}-\\d{2}' } }
+        ]
       };
       await HierarchyService.modifyRecordQuery(upcomingQuery, req.user as any, orgId!);
 
