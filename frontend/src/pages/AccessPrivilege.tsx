@@ -207,7 +207,7 @@ export default function AccessPrivilege() {
   const [modulePermissions, setModulePermissions] = useState<ModulePermission[]>([]);
 
   useEffect(() => {
-    fetchRoles();
+    fetchRoles(true);
   }, []);
 
   const fetchRoles = async (forceRefresh = false) => {

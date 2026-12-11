@@ -1564,6 +1564,7 @@ export default function ModuleView() {
           });
           refetch();
           queryClient.invalidateQueries({ queryKey: ['records', 'campaigns'] });
+          queryClient.invalidateQueries({ queryKey: ['campaigns-dropdown-100'] });
           queryClient.invalidateQueries({ queryKey: ['records', 'leads'] });
           queryClient.invalidateQueries({ queryKey: ['my-campaigns-list'] });
           queryClient.invalidateQueries({ queryKey: ['dashboard-campaigns-list'] });

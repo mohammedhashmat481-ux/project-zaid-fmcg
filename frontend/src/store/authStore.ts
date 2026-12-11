@@ -48,6 +48,8 @@ interface AuthState {
 export const INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000;
 export const LAST_ACTIVITY_KEY = 'lastActivityAt';
 
+let lastProfileSyncMs = 0;
+
 export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   role: null,
@@ -82,6 +84,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   fetchProfile: async () => {
     const token = localStorage.getItem('token');
     if (!token) return;
+    lastProfileSyncMs = Date.now();
     try {
       const res = await api.get('/auth/me');
       if (res.data?.role) {
@@ -147,6 +150,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         const role = roleStr ? JSON.parse(roleStr) : null;
         set({ user, role, token, isAuthenticated: true, isInitializing: false });
         get().fetchProfile();
+
+        // Sync role/permissions if user returns to tab after admin updates Access Privilege
+        if (typeof document !== 'undefined' && !(window as any).__inkcrmProfileListener) {
+          (window as any).__inkcrmProfileListener = true;
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && get().isAuthenticated) {
+              if (Date.now() - lastProfileSyncMs > 30000) {
+                get().fetchProfile();
+              }
+            }
+          });
+        }
       } catch (e) {
         set({ isInitializing: false });
       }

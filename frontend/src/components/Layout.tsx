@@ -1129,8 +1129,12 @@ export default function Layout({ children }: LayoutProps) {
                       type="button"
                       onClick={() => {
                         setCommandPaletteOpen(false);
-                        const q = res.leadNo || res.leadName || searchQuery.trim();
-                        navigate(`/modules/${res.modulePath || 'leads'}?search=${encodeURIComponent(q)}`);
+                        if (res._id) {
+                          navigate(`/modules/${res.modulePath || 'leads'}/${res._id}`);
+                        } else {
+                          const q = res.leadNo || res.leadName || searchQuery.trim();
+                          navigate(`/modules/${res.modulePath || 'leads'}?search=${encodeURIComponent(q)}`);
+                        }
                       }}
                       className="w-full px-3 py-2 rounded-control text-xs flex items-center justify-between hover:bg-slate-100 dark:hover:bg-slate-800 text-left transition-colors cursor-pointer border border-transparent hover:border-slate-200 dark:hover:border-slate-700 group"
                     >

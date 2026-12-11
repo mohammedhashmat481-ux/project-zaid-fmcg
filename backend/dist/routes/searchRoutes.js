@@ -9,6 +9,7 @@ const ModuleDefinition_1 = __importDefault(require("../models/ModuleDefinition")
 const CustomRecord_1 = __importDefault(require("../models/CustomRecord"));
 const authMiddleware_1 = require("../middleware/authMiddleware");
 const tenantMiddleware_1 = require("../middleware/tenantMiddleware");
+const hierarchy_1 = require("../utils/hierarchy");
 const router = (0, express_1.Router)();
 router.use(authMiddleware_1.authenticate);
 router.use(tenantMiddleware_1.requireTenant);
@@ -75,11 +76,13 @@ router.get('/', async (req, res) => {
             if (cleanQ.length >= 3 && /^[0-9a-fA-F-]+$/.test(cleanQ)) {
                 matchConditions.push({ id: regex });
             }
-            const records = await CustomRecord_1.default.find({
+            const searchQuery = {
                 organizationId: orgId,
                 moduleId: moduleDef._id || moduleDef.id,
                 $or: matchConditions
-            })
+            };
+            await hierarchy_1.HierarchyService.modifyRecordQuery(searchQuery, req.user, orgId);
+            const records = await CustomRecord_1.default.find(searchQuery)
                 .sort({ updatedAt: -1 })
                 .limit(10)
                 .lean();

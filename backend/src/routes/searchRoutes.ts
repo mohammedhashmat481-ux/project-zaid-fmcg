@@ -4,6 +4,7 @@ import ModuleDefinition from '../models/ModuleDefinition';
 import CustomRecord from '../models/CustomRecord';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
+import { HierarchyService } from '../utils/hierarchy';
 
 const router = Router();
 
@@ -80,11 +81,14 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
         matchConditions.push({ id: regex });
       }
 
-      const records = await CustomRecord.find({
+      const searchQuery: Record<string, any> = {
         organizationId: orgId,
         moduleId: moduleDef._id || moduleDef.id,
         $or: matchConditions
-      })
+      };
+      await HierarchyService.modifyRecordQuery(searchQuery, req.user as any, orgId!);
+
+      const records = await CustomRecord.find(searchQuery)
         .sort({ updatedAt: -1 })
         .limit(10)
         .lean();
