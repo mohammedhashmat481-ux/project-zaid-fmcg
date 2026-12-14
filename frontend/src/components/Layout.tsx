@@ -1112,8 +1112,17 @@ export default function Layout({ children }: LayoutProps) {
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && searchQuery.trim()) {
                       e.preventDefault();
+                      const firstMatch = searchResults[0];
                       setCommandPaletteOpen(false);
-                      navigate(`/modules/leads?search=${encodeURIComponent(searchQuery.trim())}`);
+                      setSearchQuery('');
+                      setSearchResults([]);
+                      if (firstMatch && firstMatch._id) {
+                        navigate(`/modules/${firstMatch.modulePath || 'leads'}/${firstMatch._id}`, {
+                          state: { preloadedRecord: firstMatch.rawRecord }
+                        });
+                      } else {
+                        navigate(`/modules/leads?search=${encodeURIComponent(searchQuery.trim())}`);
+                      }
                     }
                   }}
                   placeholder="Type a lead name, number, phone or command..."
@@ -1154,8 +1163,12 @@ export default function Layout({ children }: LayoutProps) {
                       type="button"
                       onClick={() => {
                         setCommandPaletteOpen(false);
+                        setSearchQuery('');
+                        setSearchResults([]);
                         if (res._id) {
-                          navigate(`/modules/${res.modulePath || 'leads'}/${res._id}`);
+                          navigate(`/modules/${res.modulePath || 'leads'}/${res._id}`, {
+                            state: { preloadedRecord: res.rawRecord }
+                          });
                         } else {
                           const q = res.leadNo || res.leadName || searchQuery.trim();
                           navigate(`/modules/${res.modulePath || 'leads'}?search=${encodeURIComponent(q)}`);

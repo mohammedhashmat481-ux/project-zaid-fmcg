@@ -486,70 +486,83 @@ export default function RecordForm() {
     }
   }, [activeModule, id, apiPath, user, location, dynamicStatuses, allLoanTypes]);
 
+  const hydrateFormFromRecord = (recObj: any) => {
+    const rawData = recObj.data instanceof Map
+      ? Object.fromEntries(recObj.data)
+      : (recObj.data || {});
+
+    const recordValues = { ...rawData };
+
+    if (!recordValues.firstName && recordValues.fullName) {
+      const parts = String(recordValues.fullName).trim().split(' ');
+      recordValues.firstName = parts[0] || '';
+      recordValues.lastName = parts.slice(1).join(' ') || '';
+    } else if (!recordValues.firstName && recordValues.customerName) {
+      const parts = String(recordValues.customerName).trim().split(' ');
+      recordValues.firstName = parts[0] || '';
+      recordValues.lastName = parts.slice(1).join(' ') || '';
+    } else if (!recordValues.firstName && recordValues.name) {
+      const parts = String(recordValues.name).trim().split(' ');
+      recordValues.firstName = parts[0] || '';
+      recordValues.lastName = parts.slice(1).join(' ') || '';
+    } else if (!recordValues.firstName && recordValues.leadName) {
+      const parts = String(recordValues.leadName).trim().split(' ');
+      recordValues.firstName = parts[0] || '';
+      recordValues.lastName = parts.slice(1).join(' ') || '';
+    }
+
+    if (!recordValues.budget && recordValues.loanAmount) recordValues.budget = recordValues.loanAmount;
+    if (!recordValues.company && (recordValues.companyName || recordValues.firmName)) recordValues.company = recordValues.companyName || recordValues.firmName;
+    const loadedPhone = extractLeadPhone(recordValues);
+    if (loadedPhone) {
+      recordValues.phone = loadedPhone;
+      recordValues.mobile = loadedPhone;
+      recordValues.contactNumber = loadedPhone;
+    }
+    if (!recordValues.notes && recordValues.remarks) recordValues.notes = recordValues.remarks;
+    if (!recordValues.businessPartner && (recordValues.bank || recordValues.bankName)) recordValues.businessPartner = recordValues.bank || recordValues.bankName;
+
+    if (!recordValues.location) {
+      recordValues.location = [recordValues.city, recordValues.state].filter(Boolean).join(', ') || recordValues.city || recordValues.presentAddress || '';
+    }
+
+    if (!recordValues.currency) {
+      recordValues.currency = 'INR';
+    }
+
+    const creatorSource = recordValues.source || recordValues.creatorName || (recObj.createdBy as any)?.name || 'Super Admin';
+    setOriginalCreatorSource(creatorSource);
+    recordValues.source = creatorSource;
+
+    reset(recordValues);
+  };
+
   const loadRecordData = async () => {
+    const preloaded = (location.state as any)?.preloadedRecord;
+    const hasPreloaded = Boolean(preloaded && (String(preloaded._id || preloaded.id) === String(id)));
+
+    if (hasPreloaded) {
+      hydrateFormFromRecord(preloaded);
+      setLoading(false);
+    }
+
     try {
-      const [recordRes, docRes, activityRes] = await Promise.all([
-        api.get(`/records/${apiPath}/${id}`),
-        api.get('/documents', { params: { recordId: id } }),
+      // Load core record independently from documents/activities so the form opens immediately
+      const recordPromise = hasPreloaded
+        ? Promise.resolve({ data: preloaded })
+        : api.get(`/records/${apiPath}/${id}`).then((res) => {
+            hydrateFormFromRecord(res.data);
+            setLoading(false);
+            return res;
+          });
+
+      const [, docRes, activityRes] = await Promise.all([
+        recordPromise,
+        api.get('/documents', { params: { recordId: id } }).catch(() => ({ data: [] })),
         api.get(`/records/${apiPath}/${id}/activities`).catch(() => ({ data: [] }))
       ]);
 
-      const rawData = recordRes.data.data instanceof Map 
-        ? Object.fromEntries(recordRes.data.data) 
-        : (recordRes.data.data || {});
-      
-      const recordValues = { ...rawData };
-
-      // Auto-populate firstName / lastName if lead has fullName, customerName, name, or leadName
-      if (!recordValues.firstName && recordValues.fullName) {
-        const parts = String(recordValues.fullName).trim().split(' ');
-        recordValues.firstName = parts[0] || '';
-        recordValues.lastName = parts.slice(1).join(' ') || '';
-      } else if (!recordValues.firstName && recordValues.customerName) {
-        const parts = String(recordValues.customerName).trim().split(' ');
-        recordValues.firstName = parts[0] || '';
-        recordValues.lastName = parts.slice(1).join(' ') || '';
-      } else if (!recordValues.firstName && recordValues.name) {
-        const parts = String(recordValues.name).trim().split(' ');
-        recordValues.firstName = parts[0] || '';
-        recordValues.lastName = parts.slice(1).join(' ') || '';
-      } else if (!recordValues.firstName && recordValues.leadName) {
-        const parts = String(recordValues.leadName).trim().split(' ');
-        recordValues.firstName = parts[0] || '';
-        recordValues.lastName = parts.slice(1).join(' ') || '';
-      }
-
-      // Auto-populate aliases if not set
-      if (!recordValues.budget && recordValues.loanAmount) recordValues.budget = recordValues.loanAmount;
-      if (!recordValues.company && (recordValues.companyName || recordValues.firmName)) recordValues.company = recordValues.companyName || recordValues.firmName;
-      const loadedPhone = extractLeadPhone(recordValues);
-      if (loadedPhone) {
-        recordValues.phone = loadedPhone;
-        recordValues.mobile = loadedPhone;
-        recordValues.contactNumber = loadedPhone;
-      }
-      if (!recordValues.notes && recordValues.remarks) recordValues.notes = recordValues.remarks;
-      if (!recordValues.businessPartner && (recordValues.bank || recordValues.bankName)) recordValues.businessPartner = recordValues.bank || recordValues.bankName;
-
-      // Ensure location is loaded from city / state / presentAddress if not set
-      if (!recordValues.location) {
-        recordValues.location = [recordValues.city, recordValues.state].filter(Boolean).join(', ') || recordValues.city || recordValues.presentAddress || '';
-      }
-
-      // Default currency
-      if (!recordValues.currency) {
-        recordValues.currency = 'INR';
-      }
-
-      // Preserve permanent Lead Creator Source on existing leads
-      const creatorSource = recordValues.source || recordValues.creatorName || (recordRes.data.createdBy as any)?.name || 'Super Admin';
-      setOriginalCreatorSource(creatorSource);
-      recordValues.source = creatorSource;
-      
-      reset(recordValues);
       setDocuments(docRes.data || []);
-      
-      // Filter activities for this record
       const fullTimeline = activityRes.data?.activities || activityRes.data || [];
       setTimeline(Array.isArray(fullTimeline) ? fullTimeline : (activityRes.data?.recentActivities?.filter((t: any) => t.recordId === id) || []));
     } catch (e) {

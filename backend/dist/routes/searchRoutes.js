@@ -45,14 +45,17 @@ router.get('/', async (req, res) => {
         const isNumericOnly = /^\d+$/.test(cleanQ);
         const isEmailLike = cleanQ.includes('@');
         const words = cleanQ.split(/\s+/).filter(Boolean);
-        // Fast exact-match path for Lead Number (uses idx_cr_org_mod_leadno in <3ms)
-        if (isNumericOnly) {
+        // Fast exact-match path for Lead Number or Data Code (uses idx_cr_org_mod_leadno / idx_cr_org_mod_datacode in <3ms)
+        const isCodeLike = !/\s/.test(cleanQ) && /\d/.test(cleanQ);
+        if (isNumericOnly || isCodeLike) {
             const leadMod = modules.find((m) => String(m.apiPath || '').toLowerCase() === 'leads');
             if (leadMod) {
                 const exactQuery = {
                     organizationId: orgId,
                     moduleId: leadMod._id || leadMod.id,
-                    $or: [{ 'data.leadNo': cleanQ }, { 'data.leadNumber': cleanQ }]
+                    $or: isNumericOnly
+                        ? [{ 'data.leadNo': cleanQ }, { 'data.leadNumber': cleanQ }]
+                        : [{ 'lower(data.dataCode)': cleanQ.toLowerCase() }, { 'data.dataCode': cleanQ }, { 'data.leadNo': cleanQ }]
                 };
                 await hierarchy_1.HierarchyService.modifyRecordQuery(exactQuery, req.user, orgId);
                 const exactRecords = await CustomRecord_1.default.find(exactQuery).limit(5).lean();
