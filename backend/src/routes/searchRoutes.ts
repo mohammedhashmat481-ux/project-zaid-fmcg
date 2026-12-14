@@ -5,6 +5,7 @@ import CustomRecord from '../models/CustomRecord';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
 import { HierarchyService } from '../utils/hierarchy';
+import { serverCache } from '../utils/cache';
 
 const router = Router();
 
@@ -29,6 +30,14 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    const searchCacheKey = `gsearch:${orgId}:${req.user?.id || 'anon'}:${cleanQ.toLowerCase()}`;
+    const cachedSearch = serverCache.get(searchCacheKey);
+    if (cachedSearch) {
+      res.setHeader('X-Cache', 'HIT');
+      res.status(200).json(cachedSearch);
+      return;
+    }
+
     // Only search primary entity modules (skip internal master/config modules for speed)
     const allModules = await ModuleDefinition.find({ organizationId: orgId }).lean();
     const searchablePaths = new Set(['leads', 'deals', 'campaigns']);
@@ -40,6 +49,35 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
     const isNumericOnly = /^\d+$/.test(cleanQ);
     const isEmailLike = cleanQ.includes('@');
     const words = cleanQ.split(/\s+/).filter(Boolean);
+
+    // Fast exact-match path for Lead Number (uses idx_cr_org_mod_leadno in <3ms)
+    if (isNumericOnly) {
+      const leadMod = modules.find((m: any) => String(m.apiPath || '').toLowerCase() === 'leads');
+      if (leadMod) {
+        const exactQuery: Record<string, any> = {
+          organizationId: orgId,
+          moduleId: leadMod._id || leadMod.id,
+          $or: [{ 'data.leadNo': cleanQ }, { 'data.leadNumber': cleanQ }]
+        };
+        await HierarchyService.modifyRecordQuery(exactQuery, req.user as any, orgId!);
+        const exactRecords = await CustomRecord.find(exactQuery).limit(5).lean();
+        if (exactRecords && exactRecords.length > 0) {
+          const fastResult = [{
+            module: {
+              _id: leadMod._id || leadMod.id,
+              apiPath: leadMod.apiPath,
+              pluralLabel: leadMod.pluralLabel,
+              singularLabel: leadMod.singularLabel,
+              icon: leadMod.icon || 'Layers'
+            },
+            records: exactRecords
+          }];
+          serverCache.set(searchCacheKey, fastResult, 15);
+          res.status(200).json(fastResult);
+          return;
+        }
+      }
+    }
 
     // Run module searches in parallel for fast multi-module search response
     const searchPromises = modules.map(async (moduleDef: any) => {
@@ -102,7 +140,6 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
       await HierarchyService.modifyRecordQuery(searchQuery, req.user as any, orgId!);
 
       const records = await CustomRecord.find(searchQuery)
-        .sort({ updatedAt: -1 })
         .limit(12)
         .lean();
 
@@ -132,6 +169,7 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
     const settledResults = await Promise.all(searchPromises);
     const searchResults = settledResults.filter(Boolean);
 
+    serverCache.set(searchCacheKey, searchResults, 15);
     res.status(200).json(searchResults);
   } catch (error) {
     console.error('Global Search Error:', error);

@@ -1629,7 +1629,7 @@ export default function ModuleView() {
   const queryLimit = isCampaignPath ? 500 : 10;
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['records', apiPath, debouncedSearchVal, filterField, filterVal, isCampaignPath ? 1 : page, queryLimit],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const limit = queryLimit;
       const params: Record<string, any> = {
         page: isCampaignPath ? 1 : page,
@@ -1643,7 +1643,7 @@ export default function ModuleView() {
           params[`data.${filterField}`] = filterVal;
         }
       }
-      const res = await api.get(`/records/${apiPath}`, { params });
+      const res = await api.get(`/records/${apiPath}`, { params, signal });
       return res.data;
     },
     enabled: !!apiPath,
