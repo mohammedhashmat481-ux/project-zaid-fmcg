@@ -154,6 +154,8 @@ export default function RecordForm() {
   } | null>(null);
   const [bpDropdownOpen, setBpDropdownOpen] = useState(false);
   const [bpSearchQuery, setBpSearchQuery] = useState('');
+  const [agentDropdownOpen, setAgentDropdownOpen] = useState(false);
+  const [agentSearchQuery, setAgentSearchQuery] = useState('');
   const [allBanks, setAllBanks] = useState<string[]>([]);
   const [allLoanTypes, setAllLoanTypes] = useState<string[]>([]);
   const [allTeams, setAllTeams] = useState<string[]>([]);
@@ -688,13 +690,11 @@ export default function RecordForm() {
         ? `${data.assignedTo.firstName || ''} ${data.assignedTo.lastName || ''}`.trim()
         : (data.assignedTo || data.dialedBy || data.telecaller || '');
 
-      const creatorOrAssignee = (activeCreator && activeCreator.toLowerCase() !== 'super admin')
-        ? activeCreator
-        : (assignedPerson || activeCreator || 'Telecaller');
+      const creatorOrAssignee = activeCreator || assignedPerson || 'Telecaller';
 
       if (apiPath === 'leads') {
         if (!id) {
-          // New lead being created: permanently set source & creatorName to the creator or assigned agent
+          // New lead being created: permanently set source & creatorName to the actual creator
           data.source = creatorOrAssignee;
           data.creatorName = creatorOrAssignee;
           data.createdByName = creatorOrAssignee;
@@ -703,9 +703,7 @@ export default function RecordForm() {
         } else {
           // Existing lead being edited: NEVER overwrite original creator! It remains fixed forever!
           const existingCreator = originalCreatorSource || formData.source || formData.creatorName || formData.createdByName;
-          const safeCreator = (existingCreator && existingCreator.toLowerCase() !== 'super admin')
-            ? existingCreator
-            : (assignedPerson || existingCreator || creatorOrAssignee);
+          const safeCreator = existingCreator || creatorOrAssignee;
           data.source = safeCreator;
           data.creatorName = safeCreator;
           data.createdByName = safeCreator;
@@ -1819,6 +1817,29 @@ export default function RecordForm() {
       setValue('businessPartner', newList.join(', '), { shouldValidate: true });
     };
 
+    // Assign To Agent multi-select state
+    const selectedAgentVal = typeof watchedValues.assignedTo === 'string'
+      ? watchedValues.assignedTo
+      : Array.isArray(watchedValues.assignedTo)
+      ? watchedValues.assignedTo.join(', ')
+      : '';
+    const selectedAgentList = selectedAgentVal
+      ? selectedAgentVal.split(',').map((s: string) => s.trim()).filter(Boolean)
+      : [];
+
+    const toggleAgent = (agentName: string) => {
+      let newList: string[];
+      if (selectedAgentList.includes(agentName)) {
+        newList = selectedAgentList.filter((x: string) => x !== agentName);
+      } else {
+        newList = [...selectedAgentList, agentName];
+      }
+      setValue('assignedTo', newList.join(', '), { shouldValidate: true });
+      if (newList.length > 0) {
+        clearErrors('assignedTo');
+      }
+    };
+
     // Date display & change handler
     const storedDate = watchedValues?.followUpDate || '';
     const displayDate = (() => {
@@ -2220,19 +2241,105 @@ export default function RecordForm() {
                   )}
                 </div>
 
-                {/* 10. Assign To Agent * */}
-                <div className="space-y-1.5 text-left">
+                {/* 10. Assign To Agent * (Multi-Select Checkbox Dropdown) */}
+                <div className="space-y-1.5 text-left relative">
                   <label className={labelClass}>
                     Assign To Agent <span className="text-red-500">*</span>
                   </label>
-                  <select {...register('assignedTo')} className={inputClass}>
-                    <option value="" className="bg-white text-slate-500 font-semibold">-Select Agent-</option>
-                    {filteredUsers.map((userOpt) => (
-                      <option key={userOpt} value={userOpt} className="bg-white text-slate-900 font-bold">
-                        {userOpt}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setAgentDropdownOpen(!agentDropdownOpen)}
+                      className={`${inputClass} flex items-center justify-between text-left cursor-pointer`}
+                    >
+                      <span className={selectedAgentList.length === 0 ? "text-slate-400 font-normal" : "text-slate-900 dark:text-white font-semibold truncate pr-4"}>
+                        {selectedAgentList.length === 0 ? '-Select Agent-' : selectedAgentList.join(', ')}
+                      </span>
+                      <Icons.ChevronDown className="w-4 h-4 text-slate-400 flex-shrink-0" />
+                    </button>
+
+                    <input type="hidden" {...register('assignedTo')} value={selectedAgentVal} />
+
+                    {agentDropdownOpen && (
+                      <>
+                        <div className="fixed inset-0 z-40" onClick={() => setAgentDropdownOpen(false)} />
+                        <div className="absolute top-full left-0 w-full mt-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl p-3 z-50 space-y-2 max-h-72 flex flex-col">
+                          <div className="relative">
+                            <Icons.Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                            <input
+                              type="text"
+                              value={agentSearchQuery}
+                              onChange={(e) => setAgentSearchQuery(e.target.value)}
+                              placeholder={`Search out of ${filteredUsers.length} agents...`}
+                              className="w-full pl-9 pr-8 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-800 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                              autoFocus
+                            />
+                            {agentSearchQuery && (
+                              <button
+                                type="button"
+                                onClick={() => setAgentSearchQuery('')}
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                              >
+                                <Icons.X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-1.5 px-1 text-[11px] font-bold">
+                            <span className="text-slate-400">
+                              {filteredUsers.filter(u => u.toLowerCase().includes(agentSearchQuery.toLowerCase())).length} Agents Found
+                            </span>
+                            <div className="flex items-center gap-3">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const filtered = filteredUsers.filter(u => u.toLowerCase().includes(agentSearchQuery.toLowerCase()));
+                                  const combined = Array.from(new Set([...selectedAgentList, ...filtered]));
+                                  setValue('assignedTo', combined.join(', '), { shouldValidate: true });
+                                  if (combined.length > 0) clearErrors('assignedTo');
+                                }}
+                                className="text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                              >
+                                Select All
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setValue('assignedTo', '', { shouldValidate: true })}
+                                className="text-rose-500 hover:underline cursor-pointer"
+                              >
+                                Clear All
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="space-y-1 overflow-y-auto pr-1 flex-1 max-h-48">
+                            {filteredUsers.filter(u => u.toLowerCase().includes(agentSearchQuery.toLowerCase())).map((userOpt) => {
+                              const isChecked = selectedAgentList.includes(userOpt);
+                              return (
+                                <button
+                                  key={userOpt}
+                                  type="button"
+                                  onClick={() => toggleAgent(userOpt)}
+                                  className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-xs font-semibold transition-all text-left cursor-pointer ${
+                                    isChecked
+                                      ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+                                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  <div className={`w-4 h-4 rounded flex items-center justify-center border flex-shrink-0 transition-all ${
+                                    isChecked ? 'bg-sky-600 border-sky-600 text-white' : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900'
+                                  }`}>
+                                    {isChecked && <Icons.Check className="w-3 h-3 stroke-[3]" />}
+                                  </div>
+                                  <span className="truncate">{userOpt}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
                   {errors.assignedTo && (
                     <p className="text-[11px] text-rose-500 font-bold mt-1">{(errors.assignedTo?.message as string)}</p>
                   )}

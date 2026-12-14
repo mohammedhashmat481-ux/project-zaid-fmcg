@@ -3092,23 +3092,26 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
           ).trim();
 
           let creator = '';
-          if (d.creatorName && String(d.creatorName).toLowerCase() !== 'super admin') {
+          if (r.createdBy && typeof r.createdBy === 'object' && (r.createdBy.firstName || r.createdBy.lastName || r.createdBy.name)) {
+            creator = [r.createdBy.firstName, r.createdBy.lastName].filter(Boolean).join(' ') || r.createdBy.name || '';
+          }
+          if (d.creatorName && !isCamp && String(d.creatorName).toLowerCase() !== 'ink crm' && String(d.creatorName).toLowerCase() !== 'direct') {
             creator = String(d.creatorName).trim();
-          } else if (d.createdByName && String(d.createdByName).toLowerCase() !== 'super admin') {
+          } else if (d.createdByName && !isCamp && String(d.createdByName).toLowerCase() !== 'ink crm' && String(d.createdByName).toLowerCase() !== 'direct') {
             creator = String(d.createdByName).trim();
-          } else if (s && !isCamp && s.toLowerCase() !== 'super admin') {
+          } else if (s && !isCamp && s.toLowerCase() !== 'ink crm' && s.toLowerCase() !== 'direct') {
             creator = s;
-          } else if (d.dialedBy && String(d.dialedBy).toLowerCase() !== 'super admin') {
-            creator = String(d.dialedBy).trim();
-          } else if (assignedPerson && assignedPerson.toLowerCase() !== 'super admin') {
-            creator = assignedPerson;
-          } else if (r.createdBy && typeof r.createdBy === 'object') {
-            creator = [r.createdBy.firstName, r.createdBy.lastName].filter(Boolean).join(' ') || r.createdBy.name || r.createdBy.email?.split('@')[0] || '';
-          } else {
-            creator = d.creatorName || d.source || 'Telecaller';
+          } else if (!creator) {
+            if (d.dialedBy) {
+              creator = String(d.dialedBy).trim();
+            } else if (assignedPerson) {
+              creator = assignedPerson;
+            } else {
+              creator = d.creatorName || d.source || 'Telecaller';
+            }
           }
 
-          if (!s || isCamp || (s.toLowerCase() === 'super admin' && creator && creator.toLowerCase() !== 'super admin')) {
+          if (!s || isCamp || s.toLowerCase() === 'ink crm' || s.toLowerCase() === 'direct') {
             d.source = creator;
           }
           d.creatorName = creator;
@@ -3207,20 +3210,20 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
         }
       } catch (_) {}
       
-      // Source is permanently locked to who is creating the lead
+      // Source is permanently locked to who is creating the lead (never replaced with assignedTo)
       const s = String(recordData.source || '').trim();
       const camp = String(recordData.campaignName || recordData.campaign || recordData.campaign_name || '').trim();
       const isCamp = (s && camp && s.toLowerCase() === camp.toLowerCase()) || /^[A-Z0-9]+-[A-Z0-9]+-[\w-]+/i.test(s);
       
       let permanentCreator = '';
-      if (s && !isCamp && s.toLowerCase() !== 'ink crm' && s.toLowerCase() !== 'direct' && s.toLowerCase() !== 'super admin') {
-        permanentCreator = s;
-      } else if (creatorName && creatorName.toLowerCase() !== 'super admin') {
+      if (creatorName) {
         permanentCreator = creatorName;
-      } else if (recordData.assignedTo && typeof recordData.assignedTo === 'string' && recordData.assignedTo.toLowerCase() !== 'super admin') {
+      } else if (s && !isCamp && s.toLowerCase() !== 'ink crm' && s.toLowerCase() !== 'direct') {
+        permanentCreator = s;
+      } else if (recordData.assignedTo && typeof recordData.assignedTo === 'string') {
         permanentCreator = recordData.assignedTo;
       } else {
-        permanentCreator = creatorName || s || 'Telecaller';
+        permanentCreator = s || 'Telecaller';
       }
 
       recordData.source = permanentCreator;
@@ -3602,11 +3605,11 @@ router.put('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
       }
     }
 
-    // Lead Source is permanently immutable: never overwrite original creator with Super Admin when handled by a telecaller
+    // Lead Source is permanently immutable: never overwrite original creator when lead is edited or reassigned
     if (apiPath.toLowerCase() === 'leads') {
       const camp = String(oldValues.campaignName || oldValues.campaign || oldValues.campaign_name || '').trim();
       const s = String(oldValues.source || '').trim();
-      const isRawCampSource = !s || (camp && s.toLowerCase() === camp.toLowerCase()) || /^[A-Z0-9]+-[A-Z0-9]+-[\w-]+/i.test(s);
+      const isRawCampSource = !s || (camp && s.toLowerCase() === camp.toLowerCase()) || /^[A-Z0-9]+-[A-Z0-9]+-[\w-]+/i.test(s) || s.toLowerCase() === 'ink crm' || s.toLowerCase() === 'direct';
       
       const assignedPerson = String(
         updateData.dialedBy ||
@@ -3620,14 +3623,14 @@ router.put('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
       ).trim();
 
       let permanentSource = '';
-      if (!isRawCampSource && s && s.toLowerCase() !== 'super admin') {
+      if (!isRawCampSource && s) {
         permanentSource = s;
-      } else if (updateData.source && !/^[A-Z0-9]+-[A-Z0-9]+-[\w-]+/i.test(String(updateData.source).trim()) && String(updateData.source).toLowerCase() !== 'super admin') {
+      } else if (oldValues.creatorName && String(oldValues.creatorName).toLowerCase() !== 'ink crm' && String(oldValues.creatorName).toLowerCase() !== 'direct') {
+        permanentSource = String(oldValues.creatorName).trim();
+      } else if (oldValues.createdByName && String(oldValues.createdByName).toLowerCase() !== 'ink crm' && String(oldValues.createdByName).toLowerCase() !== 'direct') {
+        permanentSource = String(oldValues.createdByName).trim();
+      } else if (updateData.source && !/^[A-Z0-9]+-[A-Z0-9]+-[\w-]+/i.test(String(updateData.source).trim())) {
         permanentSource = String(updateData.source).trim();
-      } else if (assignedPerson && assignedPerson.toLowerCase() !== 'super admin') {
-        permanentSource = assignedPerson;
-      } else if (oldValues.creatorName && oldValues.creatorName.toLowerCase() !== 'super admin') {
-        permanentSource = oldValues.creatorName;
       } else {
         permanentSource = assignedPerson || s || 'Telecaller';
       }

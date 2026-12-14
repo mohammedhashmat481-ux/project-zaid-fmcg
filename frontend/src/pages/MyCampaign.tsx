@@ -1512,7 +1512,7 @@ export default function MyCampaign() {
                                 {campaign.campaignName}
                               </h3>
                               {/* Clear Ownership / Assignee Badges for Reporting Managers & Users */}
-                              {(campaign.isMine || (campaign.assignedToUsers && campaign.assignedToUsers.length > 0)) && (
+                              {(campaign.isMine || (ownerFilter !== 'mine' && campaign.assignedToUsers && campaign.assignedToUsers.length > 0)) && (
                                 <div className="flex items-center gap-1.5 flex-wrap mt-2">
                                   {campaign.isMine && (
                                     <span className="inline-flex items-center gap-1 text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 rounded-full">
@@ -1520,7 +1520,7 @@ export default function MyCampaign() {
                                       Mine
                                     </span>
                                   )}
-                                  {campaign.assignedToUsers?.filter((u) => !u.isSelf).map((u) => (
+                                  {ownerFilter !== 'mine' && campaign.assignedToUsers?.filter((u) => !u.isSelf).map((u) => (
                                     <span
                                       key={u.userId}
                                       className="inline-flex items-center gap-1 text-[10px] font-bold text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 px-2 py-0.5 rounded-full"

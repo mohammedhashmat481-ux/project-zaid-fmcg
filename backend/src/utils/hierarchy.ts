@@ -119,6 +119,16 @@ export class HierarchyService {
       { 'lower(trim(data.dialedBy))': { $in: tokenArray } }
     ];
 
+    // Support comma-separated multi-assigned agents in data.assignedTo (e.g. "Swati S, Nisha K")
+    const escapedTokens = tokenArray
+      .filter(Boolean)
+      .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    if (escapedTokens.length > 0) {
+      searchCriteria.push({
+        'data.assignedTo': { $regex: `(^|,)\\s*(${escapedTokens.join('|')})\\s*(,|$)` }
+      });
+    }
+
     const hierarchyFilter = { $or: searchCriteria };
 
     if (query.$or) {
