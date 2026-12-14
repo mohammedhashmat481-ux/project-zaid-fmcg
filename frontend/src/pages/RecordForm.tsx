@@ -1944,9 +1944,9 @@ export default function RecordForm() {
         <form onSubmit={handleSubmit(onSubmitForm)} autoComplete="off" className="space-y-6">
           
           {/* ================= CARD 1: LOAN DETAILS ================= */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden transition-all">
+          <div className={`bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl shadow-xs overflow-visible relative transition-all ${(bpDropdownOpen || agentDropdownOpen) ? 'z-30' : 'z-10'}`}>
             {/* Top border bar */}
-            <div className="h-1 w-full bg-[#1e293b] dark:bg-slate-700" />
+            <div className="h-1 w-full bg-[#1e293b] dark:bg-slate-700 rounded-t-2xl" />
 
             {/* Header */}
             <div className="px-6 py-4.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
@@ -2263,7 +2263,7 @@ export default function RecordForm() {
                     {agentDropdownOpen && (
                       <>
                         <div className="fixed inset-0 z-40" onClick={() => setAgentDropdownOpen(false)} />
-                        <div className="absolute top-full left-0 w-full mt-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl p-3 z-50 space-y-2 max-h-72 flex flex-col">
+                        <div className="absolute top-full left-0 w-full min-w-[260px] mt-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl p-3 z-50 space-y-2 max-h-72 flex flex-col">
                           <div className="relative">
                             <Icons.Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                             <input

@@ -24,12 +24,20 @@ router.get('/', async (req, res) => {
         }
         // Strip prefix like "LND-" or "#" or "lnd-"
         const cleanQ = rawQ.replace(/^(lnd-|#)/i, '').trim();
-        // Fetch all active modules for this organization
-        const modules = await ModuleDefinition_1.default.find({ organizationId: orgId }).lean();
-        const regex = new RegExp(cleanQ.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        if (!cleanQ) {
+            res.status(200).json([]);
+            return;
+        }
+        // Only search primary entity modules (skip internal master/config modules for speed)
+        const allModules = await ModuleDefinition_1.default.find({ organizationId: orgId }).lean();
+        const searchablePaths = new Set(['leads', 'deals', 'campaigns']);
+        const modules = allModules.filter((m) => searchablePaths.has(String(m.apiPath || '').toLowerCase()));
+        const escapedQ = cleanQ.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const regex = new RegExp(escapedQ, 'i');
         const isNumericOnly = /^\d+$/.test(cleanQ);
         const isEmailLike = cleanQ.includes('@');
-        // Run module searches in parallel for instant multi-module search response
+        const words = cleanQ.split(/\s+/).filter(Boolean);
+        // Run module searches in parallel for fast multi-module search response
         const searchPromises = modules.map(async (moduleDef) => {
             let matchConditions = [];
             if (isEmailLike) {
@@ -40,52 +48,64 @@ router.get('/', async (req, res) => {
             }
             else if (isNumericOnly) {
                 matchConditions = [
+                    { 'data.leadNo': cleanQ },
+                    { 'data.leadNumber': cleanQ },
+                    { 'data.leadNo': regex },
                     { 'data.phone': regex },
                     { 'data.mobile': regex },
                     { 'data.contactNumber': regex },
-                    { 'data.contact_num': regex },
-                    { 'data.leadNo': regex },
-                    { 'data.allocatedNo': regex },
                     { 'data.dataCode': regex }
                 ];
             }
             else {
                 matchConditions = [
+                    { 'data.fullName': regex },
                     { 'data.firstName': regex },
                     { 'data.lastName': regex },
                     { 'data.customerName': regex },
                     { 'data.leadName': regex },
                     { 'data.name': regex },
+                    { 'data.campaignName': regex },
                     { 'data.phone': regex },
                     { 'data.mobile': regex },
                     { 'data.dataCode': regex },
                     { 'data.leadNo': regex },
                     { 'data.company': regex },
                     { 'data.firmName': regex },
-                    { 'data.email': regex },
-                    { 'data.city': regex },
-                    { 'data.status': regex },
-                    { 'data.loanType': regex }
+                    { 'data.email': regex }
                 ];
+                if (words.length >= 2) {
+                    const w1 = new RegExp(words[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+                    const w2 = new RegExp(words.slice(1).join(' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+                    matchConditions.push({
+                        $and: [{ 'data.firstName': w1 }, { 'data.lastName': w2 }]
+                    });
+                }
             }
             // If cleanQ is valid ID, match exact _id
             if (PgModel_1.PgObjectId.isValid(cleanQ)) {
                 matchConditions.push({ _id: cleanQ });
-            }
-            // Match partial string or hex suffix of ID
-            if (cleanQ.length >= 3 && /^[0-9a-fA-F-]+$/.test(cleanQ)) {
-                matchConditions.push({ id: regex });
             }
             const searchQuery = {
                 organizationId: orgId,
                 moduleId: moduleDef._id || moduleDef.id,
                 $or: matchConditions
             };
+            if (String(moduleDef.apiPath || '').toLowerCase() === 'leads') {
+                searchQuery['data.isLeadCreated'] = { $ne: false };
+            }
             await hierarchy_1.HierarchyService.modifyRecordQuery(searchQuery, req.user, orgId);
             const records = await CustomRecord_1.default.find(searchQuery)
                 .sort({ updatedAt: -1 })
-                .limit(10)
+                .limit(12)
                 .lean();
+            if (records && records.length > 0 && isNumericOnly) {
+                records.sort((a, b) => {
+                    const aExact = String(a.data?.leadNo || a.data?.leadNumber || '') === cleanQ ? 0 : 1;
+                    const bExact = String(b.data?.leadNo || b.data?.leadNumber || '') === cleanQ ? 0 : 1;
+                    return aExact - bExact;
+                });
+            }
             if (records && records.length > 0) {
                 return {
                     module: {

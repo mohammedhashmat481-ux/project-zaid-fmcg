@@ -66,89 +66,114 @@ export default function Layout({ children }: LayoutProps) {
   const [searchResults, setSearchResults] = useState<any[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchDebounceRef = useRef<number | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
 
-  const handleGlobalSearch = async (val: string) => {
+  const handleGlobalSearch = (val: string) => {
     setSearchQuery(val);
-    if (!val.trim()) {
+    if (searchDebounceRef.current) {
+      window.clearTimeout(searchDebounceRef.current);
+    }
+    if (searchAbortRef.current) {
+      searchAbortRef.current.abort();
+      searchAbortRef.current = null;
+    }
+
+    const trimmed = val.trim();
+    if (!trimmed || (trimmed.length < 2 && !/^\d+$/.test(trimmed))) {
       setSearchResults([]);
+      setIsSearching(false);
       return;
     }
-    setIsSearching(true);
-    try {
-      const res = await api.get('/search', { params: { q: val } });
-      const rawResults = res.data || [];
-      const flatResults: any[] = [];
 
-      if (Array.isArray(rawResults)) {
-        for (const item of rawResults) {
-          if (item.records && Array.isArray(item.records)) {
-            const mod = item.module || {};
-            for (const rec of item.records) {
+    setIsSearching(true);
+    searchDebounceRef.current = window.setTimeout(async () => {
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+      try {
+        const res = await api.get('/search', {
+          params: { q: trimmed },
+          signal: controller.signal
+        });
+        if (controller.signal.aborted) return;
+        const rawResults = res.data || [];
+        const flatResults: any[] = [];
+
+        if (Array.isArray(rawResults)) {
+          for (const item of rawResults) {
+            if (item.records && Array.isArray(item.records)) {
+              const mod = item.module || {};
+              for (const rec of item.records) {
+                const leadName = `${rec.data?.firstName || ''} ${rec.data?.lastName || ''}`.trim() ||
+                  rec.data?.fullName ||
+                  rec.data?.customerName ||
+                  rec.data?.name ||
+                  rec.data?.leadName ||
+                  'Lead';
+                const leadNo = rec.data?.leadNo || rec.data?.leadNumber || rec.data?.lead_no || '';
+                const phone = rec.data?.phone || rec.data?.mobile || rec.data?.contactNumber || '';
+                const maskedPhone = phone && String(phone).length >= 5
+                  ? `${String(phone).slice(0, 5)}*****`
+                  : (phone || '');
+                const status = rec.data?.status || 'NEW';
+                const company = rec.data?.company || rec.data?.firm || rec.data?.firmName || '';
+                const city = rec.data?.city || rec.data?.location || '';
+
+                flatResults.push({
+                  _id: rec._id,
+                  id: rec._id,
+                  modulePath: mod.apiPath || 'leads',
+                  moduleName: mod.singularLabel || 'Lead',
+                  leadName,
+                  leadNo,
+                  status,
+                  company,
+                  phone: maskedPhone,
+                  city,
+                  rawRecord: rec
+                });
+              }
+            } else if (item._id || item.id) {
+              const rec = item;
               const leadName = `${rec.data?.firstName || ''} ${rec.data?.lastName || ''}`.trim() ||
                 rec.data?.fullName ||
                 rec.data?.customerName ||
-                rec.data?.name ||
-                rec.data?.leadName ||
+                rec.title ||
+                rec.name ||
                 'Lead';
-              const leadNo = rec.data?.leadNo || rec.data?.leadNumber || rec.data?.lead_no || '';
-              const phone = rec.data?.phone || rec.data?.mobile || rec.data?.contactNumber || '';
+              const leadNo = rec.data?.leadNo || rec.data?.leadNumber || rec.leadNo || '';
+              const status = rec.data?.status || rec.status || 'NEW';
+              const company = rec.data?.company || rec.data?.firm || '';
+              const phone = rec.data?.phone || rec.data?.mobile || '';
               const maskedPhone = phone && String(phone).length >= 5
                 ? `${String(phone).slice(0, 5)}*****`
                 : (phone || '');
-              const status = rec.data?.status || 'NEW';
-              const company = rec.data?.company || rec.data?.firm || rec.data?.firmName || '';
-              const city = rec.data?.city || rec.data?.location || '';
-
               flatResults.push({
-                _id: rec._id,
-                id: rec._id,
-                modulePath: mod.apiPath || 'leads',
-                moduleName: mod.singularLabel || 'Lead',
+                _id: rec._id || rec.id,
+                id: rec._id || rec.id,
+                modulePath: rec.modulePath || 'leads',
+                moduleName: rec.moduleName || 'Lead',
                 leadName,
                 leadNo,
                 status,
                 company,
                 phone: maskedPhone,
-                city,
-                rawRecord: rec
+                city: rec.data?.city || rec.data?.location || ''
               });
             }
-          } else if (item._id || item.id) {
-            const rec = item;
-            const leadName = `${rec.data?.firstName || ''} ${rec.data?.lastName || ''}`.trim() ||
-              rec.data?.fullName ||
-              rec.data?.customerName ||
-              rec.title ||
-              rec.name ||
-              'Lead';
-            const leadNo = rec.data?.leadNo || rec.data?.leadNumber || rec.leadNo || '';
-            const status = rec.data?.status || rec.status || 'NEW';
-            const company = rec.data?.company || rec.data?.firm || '';
-            const phone = rec.data?.phone || rec.data?.mobile || '';
-            const maskedPhone = phone && String(phone).length >= 5
-              ? `${String(phone).slice(0, 5)}*****`
-              : (phone || '');
-            flatResults.push({
-              _id: rec._id || rec.id,
-              id: rec._id || rec.id,
-              modulePath: rec.modulePath || 'leads',
-              moduleName: rec.moduleName || 'Lead',
-              leadName,
-              leadNo,
-              status,
-              company,
-              phone: maskedPhone,
-              city: rec.data?.city || rec.data?.location || ''
-            });
           }
         }
+        setSearchResults(flatResults);
+      } catch (e: any) {
+        if (e?.name !== 'CanceledError' && e?.code !== 'ERR_CANCELED') {
+          console.error('Search error:', e);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsSearching(false);
+        }
       }
-      setSearchResults(flatResults);
-    } catch (e) {
-      console.error('Search error:', e);
-    } finally {
-      setIsSearching(false);
-    }
+    }, 220);
   };
 
   // Keyboard shortcut for Cmd+K / Ctrl+K

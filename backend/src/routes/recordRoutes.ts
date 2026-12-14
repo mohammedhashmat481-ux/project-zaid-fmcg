@@ -2928,76 +2928,73 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       }
     });
 
-    // Global Search across text fields, lead number, created by, and common entity fields
+    // Fast & accurate search across numeric (leadNo/phone) or text (fullName/name/company/email) fields
     if (search && typeof search === 'string' && search.trim()) {
-      const trimmedSearch = search.trim();
+      const trimmedSearch = search.trim().replace(/^(lnd-|#)/i, '').trim();
       const escSearch = trimmedSearch.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
       const searchRegex = { $regex: escSearch, $options: 'i' };
+      const isNumericSearch = /^\d+$/.test(trimmedSearch);
 
-      // 1. Find matching users for createdBy / updatedBy search safely
-      let matchedUserIds: any[] = [];
-      try {
-        const matchedUsers = await User.find({
-          organizationId: req.organizationId,
-          $or: [
-            { firstName: searchRegex },
-            { lastName: searchRegex },
-            { email: searchRegex }
-          ]
-        }).select('_id');
-        matchedUserIds = (matchedUsers || []).map((u: any) => u._id);
-      } catch (err) {
-        console.warn('User matching skipped in record search:', err);
-      }
+      let searchConditions: any[] = [];
 
-      const searchConditions: any[] = [
-        // Match module dynamic fields
-        ...(moduleDef?.fields || [])
-          .filter((f: any) => ['text', 'email', 'phone', 'rich-text', 'url', 'select', 'number'].includes(f.type))
-          .map((f: any) => ({ [`data.${f.name}`]: searchRegex })),
-        // Match standard lead name and number fields
-        { 'data.name': searchRegex },
-        { 'data.firstName': searchRegex },
-        { 'data.lastName': searchRegex },
-        { 'data.fullName': searchRegex },
-        { 'data.customerName': searchRegex },
-        { 'data.leadName': searchRegex },
-        { 'data.applicantName': searchRegex },
-        { 'data.clientName': searchRegex },
-        { 'data.leadNo': searchRegex },
-        { 'data.leadNumber': searchRegex },
-        { 'data.lead_no': searchRegex },
-        { 'data.leadId': searchRegex },
-        { 'data.leadCode': searchRegex },
-        { 'data.dataCode': searchRegex },
-        { 'data.data_code': searchRegex },
-        { 'data.firmName': searchRegex },
-        { 'data.company': searchRegex },
-        { 'data.companyName': searchRegex },
-        { 'data.location': searchRegex },
-        { 'data.city': searchRegex },
-        { 'data.leadCategory': searchRegex },
-        { 'data.phone': searchRegex },
-        { 'data.phoneNumber': searchRegex },
-        { 'data.mobile': searchRegex },
-        { 'data.mobileNumber': searchRegex },
-        { 'data.email': searchRegex },
-        { 'data.source': searchRegex },
-        { 'data.campaign': searchRegex },
-        { 'data.campaignName': searchRegex },
-        { 'data.status': searchRegex },
-        { 'data.remarks': searchRegex },
-        { 'data.notes': searchRegex },
-        { 'data.caseDetails': searchRegex },
-        { 'data.psm': searchRegex },
-        { 'data.psmName': searchRegex },
-        { 'data.assignedTo': searchRegex }
-      ];
+      if (isNumericSearch) {
+        searchConditions = [
+          { 'data.leadNo': trimmedSearch },
+          { 'data.leadNumber': trimmedSearch },
+          { 'data.leadNo': searchRegex },
+          { 'data.leadNumber': searchRegex },
+          { 'data.lead_no': searchRegex },
+          { 'data.dataCode': searchRegex },
+          { 'data.data_code': searchRegex },
+          { 'data.phone': searchRegex },
+          { 'data.phoneNumber': searchRegex },
+          { 'data.mobile': searchRegex },
+          { 'data.mobileNumber': searchRegex },
+          { 'data.contactNumber': searchRegex }
+        ];
+      } else {
+        let matchedUserIds: any[] = [];
+        try {
+          const matchedUsers = await User.find({
+            organizationId: req.organizationId,
+            $or: [
+              { firstName: searchRegex },
+              { lastName: searchRegex },
+              { email: searchRegex }
+            ]
+          }).select('_id');
+          matchedUserIds = (matchedUsers || []).map((u: any) => u._id);
+        } catch (err) {
+          console.warn('User matching skipped in record search:', err);
+        }
 
-      // Match createdBy / updatedBy users
-      if (matchedUserIds.length > 0) {
-        searchConditions.push({ createdBy: { $in: matchedUserIds } });
-        searchConditions.push({ updatedBy: { $in: matchedUserIds } });
+        const uniqueFieldKeys = new Set<string>([
+          'name', 'firstName', 'lastName', 'fullName', 'customerName', 'leadName',
+          'leadNo', 'leadNumber', 'dataCode', 'firmName', 'company', 'companyName',
+          'phone', 'mobile', 'contactNumber', 'email', 'source',
+          'campaign', 'campaignName', 'status', 'psm', 'assignedTo', 'city', 'location'
+        ]);
+        (moduleDef?.fields || []).forEach((f: any) => {
+          if (['text', 'email', 'phone', 'select', 'number'].includes(f.type) && f.name) {
+            uniqueFieldKeys.add(f.name);
+          }
+        });
+
+        searchConditions = Array.from(uniqueFieldKeys).map((k) => ({ [`data.${k}`]: searchRegex }));
+
+        const searchWords = trimmedSearch.split(/\s+/).filter(Boolean);
+        if (searchWords.length >= 2) {
+          const w1 = { $regex: searchWords[0].replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'), $options: 'i' };
+          const w2 = { $regex: searchWords.slice(1).join(' ').replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'), $options: 'i' };
+          searchConditions.push({
+            $and: [{ 'data.firstName': w1 }, { 'data.lastName': w2 }]
+          });
+        }
+
+        if (matchedUserIds.length > 0) {
+          searchConditions.push({ createdBy: { $in: matchedUserIds } });
+          searchConditions.push({ updatedBy: { $in: matchedUserIds } });
+        }
       }
 
       // If search query is a valid 24-character ID
