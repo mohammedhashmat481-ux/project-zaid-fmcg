@@ -8,6 +8,7 @@ interface CacheEntry<T> {
 
 class MemoryCache {
   private store = new Map<string, CacheEntry<any>>();
+  private inFlight = new Map<string, Promise<any>>();
   private cleanupInterval: NodeJS.Timeout | null = null;
   private maxSize: number;
 
@@ -56,6 +57,48 @@ class MemoryCache {
       value,
       expiresAt: Date.now() + ttlSeconds * 1000
     });
+  }
+
+  /**
+   * Single-flight cache helper: coalesces concurrent cache misses for the same key into
+   * a single backend execution so traffic spikes / cache invalidations never stampede PostgreSQL.
+   */
+  async getOrSet<T>(
+    key: string,
+    ttlSeconds: number,
+    factory: () => Promise<T>,
+    options?: { forceRefresh?: boolean }
+  ): Promise<{ value: T; hit: boolean }> {
+    const forceRefresh = Boolean(options?.forceRefresh);
+    if (!forceRefresh) {
+      const existing = this.get<T>(key);
+      if (existing !== null) {
+        return { value: existing, hit: true };
+      }
+      const pending = this.inFlight.get(key);
+      if (pending) {
+        const value = (await pending) as T;
+        return { value, hit: true };
+      }
+    }
+
+    const promise = (async () => {
+      const result = await factory();
+      if (result !== undefined && result !== null) {
+        this.set(key, result, ttlSeconds);
+      }
+      return result;
+    })();
+
+    this.inFlight.set(key, promise);
+    try {
+      const value = await promise;
+      return { value, hit: false };
+    } finally {
+      if (this.inFlight.get(key) === promise) {
+        this.inFlight.delete(key);
+      }
+    }
   }
 
   delete(key: string): boolean {
@@ -107,6 +150,7 @@ class MemoryCache {
   stats() {
     return {
       size: this.store.size,
+      inFlight: this.inFlight.size,
       maxSize: this.maxSize,
       uptime: process.uptime()
     };
@@ -130,41 +174,75 @@ export const CacheKeys = {
   tenantBySubdomain: (subdomain: string) => `tenant:subdomain:${subdomain.toLowerCase().trim()}`
 };
 
+// Throttle heavy report-cache purges during rapid telecaller dialing (min 15s window)
+const lastReportInvalidationByOrg = new Map<string, number>();
+const REPORT_INVALIDATION_COOLDOWN_MS = 15000;
+
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 export const CacheInvalidators = {
   invalidateTenant: (orgId?: string, subdomain?: string) => {
     if (orgId) serverCache.delete(`tenant:id:${orgId}`);
     if (subdomain) serverCache.delete(`tenant:subdomain:${subdomain.toLowerCase().trim()}`);
   },
-  invalidateDashboard: (orgId: string) => {
-    serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${orgId}(:|$)`));
-    return serverCache.invalidatePattern(new RegExp(`^dash:metrics:${orgId}(:|$)`));
-  },
-  invalidateCampaigns: (orgId: string, campaignName?: string) => {
-    if (campaignName) {
-      serverCache.invalidatePattern(new RegExp(`^campaigns:details:${orgId}:${campaignName.toLowerCase().trim()}`));
+  invalidateDashboard: (orgId: string, userId?: string) => {
+    // Throttle heavy org-wide report invalidation so frequent single-lead edits don't thrash 2-vCPU PostgreSQL
+    const now = Date.now();
+    const lastPurge = lastReportInvalidationByOrg.get(orgId) || 0;
+    if (!userId || now - lastPurge >= REPORT_INVALIDATION_COOLDOWN_MS) {
+      lastReportInvalidationByOrg.set(orgId, now);
+      serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${escapeRegex(orgId)}(:|$)`));
     }
-    serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${orgId}(:|$)`));
-    return serverCache.invalidatePattern(new RegExp(`^campaigns:.*:${orgId}(:|$)`));
+
+    if (userId) {
+      // Immediately clear the acting user's dashboard + any super-admin dashboard caches
+      let deleted = serverCache.invalidatePattern(new RegExp(`^dash:metrics:${escapeRegex(orgId)}:${escapeRegex(userId)}(:|$)`));
+      deleted += serverCache.invalidatePattern(new RegExp(`^dash:metrics:${escapeRegex(orgId)}:.*:super$`));
+      return deleted;
+    }
+    return serverCache.invalidatePattern(new RegExp(`^dash:metrics:${escapeRegex(orgId)}(:|$)`));
+  },
+  invalidateCampaigns: (orgId: string, campaignName?: string, userId?: string) => {
+    const now = Date.now();
+    const lastPurge = lastReportInvalidationByOrg.get(orgId) || 0;
+    if (!userId || now - lastPurge >= REPORT_INVALIDATION_COOLDOWN_MS) {
+      lastReportInvalidationByOrg.set(orgId, now);
+      serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${escapeRegex(orgId)}(:|$)`));
+    }
+
+    if (campaignName) {
+      serverCache.invalidatePattern(new RegExp(`^campaigns:details:${escapeRegex(orgId)}:.*${escapeRegex(campaignName.toLowerCase().trim())}`));
+    }
+    if (userId) {
+      let deleted = serverCache.invalidatePattern(new RegExp(`^campaigns:my:${escapeRegex(orgId)}:${escapeRegex(userId)}(:|$)`));
+      deleted += serverCache.invalidatePattern(new RegExp(`^campaigns:details:${escapeRegex(orgId)}:${escapeRegex(userId)}(:|$)`));
+      return deleted;
+    }
+    return serverCache.invalidatePattern(new RegExp(`^campaigns:.*:${escapeRegex(orgId)}(:|$)`));
   },
   invalidateReports: (orgId: string) => {
-    return serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${orgId}(:|$)`));
+    lastReportInvalidationByOrg.set(orgId, Date.now());
+    return serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${escapeRegex(orgId)}(:|$)`));
   },
   invalidateMaster: (orgId: string, apiPath?: string) => {
     if (apiPath) {
-      return serverCache.invalidatePattern(new RegExp(`^master:records:${orgId}:${apiPath}(:|$)`));
+      return serverCache.invalidatePattern(new RegExp(`^master:records:${escapeRegex(orgId)}:${escapeRegex(apiPath)}(:|$)`));
     }
-    return serverCache.invalidatePattern(new RegExp(`^master:.*:${orgId}(:|$)`));
+    return serverCache.invalidatePattern(new RegExp(`^master:.*:${escapeRegex(orgId)}(:|$)`));
   },
   invalidateStatuses: (orgId: string) => {
-    return serverCache.invalidatePattern(new RegExp(`^master:statuses:${orgId}(:|$)`));
+    serverCache.invalidatePattern(new RegExp(`^meta:realstatuses:${escapeRegex(orgId)}(:|$)`));
+    return serverCache.invalidatePattern(new RegExp(`^master:statuses:${escapeRegex(orgId)}(:|$)`));
   },
   invalidateModules: (orgId: string) => {
-    return serverCache.invalidatePattern(new RegExp(`^master:modules:${orgId}(:|$)`));
+    serverCache.invalidatePattern(new RegExp(`^meta:module:${escapeRegex(orgId)}(:|$)`));
+    return serverCache.invalidatePattern(new RegExp(`^master:modules:${escapeRegex(orgId)}(:|$)`));
   },
   invalidateUsers: (orgId: string) => {
-    return serverCache.invalidatePattern(new RegExp(`^users:dropdown:${orgId}(:|$)`));
+    serverCache.invalidatePattern(new RegExp(`^meta:hierarchy:${escapeRegex(orgId)}(:|$)`));
+    return serverCache.invalidatePattern(new RegExp(`^users:dropdown:${escapeRegex(orgId)}(:|$)`));
   },
   invalidateAllForOrg: (orgId: string) => {
-    return serverCache.invalidatePattern(new RegExp(`:${orgId}(:|$)`));
+    return serverCache.invalidatePattern(new RegExp(`:${escapeRegex(orgId)}(:|$)`));
   }
 };

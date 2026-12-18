@@ -117,109 +117,7 @@ const startServer = async () => {
         catch (leadMigErr) {
             logger_1.logger.warn(`[Migration Warning] Could not clean Leads source schema: ${leadMigErr.message}`);
         }
-        // 4. One-time status migration: Update legacy status names to user-defined names (guarded)
-        try {
-            const pendingStatuses = await (0, postgres_1.queryPg)(`SELECT id FROM custom_records 
-         WHERE UPPER(data->>'status') IN ('APPROVAL PENDING', 'APPROVALS PENDING', 'APPROVED BUT NOT DISBUSE', 'APPROVED BUT NOT DISBURSED', 'APPROVED BUT NOT DISBURSE', 'APPROVE BUT NOT DISBUSE') 
-         LIMIT 1`);
-            if (pendingStatuses && pendingStatuses.length > 0) {
-                await (0, postgres_1.queryPg)(`UPDATE statuses 
-           SET name = 'STATUS PENDING' 
-           WHERE UPPER(name) IN ('APPROVAL PENDING', 'APPROVALS PENDING')`);
-                await (0, postgres_1.queryPg)(`UPDATE statuses 
-           SET name = 'APPROVED' 
-           WHERE UPPER(name) IN ('APPROVED BUT NOT DISBUSE', 'APPROVED BUT NOT DISBURSED', 'APPROVED BUT NOT DISBURSE', 'APPROVE BUT NOT DISBUSE')`);
-                await (0, postgres_1.queryPg)(`UPDATE custom_records 
-           SET data = jsonb_set(data, '{status}', '"STATUS PENDING"')
-           WHERE UPPER(data->>'status') IN ('APPROVAL PENDING', 'APPROVALS PENDING')`);
-                await (0, postgres_1.queryPg)(`UPDATE custom_records 
-           SET data = jsonb_set(data, '{status}', '"APPROVED"')
-           WHERE UPPER(data->>'status') IN ('APPROVED BUT NOT DISBUSE', 'APPROVED BUT NOT DISBURSED', 'APPROVED BUT NOT DISBURSE', 'APPROVE BUT NOT DISBUSE')`);
-                logger_1.logger.info('[Migration] Status names verified (STATUS PENDING & APPROVED).');
-            }
-        }
-        catch (stMigErr) {
-            logger_1.logger.warn(`[Migration Warning] Could not migrate status names: ${stMigErr.message}`);
-        }
-        // 5. One-time lead source cleanup: ensure source is permanently set to telecaller / assigned agent names (guarded)
-        try {
-            const pendingSources = await (0, postgres_1.queryPg)(`SELECT id FROM custom_records
-         WHERE (
-           data->>'source' = 'Super Admin'
-           OR data->>'source' = data->>'campaignName'
-           OR data->>'source' = data->>'campaign'
-           OR data->>'source' = data->>'campaign_name'
-           OR data->>'source' ILIKE 'B2B-%'
-           OR data->>'source' ILIKE '%-VC-%'
-           OR data->>'source' ILIKE '%-G5-%'
-           OR data->>'source' ILIKE 'HAVERI-%'
-         ) AND (
-           NULLIF(data->>'dialedBy', '') IS NOT NULL
-           OR NULLIF(data->>'callerName', '') IS NOT NULL
-           OR NULLIF(data->>'assignedTo', '') IS NOT NULL
-           OR NULLIF(data->>'telecaller', '') IS NOT NULL
-         )
-         LIMIT 1`);
-            if (pendingSources && pendingSources.length > 0) {
-                await (0, postgres_1.queryPg)(`UPDATE custom_records
-           SET data = jsonb_set(
-             jsonb_set(
-               jsonb_set(
-                 data,
-                 '{source}',
-                 to_jsonb(
-                   COALESCE(
-                     NULLIF(data->>'dialedBy', ''),
-                     NULLIF(data->>'callerName', ''),
-                     NULLIF(data->>'assignedTo', ''),
-                     NULLIF(data->>'telecaller', ''),
-                     'Telecaller'
-                   )
-                 )
-               ),
-               '{creatorName}',
-               to_jsonb(
-                 COALESCE(
-                   NULLIF(data->>'dialedBy', ''),
-                   NULLIF(data->>'callerName', ''),
-                   NULLIF(data->>'assignedTo', ''),
-                   NULLIF(data->>'telecaller', ''),
-                   'Telecaller'
-                 )
-               )
-             ),
-             '{createdByName}',
-             to_jsonb(
-               COALESCE(
-                 NULLIF(data->>'dialedBy', ''),
-                 NULLIF(data->>'callerName', ''),
-                 NULLIF(data->>'assignedTo', ''),
-                 NULLIF(data->>'telecaller', ''),
-                 'Telecaller'
-               )
-             )
-           )
-           WHERE (
-             data->>'source' = 'Super Admin'
-             OR data->>'source' = data->>'campaignName'
-             OR data->>'source' = data->>'campaign'
-             OR data->>'source' = data->>'campaign_name'
-             OR data->>'source' ILIKE 'B2B-%'
-             OR data->>'source' ILIKE '%-VC-%'
-             OR data->>'source' ILIKE '%-G5-%'
-             OR data->>'source' ILIKE 'HAVERI-%'
-           ) AND (
-             NULLIF(data->>'dialedBy', '') IS NOT NULL
-             OR NULLIF(data->>'callerName', '') IS NOT NULL
-             OR NULLIF(data->>'assignedTo', '') IS NOT NULL
-             OR NULLIF(data->>'telecaller', '') IS NOT NULL
-           )`);
-                logger_1.logger.info('[Migration] Lead sources permanently updated to telecaller / assigned agent names.');
-            }
-        }
-        catch (srcMigErr) {
-            logger_1.logger.warn(`[Migration Warning] Could not migrate lead source names: ${srcMigErr.message}`);
-        }
+        // Start listening immediately once core schema & modules are ready so Nginx never returns 502 during background migrations
         server = app_1.default.listen(PORT, () => {
             logger_1.logger.info(`=================================`);
             logger_1.logger.info(` inkCRM Backend API Server Running`);
@@ -227,8 +125,77 @@ const startServer = async () => {
             logger_1.logger.info(` Mode: ${process.env.NODE_ENV || 'development'}`);
             logger_1.logger.info(`=================================`);
         });
-        // 3. Configure request timeout (30 seconds)
-        server.setTimeout(30000);
+        // 3. Configure HTTP timeouts safely above Nginx defaults to eliminate premature socket closes
+        server.setTimeout(60000);
+        server.keepAliveTimeout = 65000;
+        server.headersTimeout = 66000;
+        // 4 & 5. Run guarded legacy one-time data migrations asynchronously in background (never block server boot)
+        setImmediate(() => {
+            void (async () => {
+                try {
+                    const pendingStatuses = await (0, postgres_1.queryPg)(`SELECT id FROM custom_records
+             WHERE lower(data->>'status') IN ('approval pending', 'approvals pending', 'approved but not disbuse', 'approved but not disbursed', 'approve but not disbuse')
+             LIMIT 1`);
+                    if (pendingStatuses && pendingStatuses.length > 0) {
+                        await (0, postgres_1.queryPg)(`UPDATE statuses
+               SET name = 'STATUS PENDING'
+               WHERE LOWER(name) IN ('approval pending', 'approvals pending')`);
+                        await (0, postgres_1.queryPg)(`UPDATE statuses
+               SET name = 'APPROVED'
+               WHERE LOWER(name) IN ('approved but not disbuse', 'approved but not disbursed', 'approve but not disbuse')`);
+                        await (0, postgres_1.queryPg)(`UPDATE custom_records
+               SET data = jsonb_set(data, '{status}', '"STATUS PENDING"')
+               WHERE lower(data->>'status') IN ('approval pending', 'approvals pending')`);
+                        await (0, postgres_1.queryPg)(`UPDATE custom_records
+               SET data = jsonb_set(data, '{status}', '"APPROVED"')
+               WHERE lower(data->>'status') IN ('approved but not disbuse', 'approved but not disbursed', 'approve but not disbuse')`);
+                        logger_1.logger.info('[Migration] Status names verified (STATUS PENDING & APPROVED).');
+                    }
+                }
+                catch (stMigErr) {
+                    logger_1.logger.warn(`[Migration Warning] Could not migrate status names: ${stMigErr.message}`);
+                }
+                // Guarded lead source cleanup: excludes rows where the replacement agent is itself 'Super Admin' so this never loops on restart
+                try {
+                    const replacementExpr = `COALESCE(
+            NULLIF(NULLIF(TRIM(data->>'dialedBy'), ''), 'Super Admin'),
+            NULLIF(NULLIF(TRIM(data->>'callerName'), ''), 'Super Admin'),
+            NULLIF(NULLIF(TRIM(data->>'assignedTo'), ''), 'Super Admin'),
+            NULLIF(NULLIF(TRIM(data->>'telecaller'), ''), 'Super Admin')
+          )`;
+                    const pendingSources = await (0, postgres_1.queryPg)(`SELECT id FROM custom_records
+             WHERE (
+               lower(data->>'source') = 'super admin'
+               OR data->>'source' = data->>'campaignName'
+               OR data->>'source' = data->>'campaign'
+               OR data->>'source' = data->>'campaign_name'
+             )
+             AND ${replacementExpr} IS NOT NULL
+             AND ${replacementExpr} <> COALESCE(data->>'source', '')
+             LIMIT 1`);
+                    if (pendingSources && pendingSources.length > 0) {
+                        await (0, postgres_1.queryPg)(`UPDATE custom_records
+               SET data = data || jsonb_build_object(
+                 'source', ${replacementExpr},
+                 'creatorName', ${replacementExpr},
+                 'createdByName', ${replacementExpr}
+               )
+               WHERE (
+                 lower(data->>'source') = 'super admin'
+                 OR data->>'source' = data->>'campaignName'
+                 OR data->>'source' = data->>'campaign'
+                 OR data->>'source' = data->>'campaign_name'
+               )
+               AND ${replacementExpr} IS NOT NULL
+               AND ${replacementExpr} <> COALESCE(data->>'source', '')`);
+                        logger_1.logger.info('[Migration] Lead sources permanently updated to telecaller / assigned agent names.');
+                    }
+                }
+                catch (srcMigErr) {
+                    logger_1.logger.warn(`[Migration Warning] Could not migrate lead source names: ${srcMigErr.message}`);
+                }
+            })();
+        });
     }
     catch (error) {
         console.error('Fatal error starting the server:', error);
@@ -264,4 +231,16 @@ const gracefulShutdown = async (signal) => {
 };
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+// Prevent transient unhandled promise rejections or socket errors from crashing PM2 in production
+process.on('unhandledRejection', (reason) => {
+    logger_1.logger.error('Unhandled Promise Rejection (caught globally):', reason?.stack || reason?.message || String(reason));
+});
+process.on('uncaughtException', (err) => {
+    logger_1.logger.error('Uncaught Exception (caught globally):', err?.stack || err?.message || String(err));
+    // Exit only on fatal port bind errors; keep serving on transient socket errors
+    const code = err?.code;
+    if (code === 'EADDRINUSE' || code === 'EACCES') {
+        process.exit(1);
+    }
+});
 startServer();

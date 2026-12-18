@@ -4,12 +4,13 @@ import ModuleDefinition from '../models/ModuleDefinition';
 import CustomRecord from '../models/CustomRecord';
 import Activity from '../models/Activity';
 import User from '../models/User';
-import { getRealLeadStatuses, RAW_CAMPAIGN_DISPOSITIONS } from '../utils/leadStatusHelper';
+import { getRealLeadStatuses, getRealLeadStatusesLower, RAW_CAMPAIGN_DISPOSITIONS } from '../utils/leadStatusHelper';
 import Status from '../models/Status';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
 import { HierarchyService } from '../utils/hierarchy';
 import { serverCache, CacheKeys, CacheInvalidators } from '../utils/cache';
+import { queryPg } from '../config/postgres';
 
 const router = Router();
 
@@ -61,180 +62,258 @@ router.put('/layout', async (req: Request, res: Response): Promise<void> => {
       });
     }
 
-    CacheInvalidators.invalidateDashboard(req.organizationId!);
+    CacheInvalidators.invalidateDashboard(req.organizationId!, req.user?.id);
     res.status(200).json(layout);
   } catch (error) {
     res.status(500).json({ error: 'Failed to update dashboard widgets.' });
   }
 });
 
-// 3. Fetch Real-time Metadata KPI Counts
+// 3. Fetch Real-time Metadata KPI Counts (Indexed SQL + Single-Flight Cache)
 router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
   try {
-    const orgId = req.organizationId;
-    const userScopeKey = req.user?.id ? `${req.user.id}:${req.user.roleId || 'role'}` : 'anon';
-    const cacheKey = CacheKeys.dashboardMetrics(orgId!, userScopeKey);
-    const cachedData = serverCache.get(cacheKey);
+    const orgId = req.organizationId!;
+    const visibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
+    const userScopeKey = visibility.isSuper
+      ? 'all:super'
+      : (req.user?.id ? `${req.user.id}:${req.user.roleId || 'role'}` : 'anon');
+    const cacheKey = CacheKeys.dashboardMetrics(orgId, userScopeKey);
+    const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
 
-    if (cachedData) {
-      res.setHeader('X-Cache', 'HIT');
-      res.status(200).json(cachedData);
-      return;
-    }
-    
-    // Find Lead and Deal Module Definitions
-    const leadModule = await ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' });
-    const dealModule = await ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'deals' });
+    const { value: resultData, hit } = await serverCache.getOrSet(
+      cacheKey,
+      30, // 30s TTL with single-flight coalescing prevents stampedes on 2-vCPU VPS
+      async () => {
+        // Cached module lookups in parallel
+        const [leadModule, dealModule, realLeadStatuses, allowedStatusesLower] = await Promise.all([
+          serverCache.getOrSet<any>(`meta:module:${orgId}:leads`, 300, async () =>
+            ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' }).lean()
+          ).then((r) => r.value),
+          serverCache.getOrSet<any>(`meta:module:${orgId}:deals`, 300, async () =>
+            ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'deals' }).lean()
+          ).then((r) => r.value),
+          getRealLeadStatuses(orgId),
+          getRealLeadStatusesLower(orgId)
+        ]);
 
-    const leadQuery: Record<string, any> = {
-      organizationId: orgId
-    };
-    if (leadModule) {
-      leadQuery.moduleId = leadModule._id;
-    }
-    const dealQuery: Record<string, any> = {
-      organizationId: orgId
-    };
-    if (dealModule) {
-      dealQuery.moduleId = dealModule._id;
-    }
+        const statusCounts: Record<string, number> = {};
+        const pipelineData: Record<string, number> = {
+          'Prospecting': 0,
+          'Qualification': 0,
+          'Proposal': 0,
+          'Negotiation': 0,
+          'Closed Won': 0,
+          'Closed Lost': 0
+        };
 
-    // Apply Dynamic Reporting Manager Hierarchy filtering
-    await HierarchyService.modifyRecordQuery(leadQuery, req.user as any, orgId!);
-    await HierarchyService.modifyRecordQuery(dealQuery, req.user as any, orgId!);
+        const dealStatus = { open: 0, won: 0, lost: 0, pending: 0 };
 
-    const statusCounts: Record<string, number> = {};
-    const pipelineData: Record<string, number> = {
-      'Prospecting': 0,
-      'Qualification': 0,
-      'Proposal': 0,
-      'Negotiation': 0,
-      'Closed Won': 0,
-      'Closed Lost': 0
-    };
+        if (!leadModule) {
+          return {
+            statusCounts,
+            pipelineData,
+            dealStatus,
+            todayFollowupsCount: 0,
+            todayFollowupsList: [],
+            upcomingFollowupsList: [],
+            upcomingFollowupsCount: 0,
+            isUpcoming: false,
+            totalLeads: 0,
+            recentActivities: []
+          };
+        }
 
-    let dealStatus = { open: 0, won: 0, lost: 0, pending: 0 };
-    let todayFollowupsCount = 0;
-    let todayFollowupsList: any[] = [];
+        const leadModId = String(leadModule._id || leadModule.id);
+        const dealModId = dealModule ? String(dealModule._id || dealModule.id) : null;
 
-    const now = new Date();
-    const istNow = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
-    const istTodayStr = istNow.toISOString().slice(0, 10);
+        const now = new Date();
+        const istNow = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+        const istTodayStr = istNow.toISOString().slice(0, 10);
+        const todayUpperBound = `${istTodayStr}~`;
 
-    const CLOSED_FINAL_STATUSES = [
-      'REJECTED', 'rejected', 'Rejected',
-      'DROPPED', 'dropped', 'Dropped',
-      'DISBUSED', 'disbused', 'Disbused',
-      'DISBURSED', 'disbursed', 'Disbursed',
-      'DEAD LEADS', 'dead leads', 'Dead Leads',
-      'CLOSED', 'closed', 'Closed'
-    ];
+        const CLOSED_FINAL_LOWER = [
+          'rejected', 'dropped', 'disbused', 'disbursed', 'dead leads', 'closed'
+        ];
 
-    if (leadModule) {
-      // Include today's follow-ups plus any missed/overdue past follow-ups on open leads
-      const followUpQuery: any = {
-        organizationId: orgId,
-        moduleId: leadModule._id,
-        $and: [
-          { 'data.followUpDate': { $gte: '2000-01-01', $lte: `${istTodayStr}~` } },
-          { 'data.followUpDate': { $regex: '^20\\d{2}-\\d{2}-\\d{2}' } }
-        ],
-        'data.status': { $nin: CLOSED_FINAL_STATUSES }
-      };
-      await HierarchyService.modifyRecordQuery(followUpQuery, req.user as any, orgId!);
+        // 1) Lead status counts — uses idx_cr_org_mod_lower_trim_status (+ indexed hierarchy BitmapOr)
+        //    Skips 480k+ raw 'Yet To Call' / 'New' campaign rows completely!
+        const leadAggParams: any[] = [orgId, leadModId, allowedStatusesLower];
+        const leadHierSql = HierarchyService.buildSqlFilter(visibility, leadAggParams, 'r');
+        const leadAggSql = `
+          SELECT LOWER(TRIM(r.data->>'status')) AS status_lower, COUNT(*)::int AS cnt
+          FROM custom_records r
+          WHERE r.organization_id = $1
+            AND r.module_id = $2
+            AND LOWER(TRIM(r.data->>'status')) = ANY($3::text[])
+            ${leadHierSql ? `AND ${leadHierSql}` : ''}
+          GROUP BY LOWER(TRIM(r.data->>'status'))
+        `;
 
-      const upcomingQuery: any = {
-        organizationId: orgId,
-        moduleId: leadModule._id,
-        $and: [
-          { 'data.followUpDate': { $gt: `${istTodayStr}~` } },
-          { 'data.followUpDate': { $regex: '^20\\d{2}-\\d{2}-\\d{2}' } }
-        ]
-      };
-      await HierarchyService.modifyRecordQuery(upcomingQuery, req.user as any, orgId!);
+        // 2) Today + Overdue Follow-ups — uses partial index idx_cr_org_mod_followup_active
+        const fuParams: any[] = [orgId, leadModId, todayUpperBound, CLOSED_FINAL_LOWER];
+        const fuHierSql = HierarchyService.buildSqlFilter(visibility, fuParams, 'r');
+        const fuWhereSql = `
+          WHERE r.organization_id = $1
+            AND r.module_id = $2
+            AND (r.data->>'followUpDate') IS NOT NULL
+            AND (r.data->>'followUpDate') <> ''
+            AND (r.data->>'followUpDate') >= '2000-01-01'
+            AND (r.data->>'followUpDate') <= $3
+            AND (r.data->>'followUpDate') ~ '^20\\d{2}-\\d{2}-\\d{2}'
+            AND (r.data->>'status' IS NULL OR LOWER(TRIM(r.data->>'status')) <> ALL($4::text[]))
+            ${fuHierSql ? `AND ${fuHierSql}` : ''}
+        `;
+        const fuCountSql = `SELECT COUNT(*)::int AS cnt FROM custom_records r ${fuWhereSql}`;
+        const fuListSql = `
+          SELECT
+            r.id,
+            r.created_by,
+            r.data->>'firstName' AS first_name,
+            r.data->>'lastName' AS last_name,
+            r.data->>'company' AS company,
+            r.data->>'phone' AS phone,
+            r.data->>'budget' AS budget,
+            r.data->>'followUpDate' AS follow_up_date,
+            r.data->>'status' AS status,
+            r.data->>'caseDetails' AS case_details,
+            u.first_name AS cb_first_name,
+            u.last_name AS cb_last_name,
+            u.email AS cb_email
+          FROM custom_records r
+          LEFT JOIN users u ON u.id = r.created_by
+          ${fuWhereSql}
+          ORDER BY (r.data->>'followUpDate') ASC
+          LIMIT 10
+        `;
 
-      const activityQuery: Record<string, any> = { organizationId: orgId };
-      const isSuper = await HierarchyService.isSuperAdmin(req.user?.roleId);
-      if (!isSuper) {
-        const descendants = await HierarchyService.getSubordinateUserIds(req.user?.id as string, orgId!);
-        const allowedUserIds = [String(req.user?.id), ...descendants];
-        activityQuery.userId = { $in: allowedUserIds };
-      }
+        // 3) Upcoming Follow-ups — uses partial index idx_cr_org_mod_followup_active
+        const upParams: any[] = [orgId, leadModId, todayUpperBound];
+        const upHierSql = HierarchyService.buildSqlFilter(visibility, upParams, 'r');
+        const upListSql = `
+          SELECT
+            r.id,
+            r.created_by,
+            r.data->>'firstName' AS first_name,
+            r.data->>'lastName' AS last_name,
+            r.data->>'company' AS company,
+            r.data->>'phone' AS phone,
+            r.data->>'budget' AS budget,
+            r.data->>'followUpDate' AS follow_up_date,
+            r.data->>'status' AS status,
+            r.data->>'caseDetails' AS case_details,
+            u.first_name AS cb_first_name,
+            u.last_name AS cb_last_name,
+            u.email AS cb_email
+          FROM custom_records r
+          LEFT JOIN users u ON u.id = r.created_by
+          WHERE r.organization_id = $1
+            AND r.module_id = $2
+            AND (r.data->>'followUpDate') IS NOT NULL
+            AND (r.data->>'followUpDate') <> ''
+            AND (r.data->>'followUpDate') > $3
+            AND (r.data->>'followUpDate') ~ '^20\\d{2}-\\d{2}-\\d{2}'
+            ${upHierSql ? `AND ${upHierSql}` : ''}
+          ORDER BY (r.data->>'followUpDate') ASC
+          LIMIT 10
+        `;
 
-      // Execute all independent queries in parallel using indexed columns (<30ms)
-      const [
-        leadAgg,
-        todayFollowupsCountRes,
-        todayFollowupsListRes,
-        upcomingFollowupsListRes,
-        dealAggRes,
-        recentActivitiesRes
-      ] = await Promise.all([
-        CustomRecord.aggregate([
-          { $match: leadQuery },
-          { $group: { _id: '$data.status', count: { $sum: 1 } } }
-        ]).catch((err: any) => {
-          console.warn('[Dashboard] Lead status aggregation warning:', err.message);
-          return [];
-        }),
-        CustomRecord.countDocuments(followUpQuery).catch((err: any) => {
-          console.warn('[Dashboard] Followup count warning:', err.message);
-          return 0;
-        }),
-        CustomRecord.find(followUpQuery)
-          .select('_id data.firstName data.lastName data.company data.phone data.budget data.followUpDate data.status data.caseDetails createdBy')
-          .populate('createdBy', 'firstName lastName name email')
-          .sort({ 'data.followUpDate': 1 })
-          .limit(10)
-          .exec()
-          .catch((err: any) => {
+        // 4) Deals stage aggregation
+        let dealAggPromise: Promise<any[]> = Promise.resolve([]);
+        if (dealModId) {
+          const dealParams: any[] = [orgId, dealModId];
+          const dealHierSql = HierarchyService.buildSqlFilter(visibility, dealParams, 'r');
+          const dealAggSql = `
+            SELECT
+              r.data->>'stage' AS _id,
+              COALESCE(SUM(NULLIF(regexp_replace(COALESCE(r.data->>'amount', ''), '[^0-9.]', '', 'g'), '')::numeric), 0) AS total
+            FROM custom_records r
+            WHERE r.organization_id = $1
+              AND r.module_id = $2
+              ${dealHierSql ? `AND ${dealHierSql}` : ''}
+            GROUP BY r.data->>'stage'
+          `;
+          dealAggPromise = queryPg(dealAggSql, dealParams).catch((err: any) => {
+            console.warn('[Dashboard] Deal stage aggregation warning:', err.message);
+            return [];
+          });
+        }
+
+        // 5) Recent activities (indexed on organization_id + user_id + created_at DESC)
+        const activityQuery: Record<string, any> = { organizationId: orgId };
+        if (!visibility.isSuper) {
+          activityQuery.userId = { $in: visibility.allowedUserIds };
+        }
+
+        const [
+          leadAgg,
+          todayFollowupsCountRows,
+          todayFollowupsRaw,
+          upcomingFollowupsRaw,
+          dealAggRes,
+          recentActivitiesRes
+        ] = await Promise.all([
+          queryPg(leadAggSql, leadAggParams).catch((err: any) => {
+            console.warn('[Dashboard] Lead status aggregation warning:', err.message);
+            return [];
+          }),
+          queryPg(fuCountSql, fuParams).catch((err: any) => {
+            console.warn('[Dashboard] Followup count warning:', err.message);
+            return [{ cnt: 0 }];
+          }),
+          queryPg(fuListSql, fuParams).catch((err: any) => {
             console.warn('[Dashboard] Today followups list warning:', err.message);
             return [];
           }),
-        CustomRecord.find(upcomingQuery)
-          .select('_id data.firstName data.lastName data.company data.phone data.budget data.followUpDate data.status data.caseDetails createdBy')
-          .populate('createdBy', 'firstName lastName name email')
-          .sort({ 'data.followUpDate': 1 })
-          .limit(10)
-          .exec()
-          .catch((err: any) => {
+          queryPg(upListSql, upParams).catch((err: any) => {
             console.warn('[Dashboard] Upcoming followups list warning:', err.message);
             return [];
           }),
-        dealModule
-          ? CustomRecord.aggregate([
-              { $match: dealQuery },
-              { $group: { _id: '$data.stage', total: { $sum: { $toDouble: '$data.amount' } } } }
-            ]).catch((err: any) => {
-              console.warn('[Dashboard] Deal stage aggregation warning:', err.message);
+          dealAggPromise,
+          Activity.find(activityQuery)
+            .populate('userId', 'firstName lastName')
+            .sort({ createdAt: -1 })
+            .limit(10)
+            .exec()
+            .catch((err: any) => {
+              console.warn('[Dashboard] Activity list warning:', err.message);
               return [];
             })
-          : Promise.resolve([]),
-        Activity.find(activityQuery)
-          .populate('userId', 'firstName lastName')
-          .sort({ createdAt: -1 })
-          .limit(10)
-          .exec()
-          .catch((err: any) => {
-            console.warn('[Dashboard] Activity list warning:', err.message);
-            return [];
-          })
-      ]);
+        ]);
 
-      // Retrieve real lead statuses (configured statuses from DB + standard pipeline statuses, excluding raw call dispositions)
-      const realLeadStatuses = await getRealLeadStatuses(orgId);
+        const mapFollowupRow = (row: any) => ({
+          _id: row.id,
+          id: row.id,
+          createdBy: row.created_by
+            ? {
+                _id: row.created_by,
+                id: row.created_by,
+                firstName: row.cb_first_name,
+                lastName: row.cb_last_name,
+                email: row.cb_email
+              }
+            : null,
+          data: {
+            firstName: row.first_name,
+            lastName: row.last_name,
+            company: row.company,
+            phone: row.phone,
+            budget: row.budget,
+            followUpDate: row.follow_up_date,
+            status: row.status,
+            caseDetails: row.case_details
+          }
+        });
 
-      // Group into canonical status buckets without double-counting
-      const canonicalMap: Record<string, number> = {};
-      let totalPipelineLeads = 0;
+        // Group into canonical status buckets without double-counting
+        const canonicalMap: Record<string, number> = {};
+        let totalPipelineLeads = 0;
 
-      leadAgg.forEach((item: any) => {
-        if (item._id) {
-          const rawName = item._id.toString().trim();
+        (leadAgg || []).forEach((item: any) => {
+          const rawName = String(item.status_lower || '').trim();
+          if (!rawName) return;
           const upper = rawName.toUpperCase();
-          const count = Number(item.count || 0);
+          const count = Number(item.cnt || 0);
 
-          // Canonicalize status to match standard dashboard cards
           let canonical = upper;
           if (upper === 'HOT' || upper === 'HOT LEAD' || upper === 'HOT LEADS') {
             canonical = 'HOT LEADS';
@@ -248,7 +327,7 @@ router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
             canonical = 'DOCUMENT PENDING';
           } else if (upper === 'STATUS PENDING' || upper === 'APPROVAL PENDING' || upper === 'APPROVALS PENDING') {
             canonical = 'STATUS PENDING';
-          } else if (upper === 'APPROVED' || upper === 'APPROVED BUT NOT DISBUSE' || upper === 'APPROVED BUT NOT DISBURSED' || upper === 'APPROVED BUT NOT DISBURSE') {
+          } else if (upper === 'APPROVED' || upper === 'APPROVED BUT NOT DISBUSE' || upper === 'APPROVED BUT NOT DISBURSED' || upper === 'APPROVE BUT NOT DISBUSE') {
             canonical = 'APPROVED';
           } else if (upper === 'DISBUSED' || upper === 'DISBURSED' || upper === 'DISBURSED PENDING') {
             canonical = 'DISBUSED';
@@ -264,92 +343,73 @@ router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
             canonical = 'GIVEN LOGIN';
           }
 
-          // Strictly exclude raw campaign dialing dispositions (e.g. NEW, NOT CONNECTED, NO ANSWER) from pipeline counts
           const strippedUpper = upper.replace(/\s+LEADS?$/i, '').trim();
-          const isDisposition = RAW_CAMPAIGN_DISPOSITIONS.has(upper) || RAW_CAMPAIGN_DISPOSITIONS.has(strippedUpper) || upper === 'NEW' || upper === 'NEWS';
-          if (isDisposition) {
-            return;
-          }
+          const isDisposition =
+            RAW_CAMPAIGN_DISPOSITIONS.has(upper) ||
+            RAW_CAMPAIGN_DISPOSITIONS.has(strippedUpper) ||
+            upper === 'NEW' ||
+            upper === 'NEWS';
+          if (isDisposition) return;
 
-          const isReal = realLeadStatuses.has(upper) || realLeadStatuses.has(rawName) || realLeadStatuses.has(strippedUpper) || realLeadStatuses.has(canonical);
-          if (!isReal) {
-            return;
-          }
+          const isReal =
+            realLeadStatuses.has(upper) ||
+            realLeadStatuses.has(rawName) ||
+            realLeadStatuses.has(strippedUpper) ||
+            realLeadStatuses.has(canonical);
+          if (!isReal) return;
 
           totalPipelineLeads += count;
           canonicalMap[canonical] = (canonicalMap[canonical] || 0) + count;
-        }
-      });
-
-      // Populate statusCounts from canonical buckets: each bucket distributes to its synonyms
-      Object.entries(canonicalMap).forEach(([canonical, count]) => {
-        statusCounts[canonical] = count;
-
-        const stripped = canonical.replace(/\s+LEADS?$/i, '').trim();
-        if (stripped) {
-          if (statusCounts[stripped] === undefined) statusCounts[stripped] = count;
-          if (statusCounts[`${stripped} LEAD`] === undefined) statusCounts[`${stripped} LEAD`] = count;
-          if (statusCounts[`${stripped} LEADS`] === undefined) statusCounts[`${stripped} LEADS`] = count;
-        }
-
-        const noS = canonical.endsWith('S') ? canonical.slice(0, -1) : canonical;
-        const withS = canonical.endsWith('S') ? canonical : `${canonical}S`;
-        if (statusCounts[noS] === undefined) statusCounts[noS] = count;
-        if (statusCounts[withS] === undefined) statusCounts[withS] = count;
-      });
-
-      todayFollowupsCount = todayFollowupsCountRes;
-      todayFollowupsList = todayFollowupsListRes;
-      const upcomingFollowupsList = upcomingFollowupsListRes;
-      const upcomingFollowupsCount = upcomingFollowupsList.length;
-
-      let isUpcoming = false;
-      if (todayFollowupsCount === 0 && upcomingFollowupsCount > 0) {
-        isUpcoming = true;
-      }
-
-      if (dealModule && Array.isArray(dealAggRes)) {
-        dealAggRes.forEach((item: any) => {
-          if (item._id && pipelineData[item._id] !== undefined) {
-            pipelineData[item._id] = item.total;
-          }
         });
-      }
 
-      const resultData = {
-        statusCounts,
-        pipelineData,
-        dealStatus,
-        todayFollowupsCount,
-        todayFollowupsList,
-        upcomingFollowupsList,
-        upcomingFollowupsCount,
-        isUpcoming,
-        totalLeads: totalPipelineLeads,
-        recentActivities: recentActivitiesRes
-      };
+        Object.entries(canonicalMap).forEach(([canonical, count]) => {
+          statusCounts[canonical] = count;
 
-      serverCache.set(cacheKey, resultData, 60); // 60s cache TTL (automatically invalidated on any record mutation/dial/status update)
-      res.setHeader('X-Cache', 'MISS');
-      res.status(200).json(resultData);
-      return;
-    }
+          const stripped = canonical.replace(/\s+LEADS?$/i, '').trim();
+          if (stripped) {
+            if (statusCounts[stripped] === undefined) statusCounts[stripped] = count;
+            if (statusCounts[`${stripped} LEAD`] === undefined) statusCounts[`${stripped} LEAD`] = count;
+            if (statusCounts[`${stripped} LEADS`] === undefined) statusCounts[`${stripped} LEADS`] = count;
+          }
 
-    const fallbackData = {
-      statusCounts,
-      pipelineData,
-      dealStatus,
-      todayFollowupsCount: 0,
-      todayFollowupsList: [],
-      upcomingFollowupsList: [],
-      upcomingFollowupsCount: 0,
-      isUpcoming: false,
-      totalLeads: 0,
-      recentActivities: []
-    };
-    serverCache.set(cacheKey, fallbackData, 45);
-    res.setHeader('X-Cache', 'MISS');
-    res.status(200).json(fallbackData);
+          const noS = canonical.endsWith('S') ? canonical.slice(0, -1) : canonical;
+          const withS = canonical.endsWith('S') ? canonical : `${canonical}S`;
+          if (statusCounts[noS] === undefined) statusCounts[noS] = count;
+          if (statusCounts[withS] === undefined) statusCounts[withS] = count;
+        });
+
+        const todayFollowupsCount = Number(todayFollowupsCountRows?.[0]?.cnt || 0);
+        const todayFollowupsList = (todayFollowupsRaw || []).map(mapFollowupRow);
+        const upcomingFollowupsList = (upcomingFollowupsRaw || []).map(mapFollowupRow);
+        const upcomingFollowupsCount = upcomingFollowupsList.length;
+        const isUpcoming = todayFollowupsCount === 0 && upcomingFollowupsCount > 0;
+
+        if (dealModId && Array.isArray(dealAggRes)) {
+          dealAggRes.forEach((item: any) => {
+            if (item._id && pipelineData[item._id] !== undefined) {
+              pipelineData[item._id] = Number(item.total || 0);
+            }
+          });
+        }
+
+        return {
+          statusCounts,
+          pipelineData,
+          dealStatus,
+          todayFollowupsCount,
+          todayFollowupsList,
+          upcomingFollowupsList,
+          upcomingFollowupsCount,
+          isUpcoming,
+          totalLeads: totalPipelineLeads,
+          recentActivities: recentActivitiesRes
+        };
+      },
+      { forceRefresh }
+    );
+
+    res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
+    res.status(200).json(resultData);
   } catch (error) {
     console.error('Metrics Error:', error);
     res.status(500).json({ error: 'Failed to retrieve dashboard KPI metrics.' });

@@ -10,11 +10,11 @@ if (!fs.existsSync(LOGS_DIR)) {
 const writeLog = (filename: string, level: string, message: string, meta?: any) => {
   const timestamp = new Date().toISOString();
   const logLine = JSON.stringify({ timestamp, level, message, meta }) + '\n';
-  try {
-    fs.appendFileSync(path.join(LOGS_DIR, filename), logLine);
-  } catch (err) {
-    console.error('Failed to write log to file:', err);
-  }
+  fs.appendFile(path.join(LOGS_DIR, filename), logLine, (err) => {
+    if (err) {
+      console.error('Failed to write log to file:', err);
+    }
+  });
 };
 
 export const logger = {
@@ -34,10 +34,10 @@ export const logger = {
   access: (method: string, url: string, status: number, responseTimeMs: number, ip: string) => {
     const timestamp = new Date().toISOString();
     const logLine = `${timestamp} - ${ip} - ${method} ${url} ${status} - ${responseTimeMs}ms\n`;
-    try {
-      fs.appendFileSync(path.join(LOGS_DIR, 'access.log'), logLine);
-    } catch (err) {
-      console.error('Failed to write access log to file:', err);
-    }
+    fs.appendFile(path.join(LOGS_DIR, 'access.log'), logLine, (err) => {
+      if (err) {
+        console.error('Failed to write access log to file:', err);
+      }
+    });
   }
 };

@@ -687,10 +687,17 @@ export function mapJsToDbCol(tableName: string, mappings: FieldMapping[], jsFiel
 
   // Custom records table handling
   if (tableName === 'custom_records') {
-    if (jsField.toLowerCase().includes('lower') || jsField.toLowerCase().includes('trim')) {
+    const lowerField = jsField.toLowerCase();
+    if (lowerField.includes('lower') || lowerField.includes('trim')) {
       const fieldMatch = jsField.match(/data\.([a-zA-Z0-9_]+)/);
       if (fieldMatch) {
-        return `LOWER(TRIM(data->>'${fieldMatch[1]}'))`;
+        if (lowerField.includes('lower') && lowerField.includes('trim')) {
+          return `LOWER(TRIM(data->>'${fieldMatch[1]}'))`;
+        }
+        if (lowerField.includes('lower')) {
+          return `LOWER(data->>'${fieldMatch[1]}')`;
+        }
+        return `TRIM(data->>'${fieldMatch[1]}')`;
       }
     }
     const cleanField = jsField.startsWith('data.') ? jsField.slice(5) : jsField;
@@ -1043,6 +1050,10 @@ function buildWhereClause(
             }
           }
         });
+      } else if (val.$commaRegex !== undefined) {
+        const pattern = typeof val.$commaRegex === 'string' ? val.$commaRegex : (val.$commaRegex.source || String(val.$commaRegex));
+        params.push(pattern);
+        conditions.push(`(position(',' in COALESCE(${col}, '')) > 0 AND ${col} ~* $${params.length})`);
       } else if (val.$exists !== undefined) {
         if (val.$exists) {
           conditions.push(`${col} IS NOT NULL`);

@@ -139,14 +139,35 @@ export const connectPostgres = async (): Promise<void> => {
   const dbUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL;
 
   if (dbUrl && dbUrl.startsWith('postgres')) {
-    console.log('[PostgreSQL] Connecting via Pool to DATABASE_URL...');
+    const poolMax = Math.max(4, Math.min(30, parseInt(process.env.PG_POOL_MAX || '15', 10) || 15));
+    const statementTimeoutMs = Math.max(5000, parseInt(process.env.PG_STATEMENT_TIMEOUT_MS || '25000', 10) || 25000);
+    const queryTimeoutMs = Math.max(statementTimeoutMs + 3000, parseInt(process.env.PG_QUERY_TIMEOUT_MS || '28000', 10) || 28000);
+    const maxParallelWorkersPerGather = Math.max(0, parseInt(process.env.PG_MAX_PARALLEL_WORKERS_PER_GATHER ?? '0', 10));
+
+    console.log(
+      `[PostgreSQL] Connecting via Pool to DATABASE_URL (max=${poolMax}, statement_timeout=${statementTimeoutMs}ms, max_parallel_workers_per_gather=${maxParallelWorkersPerGather})...`
+    );
     pool = new Pool({
       connectionString: dbUrl,
-      max: 25,
+      max: poolMax,
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 5000,
+      connectionTimeoutMillis: 8000,
+      statement_timeout: statementTimeoutMs,
+      query_timeout: queryTimeoutMs,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000
+    });
+
+    // Critical: prevent unhandled pool 'error' events on idle clients from crashing Node.js
+    pool.on('error', (err: any) => {
+      console.error('[PostgreSQL Pool Error] Idle client error (handled without crash):', err?.message || err);
+    });
+
+    // Prevent individual inkcrm-backend queries from spawning parallel workers that saturate a 2-vCPU VPS
+    pool.on('connect', (client: PoolClient) => {
+      client
+        .query(`SET max_parallel_workers_per_gather = ${maxParallelWorkersPerGather}`)
+        .catch(() => {});
     });
 
     try {
@@ -155,6 +176,9 @@ export const connectPostgres = async (): Promise<void> => {
       client.release();
     } catch (err: any) {
       console.warn('[PostgreSQL] Connection Pool error, falling back to local PGlite storage engine:', err.message);
+      try {
+        await pool.end();
+      } catch (_) {}
       pool = null;
     }
   }
@@ -466,6 +490,127 @@ export const initPostgresSchema = async (): Promise<void> => {
   `;
 
   await execPg(schemaSql);
+  await ensurePerformanceIndexes();
+};
+
+const PERFORMANCE_INDEX_SPECS: Array<{ name: string; definition: string }> = [
+  {
+    name: 'idx_cr_org_mod_created_by',
+    definition: `ON custom_records (organization_id, module_id, created_by)`
+  },
+  {
+    name: 'idx_cr_org_mod_telecaller_lower',
+    definition: `ON custom_records (organization_id, module_id, lower(trim(data->>'telecaller')))`
+  },
+  {
+    name: 'idx_cr_org_mod_creator_lower',
+    definition: `ON custom_records (organization_id, module_id, lower(trim(data->>'creatorName')))`
+  },
+  {
+    name: 'idx_cr_org_mod_createdbyname_lower',
+    definition: `ON custom_records (organization_id, module_id, lower(trim(data->>'createdByName')))`
+  },
+  {
+    name: 'idx_cr_org_mod_dialedby_lower',
+    definition: `ON custom_records (organization_id, module_id, lower(trim(data->>'dialedBy')))`
+  },
+  {
+    name: 'idx_cr_org_mod_camp_alt_lower',
+    definition: `ON custom_records (organization_id, module_id, lower(trim(data->>'campaign_name')))`
+  },
+  {
+    name: 'idx_cr_org_mod_lower_trim_status',
+    definition: `ON custom_records (organization_id, module_id, lower(trim(data->>'status')))`
+  },
+  {
+    name: 'idx_cr_org_mod_lower_trim_leadstatus',
+    definition: `ON custom_records (organization_id, module_id, lower(trim(data->>'leadStatus'))) WHERE (data->>'leadStatus') IS NOT NULL AND (data->>'leadStatus') <> ''`
+  },
+  {
+    name: 'idx_cr_org_mod_lower_trim_pipelinestage',
+    definition: `ON custom_records (organization_id, module_id, lower(trim(data->>'pipelineStage'))) WHERE (data->>'pipelineStage') IS NOT NULL AND (data->>'pipelineStage') <> ''`
+  },
+  {
+    name: 'idx_cr_org_mod_followup_active',
+    definition: `ON custom_records (organization_id, module_id, (data->>'followUpDate')) WHERE (data->>'followUpDate') IS NOT NULL AND (data->>'followUpDate') <> ''`
+  },
+  {
+    name: 'idx_cr_org_mod_updated',
+    definition: `ON custom_records (organization_id, module_id, updated_at DESC)`
+  },
+  {
+    name: 'idx_cr_org_mod_dialed_updated',
+    definition: `ON custom_records (organization_id, module_id, updated_at DESC) WHERE ((data->>'dialedAt') IS NOT NULL AND (data->>'dialedAt') <> '') OR ((data->>'hotDate') IS NOT NULL AND (data->>'hotDate') <> '') OR ((data->>'loginDate') IS NOT NULL AND (data->>'loginDate') <> '') OR ((data->>'approvalDate') IS NOT NULL AND (data->>'approvalDate') <> '') OR ((data->>'disbursalDate') IS NOT NULL AND (data->>'disbursalDate') <> '') OR lower(trim(COALESCE(data->>'dialStatus', ''))) NOT IN ('', 'new', 'yet to call', 'yet to dial', 'not called', 'not dialed', 'unassigned', 'null', 'undefined') OR lower(trim(COALESCE(data->>'status', ''))) NOT IN ('', 'new', 'yet to call', 'yet to dial', 'not called', 'not dialed', 'unassigned', 'null', 'undefined')`
+  },
+  {
+    name: 'idx_cr_org_mod_assigned_multi',
+    definition: `ON custom_records (organization_id, module_id) WHERE position(',' in COALESCE(data->>'assignedTo', '')) > 0`
+  },
+  {
+    name: 'idx_cr_org_mod_leadno_num',
+    definition: `ON custom_records (organization_id, module_id, ((data->>'leadNo')::bigint) DESC) WHERE (data->>'leadNo') ~ '^[0-9]{1,18}$'`
+  }
+];
+
+/**
+ * Ensures high-impact composite & partial indexes exist without blocking production writes.
+ * On native PostgreSQL, checks pg_indexes first and builds missing indexes with CREATE INDEX CONCURRENTLY.
+ * On local PGlite, creates missing indexes synchronously.
+ */
+export const ensurePerformanceIndexes = async (): Promise<void> => {
+  if (pool) {
+    // Run missing concurrent index builds non-blocking after checking pg_indexes so boot stays instant
+    try {
+      const existingRows = await pool.query(
+        `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'custom_records'`
+      );
+      const existingSet = new Set<string>((existingRows.rows || []).map((r: any) => String(r.indexname)));
+      const missing = PERFORMANCE_INDEX_SPECS.filter((spec) => !existingSet.has(spec.name));
+
+      if (missing.length === 0) {
+        return;
+      }
+
+      console.log(`[PostgreSQL] Scheduling ${missing.length} non-blocking CONCURRENT index build(s) in background...`);
+      // Build sequentially in background on a dedicated connection with statement_timeout=0 so large tables never block boot or writes
+      void (async () => {
+        if (!pool) return;
+        let client: PoolClient | null = null;
+        try {
+          client = await pool.connect();
+          await client.query('SET statement_timeout = 0');
+          for (const spec of missing) {
+            try {
+              console.log(`[PostgreSQL] Building index CONCURRENTLY: ${spec.name}...`);
+              await client.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${spec.name} ${spec.definition}`);
+              console.log(`[PostgreSQL] Index ready: ${spec.name}`);
+            } catch (idxErr: any) {
+              console.warn(`[PostgreSQL] Index build warning (${spec.name}):`, idxErr?.message || idxErr);
+            }
+          }
+          await client.query('ANALYZE custom_records').catch(() => {});
+          console.log('[PostgreSQL] Background performance index build & ANALYZE completed.');
+        } catch (bgErr: any) {
+          console.warn('[PostgreSQL] Background index builder skipped:', bgErr?.message || bgErr);
+        } finally {
+          if (client) {
+            client.query('RESET statement_timeout').catch(() => {});
+            client.release();
+          }
+        }
+      })();
+    } catch (err: any) {
+      console.warn('[PostgreSQL] Could not inspect pg_indexes:', err?.message || err);
+    }
+  } else if (pgliteInstance) {
+    for (const spec of PERFORMANCE_INDEX_SPECS) {
+      try {
+        await pgliteInstance.exec(`CREATE INDEX IF NOT EXISTS ${spec.name} ${spec.definition}`);
+      } catch (idxErr: any) {
+        console.warn(`[PGlite] Index warning (${spec.name}):`, idxErr?.message || idxErr);
+      }
+    }
+  }
 };
 
 export const disconnectPostgres = async (): Promise<void> => {

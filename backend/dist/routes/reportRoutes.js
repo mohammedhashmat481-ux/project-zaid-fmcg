@@ -47,739 +47,826 @@ router.get('/campaign-matrix', async (req, res) => {
         const dailyTargetYear = dYear;
         const selectedDateStr = isSingleDay ? startRangeStr : `${startRangeStr} to ${endRangeStr}`;
         const isManualRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
+        const requestedMetric = String(metric);
         const cacheKey = cache_1.CacheKeys.campaignMatrix(orgId, `${period}:${campaignName}:${month}:${year}:${startRangeStr}:${endRangeStr}:${userId}:${roleId}`);
-        const cached = !isManualRefresh ? cache_1.serverCache.get(cacheKey) : null;
-        if (cached) {
-            res.setHeader('X-Cache', 'HIT');
-            res.status(200).json(cached);
-            return;
-        }
-        const isAllMonths = String(month).toUpperCase() === 'ALL' || String(month).toLowerCase().includes('all');
-        const isAllYears = String(year).toUpperCase() === 'ALL' || String(year).toLowerCase().includes('all');
-        const targetMonthIndex = isAllMonths ? -1 : (parseInt(String(month || defaultMonth), 10) - 1); // 0 to 11
-        const targetYear = isAllYears ? -1 : (parseInt(String(year || defaultYear), 10) || parseInt(defaultYear, 10));
-        // 1. Fetch Registered Campaigns and Modules with fast parallel queries
-        const [campaignModule, assignmentModule, leadModule] = await Promise.all([
-            ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'campaigns' }).lean(),
-            ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'campaignassignments' }).lean(),
-            ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'leads' }).lean()
-        ]);
-        // Fast indexed query for registered campaign names
-        let registeredCampaignNames = [];
-        if (campaignModule) {
-            const campRows = await (0, postgres_1.queryPg)(`SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') as name 
-         FROM custom_records 
-         WHERE organization_id = $1 AND module_id = $2`, [orgId, campaignModule._id || campaignModule.id]);
-            registeredCampaignNames = campRows.map((r) => (r.name || '').trim()).filter(Boolean);
-        }
-        // Fetch Campaign Assignments with database-level campaign filtering
-        let assignmentDocs = [];
-        if (assignmentModule) {
-            const assignModId = assignmentModule._id || assignmentModule.id;
-            const assignSqlParams = [orgId, assignModId];
-            let assignWhereClause = `WHERE organization_id = $1 AND module_id = $2`;
-            if (campaignName && campaignName !== 'ALL') {
-                assignSqlParams.push(String(campaignName).toLowerCase().trim());
-                assignWhereClause += ` AND (lower(COALESCE(data->>'campaign', '')) = $3 OR lower(COALESCE(data->>'campaignName', '')) = $3)`;
-            }
-            const assignRows = await (0, postgres_1.queryPg)(`SELECT id as _id, 
-                data->>'campaign' as campaign, 
-                data->>'campaignName' as "campaignName", 
-                data->>'assignedTo' as "assignedTo", 
-                data->>'telecaller' as telecaller, 
-                created_at as "createdAt"
-         FROM custom_records
-         ${assignWhereClause}`, assignSqlParams);
-            assignmentDocs = assignRows.map((r) => ({
-                _id: r._id,
-                id: r._id,
-                createdAt: r.createdAt,
-                data: {
-                    campaign: r.campaign,
-                    campaignName: r.campaignName,
-                    assignedTo: r.assignedTo,
-                    telecaller: r.telecaller
+        const { value: basePayload, hit } = await cache_1.serverCache.getOrSet(cacheKey, 30, // 30s TTL with single-flight coalescing eliminates concurrent full-table scans
+        async () => {
+            const isAllMonths = String(month).toUpperCase() === 'ALL' || String(month).toLowerCase().includes('all');
+            const isAllYears = String(year).toUpperCase() === 'ALL' || String(year).toLowerCase().includes('all');
+            const targetMonthIndex = isAllMonths ? -1 : (parseInt(String(month || defaultMonth), 10) - 1); // 0 to 11
+            const targetYear = isAllYears ? -1 : (parseInt(String(year || defaultYear), 10) || parseInt(defaultYear, 10));
+            // 1. Fetch Registered Campaigns and Modules with fast cached parallel queries
+            const [campaignModule, assignmentModule, leadModule, users] = await Promise.all([
+                cache_1.serverCache.getOrSet(`meta:module:${orgId}:campaigns`, 300, async () => ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'campaigns' }).lean()).then((r) => r.value),
+                cache_1.serverCache.getOrSet(`meta:module:${orgId}:campaignassignments`, 300, async () => ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'campaignassignments' }).lean()).then((r) => r.value),
+                cache_1.serverCache.getOrSet(`meta:module:${orgId}:leads`, 300, async () => ModuleDefinition_1.default.findOne({ organizationId: orgId, apiPath: 'leads' }).lean()).then((r) => r.value),
+                User_1.default.find({ organizationId: orgId })
+                    .select('_id firstName lastName name username email roleId')
+                    .lean()
+            ]);
+            // Compute conservative updated_at lower bound (1-day buffer for IST/UTC) so daily/monthly
+            // queries read ONLY recently updated dialed rows via idx_cr_org_mod_dialed_updated (<10ms vs 500k scan!)
+            let updatedSinceIso = null;
+            if (period === 'daily') {
+                const d = new Date(`${startRangeStr}T00:00:00Z`);
+                if (!isNaN(d.getTime())) {
+                    d.setUTCDate(d.getUTCDate() - 1);
+                    updatedSinceIso = d.toISOString();
                 }
-            }));
-        }
-        // Fast SQL Query for Leads with direct field projection & database-level campaign filter
-        let leadDocs = [];
-        if (leadModule) {
-            const leadModId = leadModule._id || leadModule.id;
-            const leadSqlParams = [orgId, leadModId];
-            let leadWhereClause = `WHERE organization_id = $1 AND module_id = $2`;
-            if (campaignName && campaignName !== 'ALL') {
-                leadSqlParams.push(String(campaignName).toLowerCase().trim());
-                leadWhereClause += ` AND (lower(COALESCE(data->>'campaign', '')) = $3 OR lower(COALESCE(data->>'campaignName', '')) = $3)`;
             }
-            const leadRows = await (0, postgres_1.queryPg)(`SELECT 
-           id as _id, 
-           created_by as "createdBy", 
-           updated_by as "updatedBy", 
-           created_at as "createdAt", 
-           updated_at as "updatedAt",
-           data->>'campaign' as campaign,
-           data->>'campaignName' as "campaignName",
-           data->>'dialedAt' as "dialedAt",
-           data->'dialHistory' as "dialHistory",
-           data->>'dialStatus' as "dialStatus",
-           data->>'status' as status,
-           data->>'callAttempts' as "callAttempts",
-           data->>'assignedTo' as "assignedTo",
-           data->>'source' as source,
-           data->>'creatorName' as "creatorName",
-           data->>'createdByName' as "createdByName",
-           data->>'telecaller' as telecaller,
-           data->>'isLeadCreated' as "isLeadCreated",
-           data->>'leadCreated' as "leadCreated",
-           data->>'dialedBy' as "dialedBy",
-           data->>'callerName' as "callerName",
-           data->>'lastDialedBy' as "lastDialedBy",
-           data->>'hotDate' as "hotDate",
-           data->>'loginDate' as "loginDate",
-           data->>'approvalDate' as "approvalDate",
-           data->>'disbursalDate' as "disbursalDate",
-           data->>'leadCategory' as "leadCategory"
-         FROM custom_records
-         ${leadWhereClause}`, leadSqlParams);
-            leadDocs = leadRows.map((r) => ({
-                _id: r._id,
-                id: r._id,
-                createdBy: r.createdBy,
-                updatedBy: r.updatedBy,
-                createdAt: r.createdAt,
-                updatedAt: r.updatedAt,
-                data: {
-                    campaign: r.campaign,
-                    campaignName: r.campaignName,
-                    dialedAt: r.dialedAt,
-                    dialHistory: Array.isArray(r.dialHistory) ? r.dialHistory : [],
-                    dialStatus: r.dialStatus,
-                    status: r.status,
-                    callAttempts: r.callAttempts,
-                    assignedTo: r.assignedTo,
-                    source: r.source,
-                    creatorName: r.creatorName,
-                    createdByName: r.createdByName,
-                    telecaller: r.telecaller,
-                    isLeadCreated: r.isLeadCreated === true || r.isLeadCreated === 'true',
-                    leadCreated: r.leadCreated === true || r.leadCreated === 'true',
-                    dialedBy: r.dialedBy,
-                    callerName: r.callerName,
-                    lastDialedBy: r.lastDialedBy,
-                    hotDate: r.hotDate,
-                    loginDate: r.loginDate,
-                    approvalDate: r.approvalDate,
-                    disbursalDate: r.disbursalDate,
-                    leadCategory: r.leadCategory
+            else if (period === 'monthly' && !isAllMonths && !isAllYears && targetYear > 1990 && targetMonthIndex >= 0) {
+                const d = new Date(Date.UTC(targetYear, targetMonthIndex, 1));
+                d.setUTCDate(d.getUTCDate() - 1);
+                updatedSinceIso = d.toISOString();
+            }
+            else if (period === 'annually' && !isAllYears && targetYear > 1990) {
+                const d = new Date(Date.UTC(targetYear, 0, 1));
+                d.setUTCDate(d.getUTCDate() - 1);
+                updatedSinceIso = d.toISOString();
+            }
+            const campFilterVal = (campaignName && campaignName !== 'ALL') ? String(campaignName).toLowerCase().trim() : null;
+            // Run registered campaigns, campaign assignments, total/uncalled summary counts, and dialed period leads in parallel!
+            const [registeredCampaignNames, assignmentDocs, leadSummaryRows, leadDocs] = await Promise.all([
+                campaignModule
+                    ? cache_1.serverCache.getOrSet(`reports:regcamps:${orgId}`, 60, async () => {
+                        const campRows = await (0, postgres_1.queryPg)(`SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') as name
+                   FROM custom_records
+                   WHERE organization_id = $1 AND module_id = $2`, [orgId, campaignModule._id || campaignModule.id]);
+                        return campRows.map((r) => (r.name || '').trim()).filter(Boolean);
+                    }).then((r) => r.value)
+                    : Promise.resolve([]),
+                assignmentModule
+                    ? (async () => {
+                        const assignModId = assignmentModule._id || assignmentModule.id;
+                        const assignSqlParams = [orgId, assignModId];
+                        let assignWhereClause = `WHERE organization_id = $1 AND module_id = $2`;
+                        if (campFilterVal) {
+                            assignSqlParams.push(campFilterVal);
+                            assignWhereClause += ` AND (LOWER(TRIM(data->>'campaign')) = $3 OR LOWER(TRIM(data->>'campaignName')) = $3)`;
+                        }
+                        const assignRows = await (0, postgres_1.queryPg)(`SELECT id as _id,
+                          data->>'campaign' as campaign,
+                          data->>'campaignName' as "campaignName",
+                          data->>'assignedTo' as "assignedTo",
+                          data->>'telecaller' as telecaller,
+                          created_at as "createdAt"
+                   FROM custom_records
+                   ${assignWhereClause}`, assignSqlParams);
+                        return assignRows.map((r) => ({
+                            _id: r._id,
+                            id: r._id,
+                            createdAt: r.createdAt,
+                            data: {
+                                campaign: r.campaign,
+                                campaignName: r.campaignName,
+                                assignedTo: r.assignedTo,
+                                telecaller: r.telecaller
+                            }
+                        }));
+                    })()
+                    : Promise.resolve([]),
+                // Fast SQL aggregate of total & dialed counts per caller/assignee (cached 60s; avoids fetching 480k uncalled rows!)
+                leadModule
+                    ? cache_1.serverCache.getOrSet(`reports:matrix-totals:${orgId}:${campFilterVal || 'all'}`, 60, async () => {
+                        const leadModId = leadModule._id || leadModule.id;
+                        const sumParams = [orgId, leadModId];
+                        let sumWhere = `WHERE organization_id = $1 AND module_id = $2`;
+                        if (campFilterVal) {
+                            sumParams.push(campFilterVal);
+                            sumWhere += ` AND (LOWER(TRIM(data->>'campaign')) = $3 OR LOWER(TRIM(data->>'campaignName')) = $3)`;
+                        }
+                        return (0, postgres_1.queryPg)(`SELECT
+                       LOWER(TRIM(COALESCE(
+                         NULLIF(data->>'dialedBy', ''),
+                         NULLIF(data->>'callerName', ''),
+                         NULLIF(data->>'lastDialedBy', ''),
+                         NULLIF(data->>'source', ''),
+                         NULLIF(data->>'creatorName', ''),
+                         NULLIF(data->>'createdByName', ''),
+                         NULLIF(created_by, ''),
+                         NULLIF(updated_by, ''),
+                         NULLIF(data->>'telecaller', ''),
+                         NULLIF(data->>'assignedTo', ''),
+                         ''
+                       ))) AS caller_key,
+                       LOWER(TRIM(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) AS assigned_key,
+                       COUNT(*)::int AS total_cnt,
+                       COUNT(CASE WHEN (
+                         ((data->>'dialedAt') IS NOT NULL AND (data->>'dialedAt') <> '') OR
+                         ((CASE WHEN (data->>'callAttempts') ~ '^[0-9]+$' THEN (data->>'callAttempts')::int ELSE 0 END) > 0) OR
+                         (data->>'isLeadCreated') IN ('true', 't', '1') OR
+                         (data->>'leadCreated') IN ('true', 't', '1') OR
+                         LOWER(TRIM(COALESCE(data->>'dialStatus', ''))) NOT IN ('', 'new', 'yet to call', 'yet to dial', 'not called', 'not dialed', 'unassigned', 'null', 'undefined') OR
+                         LOWER(TRIM(COALESCE(data->>'status', ''))) NOT IN ('', 'new', 'yet to call', 'yet to dial', 'not called', 'not dialed', 'unassigned', 'null', 'undefined')
+                       ) THEN 1 END)::int AS dialed_cnt
+                     FROM custom_records
+                     ${sumWhere}
+                     GROUP BY 1, 2`, sumParams);
+                    }, { forceRefresh: isManualRefresh }).then((r) => r.value)
+                    : Promise.resolve([]),
+                // Fetch ONLY dialed / stage-active leads within the period's updated_at window
+                // Matches partial index idx_cr_org_mod_dialed_updated -> reads hundreds of rows in <10ms instead of 500,000 rows!
+                leadModule
+                    ? (async () => {
+                        const leadModId = leadModule._id || leadModule.id;
+                        const leadSqlParams = [orgId, leadModId];
+                        let leadWhereClause = `WHERE organization_id = $1 AND module_id = $2`;
+                        if (campFilterVal) {
+                            leadSqlParams.push(campFilterVal);
+                            leadWhereClause += ` AND (LOWER(TRIM(data->>'campaign')) = $${leadSqlParams.length} OR LOWER(TRIM(data->>'campaignName')) = $${leadSqlParams.length})`;
+                        }
+                        // Restrict to leads that are actually dialed or have stage/conversion dates (matches partial index predicate)
+                        leadWhereClause += ` AND (
+                  ((data->>'dialedAt') IS NOT NULL AND (data->>'dialedAt') <> '')
+                  OR ((data->>'hotDate') IS NOT NULL AND (data->>'hotDate') <> '')
+                  OR ((data->>'loginDate') IS NOT NULL AND (data->>'loginDate') <> '')
+                  OR ((data->>'approvalDate') IS NOT NULL AND (data->>'approvalDate') <> '')
+                  OR ((data->>'disbursalDate') IS NOT NULL AND (data->>'disbursalDate') <> '')
+                  OR lower(trim(COALESCE(data->>'dialStatus', ''))) NOT IN ('', 'new', 'yet to call', 'yet to dial', 'not called', 'not dialed', 'unassigned', 'null', 'undefined')
+                  OR lower(trim(COALESCE(data->>'status', ''))) NOT IN ('', 'new', 'yet to call', 'yet to dial', 'not called', 'not dialed', 'unassigned', 'null', 'undefined')
+                )`;
+                        if (updatedSinceIso) {
+                            leadSqlParams.push(updatedSinceIso);
+                            leadWhereClause += ` AND updated_at >= $${leadSqlParams.length}::timestamptz`;
+                        }
+                        const leadRows = await (0, postgres_1.queryPg)(`SELECT
+                     id as _id,
+                     created_by as "createdBy",
+                     updated_by as "updatedBy",
+                     created_at as "createdAt",
+                     updated_at as "updatedAt",
+                     data->>'campaign' as campaign,
+                     data->>'campaignName' as "campaignName",
+                     data->>'dialedAt' as "dialedAt",
+                     data->'dialHistory' as "dialHistory",
+                     data->>'dialStatus' as "dialStatus",
+                     data->>'status' as status,
+                     data->>'callAttempts' as "callAttempts",
+                     data->>'assignedTo' as "assignedTo",
+                     data->>'source' as source,
+                     data->>'creatorName' as "creatorName",
+                     data->>'createdByName' as "createdByName",
+                     data->>'telecaller' as telecaller,
+                     data->>'isLeadCreated' as "isLeadCreated",
+                     data->>'leadCreated' as "leadCreated",
+                     data->>'dialedBy' as "dialedBy",
+                     data->>'callerName' as "callerName",
+                     data->>'lastDialedBy' as "lastDialedBy",
+                     data->>'hotDate' as "hotDate",
+                     data->>'loginDate' as "loginDate",
+                     data->>'approvalDate' as "approvalDate",
+                     data->>'disbursalDate' as "disbursalDate",
+                     data->>'leadCategory' as "leadCategory"
+                   FROM custom_records
+                   ${leadWhereClause}`, leadSqlParams);
+                        return leadRows.map((r) => ({
+                            _id: r._id,
+                            id: r._id,
+                            createdBy: r.createdBy,
+                            updatedBy: r.updatedBy,
+                            createdAt: r.createdAt,
+                            updatedAt: r.updatedAt,
+                            data: {
+                                campaign: r.campaign,
+                                campaignName: r.campaignName,
+                                dialedAt: r.dialedAt,
+                                dialHistory: Array.isArray(r.dialHistory) ? r.dialHistory : [],
+                                dialStatus: r.dialStatus,
+                                status: r.status,
+                                callAttempts: r.callAttempts,
+                                assignedTo: r.assignedTo,
+                                source: r.source,
+                                creatorName: r.creatorName,
+                                createdByName: r.createdByName,
+                                telecaller: r.telecaller,
+                                isLeadCreated: r.isLeadCreated === true || r.isLeadCreated === 'true',
+                                leadCreated: r.leadCreated === true || r.leadCreated === 'true',
+                                dialedBy: r.dialedBy,
+                                callerName: r.callerName,
+                                lastDialedBy: r.lastDialedBy,
+                                hotDate: r.hotDate,
+                                loginDate: r.loginDate,
+                                approvalDate: r.approvalDate,
+                                disbursalDate: r.disbursalDate,
+                                leadCategory: r.leadCategory
+                            }
+                        }));
+                    })()
+                    : Promise.resolve([])
+            ]);
+            // Filter by selected campaign if specified
+            let filteredAssignments = assignmentDocs;
+            let filteredLeads = leadDocs;
+            if (campFilterVal) {
+                filteredAssignments = assignmentDocs.filter((a) => {
+                    const c = (a.data?.campaign || a.data?.campaignName || '').toString().toLowerCase().trim();
+                    return c === campFilterVal;
+                });
+            }
+            // 2. Build strict canonical user lookup
+            const callerLookup = new Map();
+            const orderedCallersList = [];
+            // Filter users if roleId or userId filter is active
+            let targetUsers = users;
+            if (roleId && roleId !== 'ALL') {
+                targetUsers = targetUsers.filter((u) => String(u.roleId || '') === String(roleId));
+            }
+            if (userId && userId !== 'ALL') {
+                targetUsers = targetUsers.filter((u) => String(u._id || '') === String(userId) || String(u.id || '') === String(userId));
+            }
+            const isFilteredByUserOrRole = (roleId && roleId !== 'ALL') || (userId && userId !== 'ALL');
+            const targetUserNames = new Set();
+            users.forEach((u) => {
+                const full = u.firstName ? `${u.firstName} ${u.lastName || ''}`.trim() : (u.name || u.username || u.email);
+                if (full && !orderedCallersList.includes(full)) {
+                    orderedCallersList.push(full);
                 }
-            }));
-        }
-        // Filter by selected campaign if specified
-        let filteredAssignments = assignmentDocs;
-        let filteredLeads = leadDocs;
-        if (campaignName && campaignName !== 'ALL') {
-            const campLower = String(campaignName).toLowerCase().trim();
-            filteredAssignments = assignmentDocs.filter((a) => {
-                const c = (a.data?.campaign || a.data?.campaignName || '').toString().toLowerCase().trim();
-                return c === campLower;
+                const lowerFull = full.toLowerCase().trim();
+                callerLookup.set(lowerFull, full);
+                if (u._id)
+                    callerLookup.set(String(u._id).toLowerCase().trim(), full);
+                if (u.id)
+                    callerLookup.set(String(u.id).toLowerCase().trim(), full);
+                if (u.email)
+                    callerLookup.set(u.email.toLowerCase().trim(), full);
+                if (u.username)
+                    callerLookup.set(u.username.toLowerCase().trim(), full);
             });
-        }
-        // 2. Fetch Real Users from Organization and build strict canonical lookup
-        const users = await User_1.default.find({ organizationId: orgId })
-            .select('_id firstName lastName name username email roleId')
-            .lean();
-        const callerLookup = new Map();
-        const orderedCallersList = [];
-        // Filter users if roleId or userId filter is active
-        let targetUsers = users;
-        if (roleId && roleId !== 'ALL') {
-            targetUsers = targetUsers.filter((u) => String(u.roleId || '') === String(roleId));
-        }
-        if (userId && userId !== 'ALL') {
-            targetUsers = targetUsers.filter((u) => String(u._id || '') === String(userId) || String(u.id || '') === String(userId));
-        }
-        const isFilteredByUserOrRole = (roleId && roleId !== 'ALL') || (userId && userId !== 'ALL');
-        const targetUserNames = new Set();
-        users.forEach((u) => {
-            const full = u.firstName ? `${u.firstName} ${u.lastName || ''}`.trim() : (u.name || u.username || u.email);
-            if (full && !orderedCallersList.includes(full)) {
-                orderedCallersList.push(full);
-            }
-            const lowerFull = full.toLowerCase().trim();
-            callerLookup.set(lowerFull, full);
-            if (u._id)
-                callerLookup.set(String(u._id).toLowerCase().trim(), full);
-            if (u.id)
-                callerLookup.set(String(u.id).toLowerCase().trim(), full);
-            if (u.email)
-                callerLookup.set(u.email.toLowerCase().trim(), full);
-            if (u.username)
-                callerLookup.set(u.username.toLowerCase().trim(), full);
-        });
-        targetUsers.forEach((u) => {
-            const full = u.firstName ? `${u.firstName} ${u.lastName || ''}`.trim() : (u.name || u.username || u.email);
-            if (full) {
-                targetUserNames.add(full);
-            }
-        });
-        const campaignNameSet = new Set(registeredCampaignNames.map((n) => n.toLowerCase().trim()).filter(Boolean));
-        // Helper: Strictly resolve a lead/assignment to exactly one canonical real user name
-        // Never resolves to campaign names (e.g. KPTCL-DEMO, TEST 90K-29-10) or non-user strings
-        const resolveCallerName = (item, metricType) => {
-            const d = item.data || {};
-            const itemCamp1 = (d.campaign || '').toString().trim().toLowerCase();
-            const itemCamp2 = (d.campaignName || '').toString().trim().toLowerCase();
-            let candidateList = [];
-            if (metricType === 'callsMade' || metricType === 'leadsCalled') {
-                // Person who actually initiated, dialed, or created/updated the lead
-                candidateList = [
-                    d.dialedBy,
-                    d.callerName,
-                    d.lastDialedBy,
-                    d.source,
-                    d.creatorName,
-                    d.createdByName,
-                    item.createdBy,
-                    item.updatedBy,
-                    d.telecaller,
-                    d.assignedTo?.name,
-                    d.assignedTo?.email,
-                    d.assignedTo?._id,
-                    d.assignedTo,
-                    item.assignedTo?.name,
-                    item.assignedTo
-                ];
-            }
-            else if (metricType === 'hotLeads' ||
-                metricType === 'warmLeads' ||
-                metricType === 'logins' ||
-                metricType === 'approved' ||
-                metricType === 'disbursed') {
-                // Person who created, sourced, or dialed the lead (not overridden by reporting manager / ops assignedTo)
-                candidateList = [
-                    d.source,
-                    d.creatorName,
-                    d.createdByName,
-                    d.dialedBy,
-                    d.callerName,
-                    d.lastDialedBy,
-                    item.createdBy,
-                    item.updatedBy,
-                    d.telecaller,
-                    d.assignedTo?.name,
-                    d.assignedTo?.email,
-                    d.assignedTo?._id,
-                    d.assignedTo,
-                    item.assignedTo?.name,
-                    item.assignedTo
-                ];
-            }
-            else {
-                // General resolution
-                candidateList = [
-                    d.assignedTo?.name,
-                    d.assignedTo?.email,
-                    d.assignedTo?._id,
-                    d.assignedTo,
-                    d.telecaller,
-                    item.assignedTo?.name,
-                    item.assignedTo,
-                    d.dialedBy,
-                    d.callerName,
-                    item.updatedBy,
-                    item.createdBy,
-                    d.source,
-                    d.creatorName,
-                    d.createdByName
-                ];
-            }
-            let superAdminFallback = null;
-            for (const cand of candidateList) {
-                if (!cand)
-                    continue;
-                const str = String(cand).trim();
-                const lower = str.toLowerCase();
-                if (!str ||
-                    ['unassigned', 'n/a', 'null', 'excel import', 'system', 'undefined', 'telecaller', 'ink crm', 'direct'].includes(lower) ||
-                    campaignNameSet.has(lower) ||
-                    (itemCamp1 && lower === itemCamp1) ||
-                    (itemCamp2 && lower === itemCamp2)) {
-                    continue;
+            targetUsers.forEach((u) => {
+                const full = u.firstName ? `${u.firstName} ${u.lastName || ''}`.trim() : (u.name || u.username || u.email);
+                if (full) {
+                    targetUserNames.add(full);
                 }
-                let resolved = null;
-                if (callerLookup.has(lower)) {
-                    resolved = callerLookup.get(lower);
+            });
+            const campaignNameSet = new Set(registeredCampaignNames.map((n) => n.toLowerCase().trim()).filter(Boolean));
+            // Helper: Strictly resolve a lead/assignment to exactly one canonical real user name
+            // Never resolves to campaign names (e.g. KPTCL-DEMO, TEST 90K-29-10) or non-user strings
+            const resolveCallerName = (item, metricType) => {
+                const d = item.data || {};
+                const itemCamp1 = (d.campaign || '').toString().trim().toLowerCase();
+                const itemCamp2 = (d.campaignName || '').toString().trim().toLowerCase();
+                let candidateList = [];
+                if (metricType === 'callsMade' || metricType === 'leadsCalled') {
+                    // Person who actually initiated, dialed, or created/updated the lead
+                    candidateList = [
+                        d.dialedBy,
+                        d.callerName,
+                        d.lastDialedBy,
+                        d.source,
+                        d.creatorName,
+                        d.createdByName,
+                        item.createdBy,
+                        item.updatedBy,
+                        d.telecaller,
+                        d.assignedTo?.name,
+                        d.assignedTo?.email,
+                        d.assignedTo?._id,
+                        d.assignedTo,
+                        item.assignedTo?.name,
+                        item.assignedTo
+                    ];
+                }
+                else if (metricType === 'hotLeads' ||
+                    metricType === 'warmLeads' ||
+                    metricType === 'logins' ||
+                    metricType === 'approved' ||
+                    metricType === 'disbursed') {
+                    // Person who created, sourced, or dialed the lead (not overridden by reporting manager / ops assignedTo)
+                    candidateList = [
+                        d.source,
+                        d.creatorName,
+                        d.createdByName,
+                        d.dialedBy,
+                        d.callerName,
+                        d.lastDialedBy,
+                        item.createdBy,
+                        item.updatedBy,
+                        d.telecaller,
+                        d.assignedTo?.name,
+                        d.assignedTo?.email,
+                        d.assignedTo?._id,
+                        d.assignedTo,
+                        item.assignedTo?.name,
+                        item.assignedTo
+                    ];
                 }
                 else {
-                    for (const c of orderedCallersList) {
-                        if (c.toLowerCase() === lower) {
-                            resolved = c;
-                            break;
-                        }
-                    }
+                    // General resolution
+                    candidateList = [
+                        d.assignedTo?.name,
+                        d.assignedTo?.email,
+                        d.assignedTo?._id,
+                        d.assignedTo,
+                        d.telecaller,
+                        item.assignedTo?.name,
+                        item.assignedTo,
+                        d.dialedBy,
+                        d.callerName,
+                        item.updatedBy,
+                        item.createdBy,
+                        d.source,
+                        d.creatorName,
+                        d.createdByName
+                    ];
                 }
-                if (resolved) {
-                    // Prefer actual caller/creator over generic Super Admin CSV-uploader fallback
-                    if (resolved.toLowerCase() === 'super admin') {
-                        if (!superAdminFallback)
-                            superAdminFallback = resolved;
+                let superAdminFallback = null;
+                for (const cand of candidateList) {
+                    if (!cand)
+                        continue;
+                    const str = String(cand).trim();
+                    const lower = str.toLowerCase();
+                    if (!str ||
+                        ['unassigned', 'n/a', 'null', 'excel import', 'system', 'undefined', 'telecaller', 'ink crm', 'direct'].includes(lower) ||
+                        campaignNameSet.has(lower) ||
+                        (itemCamp1 && lower === itemCamp1) ||
+                        (itemCamp2 && lower === itemCamp2)) {
                         continue;
                     }
-                    return resolved;
+                    const resolved = callerLookup.get(lower) || null;
+                    if (resolved) {
+                        // Prefer actual caller/creator over generic Super Admin CSV-uploader fallback
+                        if (resolved.toLowerCase() === 'super admin') {
+                            if (!superAdminFallback)
+                                superAdminFallback = resolved;
+                            continue;
+                        }
+                        return resolved;
+                    }
                 }
-            }
-            return superAdminFallback;
-        };
-        if (isFilteredByUserOrRole) {
-            filteredLeads = filteredLeads.filter(l => {
-                const c1 = resolveCallerName(l, 'callsMade');
-                const c2 = resolveCallerName(l, 'hotLeads');
-                const c3 = resolveCallerName(l, 'logins');
-                return (c1 && targetUserNames.has(c1)) || (c2 && targetUserNames.has(c2)) || (c3 && targetUserNames.has(c3));
-            });
-            filteredAssignments = filteredAssignments.filter(a => {
-                const caller = resolveCallerName(a, 'callsMade');
-                return caller && targetUserNames.has(caller);
-            });
-        }
-        let callerNames = [];
-        if (isFilteredByUserOrRole) {
-            callerNames = Array.from(targetUserNames);
-        }
-        else {
-            callerNames = [...orderedCallersList];
-        }
-        if (callerNames.length === 0) {
-            callerNames = isFilteredByUserOrRole ? ['Selected User'] : ['Super Admin', 'Telecaller'];
-        }
-        // Uncalled status set
-        const UNCALLED_STATUSES = new Set([
-            '',
-            'new',
-            'yet to call',
-            'yet to dial',
-            'not called',
-            'not dialed',
-            'unassigned',
-            'null',
-            'undefined'
-        ]);
-        // Helper: Determine if a lead has ACTUALLY been dialed / called,
-        // or has an active dashboard lead status (e.g. Hot Leads, Warm Leads, Cool Lead, Followup, Login, Document Pending, Status Pending, Approved, Disbursed, Rejected, etc.)
-        const isLeadDialed = (lead) => {
-            const d = lead.data || {};
-            if (d.dialedAt)
-                return true;
-            const callAttempts = Number(d.callAttempts || 0);
-            if (callAttempts > 0)
-                return true;
-            if (d.isLeadCreated || d.leadCreated)
-                return true;
-            // Campaign dial status check
-            const dialSt = (d.dialStatus || '').toString().toLowerCase().trim();
-            if (dialSt && !UNCALLED_STATUSES.has(dialSt))
-                return true;
-            // Dashboard lead status check (Hot, Warm, Cool, Followup, Login, Document Pending, Status Pending, Approved, Disbursed, Rejected, etc.)
-            const st = (d.status || lead.status || '').toString().toLowerCase().trim();
-            if (st && !UNCALLED_STATUSES.has(st))
-                return true;
-            return false;
-        };
-        // Helper: Resolve the real date of an event (in Indian Standard Time UTC+05:30)
-        // NEVER uses followUpDate for calls made (followUpDate is a scheduled future date!)
-        const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-        const toIstDateParts = (rawDate) => {
-            if (!rawDate)
-                return null;
-            const dateObj = new Date(rawDate);
-            const timeMs = dateObj.getTime();
-            if (isNaN(timeMs))
-                return null;
-            // Cap at current time to never project events into future days beyond today (IST)
-            const currentMs = Date.now();
-            const validTimeMs = timeMs > currentMs ? currentMs : timeMs;
-            const istDate = new Date(validTimeMs + IST_OFFSET_MS);
-            const y = istDate.getUTCFullYear();
-            const m = String(istDate.getUTCMonth() + 1).padStart(2, '0');
-            const dayNumStr = String(istDate.getUTCDate()).padStart(2, '0');
-            return {
-                year: y,
-                month: istDate.getUTCMonth(), // 0 to 11
-                day: istDate.getUTCDate(), // 1 to 31
-                hour: istDate.getUTCHours(), // 0 to 23
-                dateStr: `${y}-${m}-${dayNumStr}`,
-                timeMs: validTimeMs
+                return superAdminFallback;
             };
-        };
-        const getEventDateParts = (lead, metricType) => {
-            const d = lead.data || {};
-            let rawDate = null;
-            if (metricType === 'callsMade' || metricType === 'leadsCalled') {
-                rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.updatedAt || lead.createdAt) : null);
+            if (isFilteredByUserOrRole) {
+                filteredLeads = filteredLeads.filter(l => {
+                    const c1 = resolveCallerName(l, 'callsMade');
+                    const c2 = resolveCallerName(l, 'hotLeads');
+                    const c3 = resolveCallerName(l, 'logins');
+                    return (c1 && targetUserNames.has(c1)) || (c2 && targetUserNames.has(c2)) || (c3 && targetUserNames.has(c3));
+                });
+                filteredAssignments = filteredAssignments.filter(a => {
+                    const caller = resolveCallerName(a, 'callsMade');
+                    return caller && targetUserNames.has(caller);
+                });
             }
-            else if (metricType === 'hotLeads') {
-                rawDate = d.hotDate || lead.updatedAt || lead.createdAt;
-            }
-            else if (metricType === 'logins') {
-                rawDate = d.loginDate || lead.updatedAt || lead.createdAt;
-            }
-            else if (metricType === 'approved') {
-                rawDate = d.approvalDate || lead.updatedAt || lead.createdAt;
-            }
-            else if (metricType === 'disbursed') {
-                rawDate = d.disbursalDate || lead.updatedAt || lead.createdAt;
+            let callerNames = [];
+            if (isFilteredByUserOrRole) {
+                callerNames = Array.from(targetUserNames);
             }
             else {
-                rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.updatedAt || lead.createdAt) : null);
+                callerNames = [...orderedCallersList];
             }
-            return toIstDateParts(rawDate);
-        };
-        // For callsMade / leadsCalled, return one date-part per distinct day (IST) the lead was dialed or converted,
-        // so follow-ups worked today from Today's Followups / Edit Lead also count in Calls Made today.
-        const getEventDatePartsList = (lead, metricType) => {
-            if (metricType !== 'callsMade' && metricType !== 'leadsCalled') {
-                const single = getEventDateParts(lead, metricType);
-                return single ? [single] : [];
+            if (callerNames.length === 0) {
+                callerNames = isFilteredByUserOrRole ? ['Selected User'] : ['Super Admin', 'Telecaller'];
             }
-            if (!isLeadDialed(lead))
-                return [];
-            const d = lead.data || {};
-            const rawCandidates = [];
-            if (Array.isArray(d.dialHistory) && d.dialHistory.length > 0) {
-                rawCandidates.push(...d.dialHistory);
-            }
-            if (d.dialedAt)
-                rawCandidates.push(d.dialedAt);
-            if (d.hotDate)
-                rawCandidates.push(d.hotDate);
-            if (d.loginDate)
-                rawCandidates.push(d.loginDate);
-            if (d.approvalDate)
-                rawCandidates.push(d.approvalDate);
-            if (d.disbursalDate)
-                rawCandidates.push(d.disbursalDate);
-            const stLower = (d.status || lead.status || '').toString().toLowerCase().trim();
-            const isStageConversion = stLower.includes('hot') ||
-                stLower === 'given login' ||
-                (stLower.includes('approv') && !stLower.includes('pending')) ||
-                stLower.includes('disbus') ||
-                stLower.includes('disburs') ||
-                stLower.includes('closed won');
-            // For legacy stage conversions or leads dialed on creation before dialHistory was tracked, include createdAt/updatedAt
-            if (!Array.isArray(d.dialHistory) || d.dialHistory.length === 0) {
-                if ((isStageConversion && !d.hotDate && !d.loginDate && !d.approvalDate && !d.disbursalDate) ||
-                    !d.dialedAt) {
-                    if (lead.updatedAt)
-                        rawCandidates.push(lead.updatedAt);
-                    if (lead.createdAt)
-                        rawCandidates.push(lead.createdAt);
-                }
-                else if (lead.createdAt) {
-                    // Preserve original creation day if lead was created & dialed earlier and updated on a later day
-                    rawCandidates.push(lead.createdAt);
-                }
-            }
-            const byDate = new Map();
-            for (const raw of rawCandidates) {
-                const parts = toIstDateParts(raw);
-                if (!parts)
-                    continue;
-                const existing = byDate.get(parts.dateStr);
-                if (!existing || parts.timeMs >= existing.timeMs) {
-                    byDate.set(parts.dateStr, parts);
-                }
-            }
-            return Array.from(byDate.values());
-        };
-        // Helper to check if lead matches a metric (preserves historical hotLeads & logins even after advancing stages)
-        const isLeadMetricMatch = (l, m) => {
-            const d = l.data || {};
-            const st = (d.status || l.status || '').toString().toLowerCase().replace(/\s+/g, ' ').trim();
-            const cat = (d.leadCategory || '').toString().toLowerCase().replace(/\s+/g, ' ').trim();
-            if (m === 'callsMade')
-                return isLeadDialed(l);
-            if (m === 'leadsCalled')
-                return isLeadDialed(l);
-            if (m === 'hotLeads')
-                return st.includes('hot') || cat.includes('hot') || Boolean(d.hotDate);
-            if (m === 'logins')
-                return st === 'given login' || st === 'login' || st.includes('given login') || Boolean(d.loginDate);
-            if (m === 'approved')
-                return (st.includes('approv') && !st.includes('pending')) || st.includes('approved but not disbuse') || st === 'approved' || Boolean(d.approvalDate);
-            if (m === 'disbursed')
-                return st.includes('disbus') || st.includes('disburs') || st.includes('closed won') || Boolean(d.disbursalDate);
-            if (m === 'yetToCall')
-                return !isLeadDialed(l);
-            return true; // assigned, all
-        };
-        // 4. Generate Columns based on Period
-        const HOURLY_COLUMNS = [
-            '09:00 AM',
-            '10:00 AM',
-            '11:00 AM',
-            '12:00 PM',
-            '01:00 PM',
-            '02:00 PM',
-            '03:00 PM',
-            '04:00 PM',
-            '05:00 PM',
-            '06:00 PM',
-            '07:00 PM',
-            '08:00 PM'
-        ];
-        // Build day range list if multiple days
-        const rangeDays = [];
-        if (!isSingleDay) {
-            const cur = new Date(startRangeStr + 'T00:00:00Z');
-            const end = new Date(endRangeStr + 'T00:00:00Z');
-            while (cur <= end && rangeDays.length < 90) {
-                const y = cur.getUTCFullYear();
-                const m = String(cur.getUTCMonth() + 1).padStart(2, '0');
-                const d = String(cur.getUTCDate()).padStart(2, '0');
-                const dStr = `${y}-${m}-${d}`;
-                const label = cur.toLocaleDateString('en-GB', { timeZone: 'UTC', day: '2-digit', month: 'short' });
-                rangeDays.push({ dateStr: dStr, label });
-                cur.setUTCDate(cur.getUTCDate() + 1);
-            }
-        }
-        let columns = [];
-        if (period === 'daily') {
-            columns = isSingleDay ? HOURLY_COLUMNS : rangeDays.map(d => d.label);
-        }
-        else if (period === 'monthly') {
-            const daysInMonth = (isAllMonths || isAllYears) ? 31 : new Date(targetYear, targetMonthIndex + 1, 0).getDate();
-            columns = Array.from({ length: daysInMonth }, (_, i) => `Day ${String(i + 1).padStart(2, '0')}`);
-        }
-        else {
-            columns = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-        }
-        // 5 & 6. Helper to build caller matrix for any metric using consistent caller bucketing
-        const buildMatrixForMetric = (metricKey, targetAchievementOverride) => {
-            const callerLeadsMap = new Map();
-            const callerAssignsMap = new Map();
-            callerNames.forEach(c => {
-                callerLeadsMap.set(c, []);
-                callerAssignsMap.set(c, []);
-            });
-            filteredLeads.forEach(l => {
-                const caller = resolveCallerName(l, metricKey);
-                if (caller && callerLeadsMap.has(caller)) {
-                    callerLeadsMap.get(caller).push(l);
-                }
-            });
-            filteredAssignments.forEach(a => {
-                const caller = resolveCallerName(a, metricKey);
-                if (caller && callerAssignsMap.has(caller)) {
-                    callerAssignsMap.get(caller).push(a);
-                }
-            });
-            const rows = callerNames.map(callerName => {
-                const userLeads = callerLeadsMap.get(callerName) || [];
-                const userAssigns = callerAssignsMap.get(callerName) || [];
-                const userDialed = userLeads.filter(isLeadDialed);
-                const relevantLeads = userLeads.filter(l => isLeadMetricMatch(l, metricKey));
-                // Bucket relevant leads by interval
-                const leadsByHour = {};
-                const leadsByRangeDay = {};
-                const leadsByDay = {};
-                const leadsByMonth = {};
-                HOURLY_COLUMNS.forEach(col => { leadsByHour[col] = []; });
-                rangeDays.forEach(d => { leadsByRangeDay[d.label] = []; });
-                relevantLeads.forEach(l => {
-                    const partsList = getEventDatePartsList(l, metricKey);
-                    partsList.forEach(parts => {
-                        if (isSingleDay) {
-                            if (parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay) {
-                                let colName = '09:00 AM';
-                                if (parts.hour <= 9)
-                                    colName = '09:00 AM';
-                                else if (parts.hour === 10)
-                                    colName = '10:00 AM';
-                                else if (parts.hour === 11)
-                                    colName = '11:00 AM';
-                                else if (parts.hour === 12)
-                                    colName = '12:00 PM';
-                                else if (parts.hour === 13)
-                                    colName = '01:00 PM';
-                                else if (parts.hour === 14)
-                                    colName = '02:00 PM';
-                                else if (parts.hour === 15)
-                                    colName = '03:00 PM';
-                                else if (parts.hour === 16)
-                                    colName = '04:00 PM';
-                                else if (parts.hour === 17)
-                                    colName = '05:00 PM';
-                                else if (parts.hour === 18)
-                                    colName = '06:00 PM';
-                                else if (parts.hour === 19)
-                                    colName = '07:00 PM';
-                                else
-                                    colName = '08:00 PM';
-                                leadsByHour[colName].push(l);
-                            }
-                        }
-                        else {
-                            if (parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr) {
-                                const matchedDay = rangeDays.find(rd => rd.dateStr === parts.dateStr);
-                                if (matchedDay && leadsByRangeDay[matchedDay.label]) {
-                                    leadsByRangeDay[matchedDay.label].push(l);
-                                }
-                            }
-                        }
-                        const monthMatch = isAllMonths || parts.month === targetMonthIndex;
-                        const yearMatch = isAllYears || parts.year === targetYear;
-                        if (monthMatch && yearMatch) {
-                            if (!leadsByDay[parts.day])
-                                leadsByDay[parts.day] = [];
-                            leadsByDay[parts.day].push(l);
-                        }
-                        if (yearMatch) {
-                            if (!leadsByMonth[parts.month])
-                                leadsByMonth[parts.month] = [];
-                            leadsByMonth[parts.month].push(l);
-                        }
-                    });
-                });
-                const rowData = {};
-                let rowTotal = 0;
-                const periodUserLeads = userLeads.filter(l => isLeadInPeriod(l, 'callsMade') || !isLeadDialed(l));
-                const periodUserDialed = userDialed.filter(l => isLeadInPeriod(l, 'callsMade'));
-                const userPeriodTargetPct = periodUserLeads.length > 0
-                    ? Math.min(100, Math.round((periodUserDialed.length / periodUserLeads.length) * 100))
-                    : 0;
-                columns.forEach((col, cIdx) => {
-                    let val = 0;
-                    let intervalLeads = [];
-                    if (period === 'daily') {
-                        intervalLeads = isSingleDay ? (leadsByHour[col] || []) : (leadsByRangeDay[col] || []);
-                    }
-                    else if (period === 'monthly') {
-                        intervalLeads = leadsByDay[cIdx + 1] || [];
-                    }
-                    else {
-                        intervalLeads = leadsByMonth[cIdx] || [];
-                    }
-                    if (metricKey === 'targetAchievement' || metricKey === 'progressPct') {
-                        const intervalDialed = intervalLeads.filter(isLeadDialed).length;
-                        val = intervalLeads.length > 0 ? Math.min(100, Math.round((intervalDialed / Math.max(1, periodUserLeads.length)) * 100)) : 0;
-                    }
-                    else if (metricKey === 'yetToCall') {
-                        val = intervalLeads.filter(l => !isLeadDialed(l)).length;
-                    }
-                    else if (metricKey === 'campaignsAssigned') {
-                        val = userAssigns.length > 0 ? 1 : 0;
-                    }
-                    else {
-                        val = intervalLeads.length;
-                    }
-                    rowData[col] = val;
-                    if (metricKey !== 'targetAchievement' && metricKey !== 'progressPct') {
-                        rowTotal += val;
-                    }
-                });
-                if (metricKey === 'targetAchievement' || metricKey === 'progressPct') {
-                    rowTotal = userPeriodTargetPct;
-                }
+            // Uncalled status set
+            const UNCALLED_STATUSES = new Set([
+                '',
+                'new',
+                'yet to call',
+                'yet to dial',
+                'not called',
+                'not dialed',
+                'unassigned',
+                'null',
+                'undefined'
+            ]);
+            // Helper: Determine if a lead has ACTUALLY been dialed / called,
+            // or has an active dashboard lead status (e.g. Hot Leads, Warm Leads, Cool Lead, Followup, Login, Document Pending, Status Pending, Approved, Disbursed, Rejected, etc.)
+            const isLeadDialed = (lead) => {
+                const d = lead.data || {};
+                if (d.dialedAt)
+                    return true;
+                const callAttempts = Number(d.callAttempts || 0);
+                if (callAttempts > 0)
+                    return true;
+                if (d.isLeadCreated || d.leadCreated)
+                    return true;
+                // Campaign dial status check
+                const dialSt = (d.dialStatus || '').toString().toLowerCase().trim();
+                if (dialSt && !UNCALLED_STATUSES.has(dialSt))
+                    return true;
+                // Dashboard lead status check (Hot, Warm, Cool, Followup, Login, Document Pending, Status Pending, Approved, Disbursed, Rejected, etc.)
+                const st = (d.status || lead.status || '').toString().toLowerCase().trim();
+                if (st && !UNCALLED_STATUSES.has(st))
+                    return true;
+                return false;
+            };
+            // Helper: Resolve the real date of an event (in Indian Standard Time UTC+05:30)
+            // NEVER uses followUpDate for calls made (followUpDate is a scheduled future date!)
+            const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+            const toIstDateParts = (rawDate) => {
+                if (!rawDate)
+                    return null;
+                const dateObj = new Date(rawDate);
+                const timeMs = dateObj.getTime();
+                if (isNaN(timeMs))
+                    return null;
+                // Cap at current time to never project events into future days beyond today (IST)
+                const currentMs = Date.now();
+                const validTimeMs = timeMs > currentMs ? currentMs : timeMs;
+                const istDate = new Date(validTimeMs + IST_OFFSET_MS);
+                const y = istDate.getUTCFullYear();
+                const m = String(istDate.getUTCMonth() + 1).padStart(2, '0');
+                const dayNumStr = String(istDate.getUTCDate()).padStart(2, '0');
                 return {
-                    callerName,
-                    data: rowData,
-                    total: rowTotal
+                    year: y,
+                    month: istDate.getUTCMonth(), // 0 to 11
+                    day: istDate.getUTCDate(), // 1 to 31
+                    hour: istDate.getUTCHours(), // 0 to 23
+                    dateStr: `${y}-${m}-${dayNumStr}`,
+                    timeMs: validTimeMs
                 };
-            });
-            const totals = {};
-            let grandTotal = 0;
-            columns.forEach(col => {
-                const sum = rows.reduce((acc, r) => acc + (r.data[col] || 0), 0);
-                if (metricKey === 'targetAchievement' || metricKey === 'progressPct') {
-                    totals[col] = rows.length > 0 ? Math.round(sum / rows.length) : 0;
+            };
+            const getEventDateParts = (lead, metricType) => {
+                const d = lead.data || {};
+                let rawDate = null;
+                if (metricType === 'callsMade' || metricType === 'leadsCalled') {
+                    rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.updatedAt || lead.createdAt) : null);
+                }
+                else if (metricType === 'hotLeads') {
+                    rawDate = d.hotDate || lead.updatedAt || lead.createdAt;
+                }
+                else if (metricType === 'logins') {
+                    rawDate = d.loginDate || lead.updatedAt || lead.createdAt;
+                }
+                else if (metricType === 'approved') {
+                    rawDate = d.approvalDate || lead.updatedAt || lead.createdAt;
+                }
+                else if (metricType === 'disbursed') {
+                    rawDate = d.disbursalDate || lead.updatedAt || lead.createdAt;
                 }
                 else {
-                    totals[col] = sum;
-                    grandTotal += sum;
+                    rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.updatedAt || lead.createdAt) : null);
+                }
+                return toIstDateParts(rawDate);
+            };
+            // For callsMade / leadsCalled, return one date-part per distinct day (IST) the lead was dialed or converted,
+            // so follow-ups worked today from Today's Followups / Edit Lead also count in Calls Made today.
+            const getEventDatePartsList = (lead, metricType) => {
+                if (metricType !== 'callsMade' && metricType !== 'leadsCalled') {
+                    const single = getEventDateParts(lead, metricType);
+                    return single ? [single] : [];
+                }
+                if (!isLeadDialed(lead))
+                    return [];
+                const d = lead.data || {};
+                const rawCandidates = [];
+                if (Array.isArray(d.dialHistory) && d.dialHistory.length > 0) {
+                    rawCandidates.push(...d.dialHistory);
+                }
+                if (d.dialedAt)
+                    rawCandidates.push(d.dialedAt);
+                if (d.hotDate)
+                    rawCandidates.push(d.hotDate);
+                if (d.loginDate)
+                    rawCandidates.push(d.loginDate);
+                if (d.approvalDate)
+                    rawCandidates.push(d.approvalDate);
+                if (d.disbursalDate)
+                    rawCandidates.push(d.disbursalDate);
+                const stLower = (d.status || lead.status || '').toString().toLowerCase().trim();
+                const isStageConversion = stLower.includes('hot') ||
+                    stLower === 'given login' ||
+                    (stLower.includes('approv') && !stLower.includes('pending')) ||
+                    stLower.includes('disbus') ||
+                    stLower.includes('disburs') ||
+                    stLower.includes('closed won');
+                // For legacy stage conversions or leads dialed on creation before dialHistory was tracked, include createdAt/updatedAt
+                if (!Array.isArray(d.dialHistory) || d.dialHistory.length === 0) {
+                    if ((isStageConversion && !d.hotDate && !d.loginDate && !d.approvalDate && !d.disbursalDate) ||
+                        !d.dialedAt) {
+                        if (lead.updatedAt)
+                            rawCandidates.push(lead.updatedAt);
+                        if (lead.createdAt)
+                            rawCandidates.push(lead.createdAt);
+                    }
+                    else if (lead.createdAt) {
+                        // Preserve original creation day if lead was created & dialed earlier and updated on a later day
+                        rawCandidates.push(lead.createdAt);
+                    }
+                }
+                const byDate = new Map();
+                for (const raw of rawCandidates) {
+                    const parts = toIstDateParts(raw);
+                    if (!parts)
+                        continue;
+                    const existing = byDate.get(parts.dateStr);
+                    if (!existing || parts.timeMs >= existing.timeMs) {
+                        byDate.set(parts.dateStr, parts);
+                    }
+                }
+                return Array.from(byDate.values());
+            };
+            // Helper to check if lead matches a metric (preserves historical hotLeads & logins even after advancing stages)
+            const isLeadMetricMatch = (l, m) => {
+                const d = l.data || {};
+                const st = (d.status || l.status || '').toString().toLowerCase().replace(/\s+/g, ' ').trim();
+                const cat = (d.leadCategory || '').toString().toLowerCase().replace(/\s+/g, ' ').trim();
+                if (m === 'callsMade')
+                    return isLeadDialed(l);
+                if (m === 'leadsCalled')
+                    return isLeadDialed(l);
+                if (m === 'hotLeads')
+                    return st.includes('hot') || cat.includes('hot') || Boolean(d.hotDate);
+                if (m === 'logins')
+                    return st === 'given login' || st === 'login' || st.includes('given login') || Boolean(d.loginDate);
+                if (m === 'approved')
+                    return (st.includes('approv') && !st.includes('pending')) || st.includes('approved but not disbuse') || st === 'approved' || Boolean(d.approvalDate);
+                if (m === 'disbursed')
+                    return st.includes('disbus') || st.includes('disburs') || st.includes('closed won') || Boolean(d.disbursalDate);
+                if (m === 'yetToCall')
+                    return !isLeadDialed(l);
+                return true; // assigned, all
+            };
+            // 4. Generate Columns based on Period
+            const HOURLY_COLUMNS = [
+                '09:00 AM',
+                '10:00 AM',
+                '11:00 AM',
+                '12:00 PM',
+                '01:00 PM',
+                '02:00 PM',
+                '03:00 PM',
+                '04:00 PM',
+                '05:00 PM',
+                '06:00 PM',
+                '07:00 PM',
+                '08:00 PM'
+            ];
+            // Build day range list if multiple days
+            const rangeDays = [];
+            if (!isSingleDay) {
+                const cur = new Date(startRangeStr + 'T00:00:00Z');
+                const end = new Date(endRangeStr + 'T00:00:00Z');
+                while (cur <= end && rangeDays.length < 90) {
+                    const y = cur.getUTCFullYear();
+                    const m = String(cur.getUTCMonth() + 1).padStart(2, '0');
+                    const d = String(cur.getUTCDate()).padStart(2, '0');
+                    const dStr = `${y}-${m}-${d}`;
+                    const label = cur.toLocaleDateString('en-GB', { timeZone: 'UTC', day: '2-digit', month: 'short' });
+                    rangeDays.push({ dateStr: dStr, label });
+                    cur.setUTCDate(cur.getUTCDate() + 1);
+                }
+            }
+            let columns = [];
+            if (period === 'daily') {
+                columns = isSingleDay ? HOURLY_COLUMNS : rangeDays.map(d => d.label);
+            }
+            else if (period === 'monthly') {
+                const daysInMonth = (isAllMonths || isAllYears) ? 31 : new Date(targetYear, targetMonthIndex + 1, 0).getDate();
+                columns = Array.from({ length: daysInMonth }, (_, i) => `Day ${String(i + 1).padStart(2, '0')}`);
+            }
+            else {
+                columns = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+            }
+            // Compute total & per-caller uncalled lead counts directly from SQL summary rows (zero full-table row loading)
+            let summaryTotalLeads = 0;
+            const perCallerUncalledMap = new Map();
+            (leadSummaryRows || []).forEach((row) => {
+                const tot = Number(row.total_cnt || 0);
+                const dia = Number(row.dialed_cnt || 0);
+                const uncalled = Math.max(0, tot - dia);
+                const resolvedCaller = (row.caller_key && callerLookup.get(String(row.caller_key).trim().toLowerCase())) ||
+                    (row.assigned_key && callerLookup.get(String(row.assigned_key).trim().toLowerCase())) ||
+                    null;
+                if (isFilteredByUserOrRole) {
+                    if (!resolvedCaller || !targetUserNames.has(resolvedCaller))
+                        return;
+                }
+                summaryTotalLeads += tot;
+                if (resolvedCaller && uncalled > 0) {
+                    perCallerUncalledMap.set(resolvedCaller, (perCallerUncalledMap.get(resolvedCaller) || 0) + uncalled);
                 }
             });
-            if ((metricKey === 'targetAchievement' || metricKey === 'progressPct') && targetAchievementOverride !== undefined) {
-                grandTotal = targetAchievementOverride;
-            }
-            return { columns, rows, totals, grandTotal };
-        };
-        // 8. Compute KPI Hero Summary cards strictly scoped to the active period
-        const isLeadInPeriod = (l, mKey) => {
-            const partsList = getEventDatePartsList(l, mKey);
-            return partsList.some((parts) => {
-                if (period === 'daily') {
-                    if (isSingleDay) {
-                        return parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay;
+            // Build O(1) rangeDay lookup map
+            const rangeDayLabelByDate = new Map();
+            rangeDays.forEach((rd) => rangeDayLabelByDate.set(rd.dateStr, rd.label));
+            // 5 & 6. Helper to build caller matrix for any metric using consistent caller bucketing
+            const buildMatrixForMetric = (metricKey, targetAchievementOverride) => {
+                const callerLeadsMap = new Map();
+                const callerAssignsMap = new Map();
+                callerNames.forEach(c => {
+                    callerLeadsMap.set(c, []);
+                    callerAssignsMap.set(c, []);
+                });
+                filteredLeads.forEach(l => {
+                    const caller = resolveCallerName(l, metricKey);
+                    if (caller && callerLeadsMap.has(caller)) {
+                        callerLeadsMap.get(caller).push(l);
+                    }
+                });
+                filteredAssignments.forEach(a => {
+                    const caller = resolveCallerName(a, metricKey);
+                    if (caller && callerAssignsMap.has(caller)) {
+                        callerAssignsMap.get(caller).push(a);
+                    }
+                });
+                const rows = callerNames.map(callerName => {
+                    const userLeads = callerLeadsMap.get(callerName) || [];
+                    const userAssigns = callerAssignsMap.get(callerName) || [];
+                    const userDialed = userLeads.filter(isLeadDialed);
+                    const relevantLeads = userLeads.filter(l => isLeadMetricMatch(l, metricKey));
+                    // Bucket relevant leads by interval
+                    const leadsByHour = {};
+                    const leadsByRangeDay = {};
+                    const leadsByDay = {};
+                    const leadsByMonth = {};
+                    HOURLY_COLUMNS.forEach(col => { leadsByHour[col] = []; });
+                    rangeDays.forEach(d => { leadsByRangeDay[d.label] = []; });
+                    relevantLeads.forEach(l => {
+                        const partsList = getEventDatePartsList(l, metricKey);
+                        partsList.forEach(parts => {
+                            if (isSingleDay) {
+                                if (parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay) {
+                                    let colName = '09:00 AM';
+                                    if (parts.hour <= 9)
+                                        colName = '09:00 AM';
+                                    else if (parts.hour === 10)
+                                        colName = '10:00 AM';
+                                    else if (parts.hour === 11)
+                                        colName = '11:00 AM';
+                                    else if (parts.hour === 12)
+                                        colName = '12:00 PM';
+                                    else if (parts.hour === 13)
+                                        colName = '01:00 PM';
+                                    else if (parts.hour === 14)
+                                        colName = '02:00 PM';
+                                    else if (parts.hour === 15)
+                                        colName = '03:00 PM';
+                                    else if (parts.hour === 16)
+                                        colName = '04:00 PM';
+                                    else if (parts.hour === 17)
+                                        colName = '05:00 PM';
+                                    else if (parts.hour === 18)
+                                        colName = '06:00 PM';
+                                    else if (parts.hour === 19)
+                                        colName = '07:00 PM';
+                                    else
+                                        colName = '08:00 PM';
+                                    leadsByHour[colName].push(l);
+                                }
+                            }
+                            else {
+                                if (parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr) {
+                                    const matchedLabel = rangeDayLabelByDate.get(parts.dateStr);
+                                    if (matchedLabel && leadsByRangeDay[matchedLabel]) {
+                                        leadsByRangeDay[matchedLabel].push(l);
+                                    }
+                                }
+                            }
+                            const monthMatch = isAllMonths || parts.month === targetMonthIndex;
+                            const yearMatch = isAllYears || parts.year === targetYear;
+                            if (monthMatch && yearMatch) {
+                                if (!leadsByDay[parts.day])
+                                    leadsByDay[parts.day] = [];
+                                leadsByDay[parts.day].push(l);
+                            }
+                            if (yearMatch) {
+                                if (!leadsByMonth[parts.month])
+                                    leadsByMonth[parts.month] = [];
+                                leadsByMonth[parts.month].push(l);
+                            }
+                        });
+                    });
+                    const rowData = {};
+                    let rowTotal = 0;
+                    const callerUncalledCount = perCallerUncalledMap.get(callerName) || 0;
+                    const periodUserDialed = userDialed.filter(l => isLeadInPeriod(l, 'callsMade'));
+                    const periodUserLeadsCount = periodUserDialed.length + callerUncalledCount;
+                    const userPeriodTargetPct = periodUserLeadsCount > 0
+                        ? Math.min(100, Math.round((periodUserDialed.length / periodUserLeadsCount) * 100))
+                        : 0;
+                    columns.forEach((col, cIdx) => {
+                        let val = 0;
+                        let intervalLeads = [];
+                        if (period === 'daily') {
+                            intervalLeads = isSingleDay ? (leadsByHour[col] || []) : (leadsByRangeDay[col] || []);
+                        }
+                        else if (period === 'monthly') {
+                            intervalLeads = leadsByDay[cIdx + 1] || [];
+                        }
+                        else {
+                            intervalLeads = leadsByMonth[cIdx] || [];
+                        }
+                        if (metricKey === 'targetAchievement' || metricKey === 'progressPct') {
+                            const intervalDialed = intervalLeads.filter(isLeadDialed).length;
+                            val = intervalLeads.length > 0 ? Math.min(100, Math.round((intervalDialed / Math.max(1, periodUserLeadsCount)) * 100)) : 0;
+                        }
+                        else if (metricKey === 'yetToCall') {
+                            val = cIdx === 0 ? callerUncalledCount : 0;
+                        }
+                        else if (metricKey === 'campaignsAssigned') {
+                            val = userAssigns.length > 0 ? 1 : 0;
+                        }
+                        else {
+                            val = intervalLeads.length;
+                        }
+                        rowData[col] = val;
+                        if (metricKey !== 'targetAchievement' && metricKey !== 'progressPct') {
+                            rowTotal += val;
+                        }
+                    });
+                    if (metricKey === 'targetAchievement' || metricKey === 'progressPct') {
+                        rowTotal = userPeriodTargetPct;
+                    }
+                    return {
+                        callerName,
+                        data: rowData,
+                        total: rowTotal
+                    };
+                });
+                const totals = {};
+                let grandTotal = 0;
+                columns.forEach(col => {
+                    const sum = rows.reduce((acc, r) => acc + (r.data[col] || 0), 0);
+                    if (metricKey === 'targetAchievement' || metricKey === 'progressPct') {
+                        totals[col] = rows.length > 0 ? Math.round(sum / rows.length) : 0;
                     }
                     else {
-                        return parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr;
+                        totals[col] = sum;
+                        grandTotal += sum;
                     }
+                });
+                if ((metricKey === 'targetAchievement' || metricKey === 'progressPct') && targetAchievementOverride !== undefined) {
+                    grandTotal = targetAchievementOverride;
                 }
-                const monthMatch = isAllMonths || parts.month === targetMonthIndex;
-                const yearMatch = isAllYears || parts.year === targetYear;
-                if (period === 'monthly')
-                    return monthMatch && yearMatch;
-                if (period === 'annually')
-                    return yearMatch;
-                return true;
-            });
-        };
-        const periodDialedLeads = filteredLeads.filter(l => isLeadDialed(l) && isLeadInPeriod(l, 'callsMade'));
-        const rawPeriodHotLeads = filteredLeads.filter(l => isLeadMetricMatch(l, 'hotLeads') && isLeadInPeriod(l, 'hotLeads')).length;
-        const rawPeriodLogins = filteredLeads.filter(l => isLeadMetricMatch(l, 'logins') && isLeadInPeriod(l, 'logins')).length;
-        const rawPeriodApproved = filteredLeads.filter(l => isLeadMetricMatch(l, 'approved') && isLeadInPeriod(l, 'approved')).length;
-        const rawPeriodDisbursed = filteredLeads.filter(l => isLeadMetricMatch(l, 'disbursed') && isLeadInPeriod(l, 'disbursed')).length;
-        const totalLeadsAssignedCount = Math.max(filteredAssignments.length, filteredLeads.length);
-        const campaignsAssignedCount = campaignName !== 'ALL'
-            ? 1
-            : (registeredCampaignNames.length > 0 ? registeredCampaignNames.length : 1);
-        const baseMetricKeys = ['callsMade', 'hotLeads', 'logins', 'approved', 'disbursed'];
-        const requestedMetric = String(metric);
-        if (!baseMetricKeys.includes(requestedMetric) && requestedMetric !== 'targetAchievement' && requestedMetric !== 'progressPct') {
-            baseMetricKeys.push(requestedMetric);
-        }
-        const matrices = {};
-        for (const mKey of baseMetricKeys) {
-            matrices[mKey] = buildMatrixForMetric(mKey);
-        }
-        // Align every KPI summary card and funnel total banner with the true period count (never undercounting unattributed leads)
-        const periodCallsMade = Math.max(matrices['callsMade']?.grandTotal ?? 0, periodDialedLeads.length);
-        const periodHotLeads = Math.max(matrices['hotLeads']?.grandTotal ?? 0, rawPeriodHotLeads);
-        const periodLogins = Math.max(matrices['logins']?.grandTotal ?? 0, rawPeriodLogins);
-        const periodApproved = Math.max(matrices['approved']?.grandTotal ?? 0, rawPeriodApproved);
-        const periodDisbursed = Math.max(matrices['disbursed']?.grandTotal ?? 0, rawPeriodDisbursed);
-        const targetBenchmark = Math.max(1, Math.ceil(totalLeadsAssignedCount * 0.15));
-        const targetAchievementValue = periodDisbursed > 0
-            ? Math.min(100, Math.round((periodDisbursed / targetBenchmark) * 100))
-            : (totalLeadsAssignedCount > 0 ? Math.min(100, Math.round((periodCallsMade / totalLeadsAssignedCount) * 100)) : 0);
-        matrices['targetAchievement'] = buildMatrixForMetric('targetAchievement', targetAchievementValue);
-        if (requestedMetric === 'progressPct') {
+                return { columns, rows, totals, grandTotal };
+            };
+            // 8. Compute KPI Hero Summary cards strictly scoped to the active period
+            const isLeadInPeriod = (l, mKey) => {
+                const partsList = getEventDatePartsList(l, mKey);
+                return partsList.some((parts) => {
+                    if (period === 'daily') {
+                        if (isSingleDay) {
+                            return parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay;
+                        }
+                        else {
+                            return parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr;
+                        }
+                    }
+                    const monthMatch = isAllMonths || parts.month === targetMonthIndex;
+                    const yearMatch = isAllYears || parts.year === targetYear;
+                    if (period === 'monthly')
+                        return monthMatch && yearMatch;
+                    if (period === 'annually')
+                        return yearMatch;
+                    return true;
+                });
+            };
+            const periodDialedLeads = filteredLeads.filter(l => isLeadDialed(l) && isLeadInPeriod(l, 'callsMade'));
+            const rawPeriodHotLeads = filteredLeads.filter(l => isLeadMetricMatch(l, 'hotLeads') && isLeadInPeriod(l, 'hotLeads')).length;
+            const rawPeriodLogins = filteredLeads.filter(l => isLeadMetricMatch(l, 'logins') && isLeadInPeriod(l, 'logins')).length;
+            const rawPeriodApproved = filteredLeads.filter(l => isLeadMetricMatch(l, 'approved') && isLeadInPeriod(l, 'approved')).length;
+            const rawPeriodDisbursed = filteredLeads.filter(l => isLeadMetricMatch(l, 'disbursed') && isLeadInPeriod(l, 'disbursed')).length;
+            const totalLeadsAssignedCount = Math.max(filteredAssignments.length, summaryTotalLeads, filteredLeads.length);
+            const campaignsAssignedCount = campaignName !== 'ALL'
+                ? 1
+                : (registeredCampaignNames.length > 0 ? registeredCampaignNames.length : 1);
+            const baseMetricKeys = ['callsMade', 'hotLeads', 'logins', 'approved', 'disbursed'];
+            if (!baseMetricKeys.includes(requestedMetric) && requestedMetric !== 'targetAchievement' && requestedMetric !== 'progressPct') {
+                baseMetricKeys.push(requestedMetric);
+            }
+            const matrices = {};
+            for (const mKey of baseMetricKeys) {
+                matrices[mKey] = buildMatrixForMetric(mKey);
+            }
+            // Align every KPI summary card and funnel total banner with the true period count (never undercounting unattributed leads)
+            const periodCallsMade = Math.max(matrices['callsMade']?.grandTotal ?? 0, periodDialedLeads.length);
+            const periodHotLeads = Math.max(matrices['hotLeads']?.grandTotal ?? 0, rawPeriodHotLeads);
+            const periodLogins = Math.max(matrices['logins']?.grandTotal ?? 0, rawPeriodLogins);
+            const periodApproved = Math.max(matrices['approved']?.grandTotal ?? 0, rawPeriodApproved);
+            const periodDisbursed = Math.max(matrices['disbursed']?.grandTotal ?? 0, rawPeriodDisbursed);
+            const targetBenchmark = Math.max(1, Math.ceil(totalLeadsAssignedCount * 0.15));
+            const targetAchievementValue = periodDisbursed > 0
+                ? Math.min(100, Math.round((periodDisbursed / targetBenchmark) * 100))
+                : (totalLeadsAssignedCount > 0 ? Math.min(100, Math.round((periodCallsMade / totalLeadsAssignedCount) * 100)) : 0);
+            matrices['targetAchievement'] = buildMatrixForMetric('targetAchievement', targetAchievementValue);
             matrices['progressPct'] = buildMatrixForMetric('progressPct', targetAchievementValue);
-        }
+            return {
+                selectedDate: selectedDateStr,
+                fromDate: startRangeStr,
+                toDate: endRangeStr,
+                summary: {
+                    callsMade: periodCallsMade,
+                    hotLeads: periodHotLeads,
+                    logins: periodLogins,
+                    approved: periodApproved,
+                    disbursed: periodDisbursed,
+                    targetAchievement: targetAchievementValue,
+                    campaignsAssigned: campaignsAssignedCount,
+                    totalLeadsAssigned: totalLeadsAssignedCount,
+                    leadsCalled: periodDialedLeads.length,
+                    yetToCall: Math.max(0, totalLeadsAssignedCount - periodDialedLeads.length),
+                    progressPct: targetAchievementValue
+                },
+                matrices,
+                campaignsList: registeredCampaignNames
+            };
+        }, { forceRefresh: isManualRefresh });
         const responsePayload = {
-            selectedDate: selectedDateStr,
-            fromDate: startRangeStr,
-            toDate: endRangeStr,
-            summary: {
-                callsMade: periodCallsMade,
-                hotLeads: periodHotLeads,
-                logins: periodLogins,
-                approved: periodApproved,
-                disbursed: periodDisbursed,
-                targetAchievement: targetAchievementValue,
-                campaignsAssigned: campaignsAssignedCount,
-                totalLeadsAssigned: totalLeadsAssignedCount,
-                leadsCalled: periodDialedLeads.length,
-                yetToCall: Math.max(0, totalLeadsAssignedCount - periodDialedLeads.length),
-                progressPct: targetAchievementValue
-            },
-            matrix: matrices[requestedMetric],
-            matrices,
-            campaignsList: registeredCampaignNames
+            ...basePayload,
+            matrix: basePayload.matrices[requestedMetric] || basePayload.matrices['callsMade']
         };
-        cache_1.serverCache.set(cacheKey, responsePayload, 60);
-        res.setHeader('X-Cache', 'MISS');
+        res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
         res.status(200).json(responsePayload);
     }
     catch (error) {
@@ -954,10 +1041,19 @@ router.get('/funnel-analytics', async (req, res) => {
          WHERE organization_id = $1 AND module_id = $2`, [orgId, campaignModule._id || campaignModule.id]);
             registeredCampaigns = campRows.map((r) => (r.name || '').trim()).filter(Boolean);
         }
-        // 5. Query Leads for Current Selected Date Range
+        // 5. Query Leads for Current Selected Date Range using index-scanable TIMESTAMPTZ bounds (uses idx_cr_org_mod_created!)
+        const istRangeToUtcBounds = (startStr, endStr) => {
+            const startIso = `${startStr}T00:00:00+05:30`;
+            const endDateObj = new Date(`${endStr}T00:00:00Z`);
+            endDateObj.setUTCDate(endDateObj.getUTCDate() + 1);
+            const nextDayStr = endDateObj.toISOString().slice(0, 10);
+            const endExclusiveIso = `${nextDayStr}T00:00:00+05:30`;
+            return [startIso, endExclusiveIso];
+        };
+        const [curStartBound, curEndBound] = istRangeToUtcBounds(startRangeStr, endRangeStr);
         let whereClause = `WHERE organization_id = $1 AND module_id = $2`;
-        const params = [orgId, leadModId, startRangeStr, endRangeStr];
-        whereClause += ` AND (created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN $3::date AND $4::date`;
+        const params = [orgId, leadModId, curStartBound, curEndBound];
+        whereClause += ` AND created_at >= $3::timestamptz AND created_at < $4::timestamptz`;
         let pIdx = 5;
         if (campaign && campaign !== 'ALL') {
             params.push(String(campaign).toLowerCase().trim());
@@ -1023,10 +1119,11 @@ router.get('/funnel-analytics', async (req, res) => {
        FROM custom_records
        ${whereClause}
        ORDER BY created_at DESC`, params);
-        // 6. Query Previous Period for Real Historical Comparisons
+        // 6. Query Previous Period for Real Historical Comparisons using index-scanable TIMESTAMPTZ bounds
+        const [prevStartBound, prevEndBound] = istRangeToUtcBounds(prevStartRangeStr, prevEndRangeStr);
         let prevWhereClause = `WHERE organization_id = $1 AND module_id = $2`;
-        const prevParams = [orgId, leadModId, prevStartRangeStr, prevEndRangeStr];
-        prevWhereClause += ` AND (created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN $3::date AND $4::date`;
+        const prevParams = [orgId, leadModId, prevStartBound, prevEndBound];
+        prevWhereClause += ` AND created_at >= $3::timestamptz AND created_at < $4::timestamptz`;
         let prevPIdx = 5;
         if (campaign && campaign !== 'ALL') {
             prevParams.push(String(campaign).toLowerCase().trim());

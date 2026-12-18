@@ -5,6 +5,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.CacheInvalidators = exports.CacheKeys = exports.serverCache = void 0;
 class MemoryCache {
     store = new Map();
+    inFlight = new Map();
     cleanupInterval = null;
     maxSize;
     constructor(maxSize = 2500) {
@@ -46,6 +47,41 @@ class MemoryCache {
             value,
             expiresAt: Date.now() + ttlSeconds * 1000
         });
+    }
+    /**
+     * Single-flight cache helper: coalesces concurrent cache misses for the same key into
+     * a single backend execution so traffic spikes / cache invalidations never stampede PostgreSQL.
+     */
+    async getOrSet(key, ttlSeconds, factory, options) {
+        const forceRefresh = Boolean(options?.forceRefresh);
+        if (!forceRefresh) {
+            const existing = this.get(key);
+            if (existing !== null) {
+                return { value: existing, hit: true };
+            }
+            const pending = this.inFlight.get(key);
+            if (pending) {
+                const value = (await pending);
+                return { value, hit: true };
+            }
+        }
+        const promise = (async () => {
+            const result = await factory();
+            if (result !== undefined && result !== null) {
+                this.set(key, result, ttlSeconds);
+            }
+            return result;
+        })();
+        this.inFlight.set(key, promise);
+        try {
+            const value = await promise;
+            return { value, hit: false };
+        }
+        finally {
+            if (this.inFlight.get(key) === promise) {
+                this.inFlight.delete(key);
+            }
+        }
     }
     delete(key) {
         return this.store.delete(key);
@@ -90,6 +126,7 @@ class MemoryCache {
     stats() {
         return {
             size: this.store.size,
+            inFlight: this.inFlight.size,
             maxSize: this.maxSize,
             uptime: process.uptime()
         };
@@ -110,6 +147,10 @@ exports.CacheKeys = {
     tenantById: (id) => `tenant:id:${id}`,
     tenantBySubdomain: (subdomain) => `tenant:subdomain:${subdomain.toLowerCase().trim()}`
 };
+// Throttle heavy report-cache purges during rapid telecaller dialing (min 15s window)
+const lastReportInvalidationByOrg = new Map();
+const REPORT_INVALIDATION_COOLDOWN_MS = 15000;
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 exports.CacheInvalidators = {
     invalidateTenant: (orgId, subdomain) => {
         if (orgId)
@@ -117,36 +158,62 @@ exports.CacheInvalidators = {
         if (subdomain)
             exports.serverCache.delete(`tenant:subdomain:${subdomain.toLowerCase().trim()}`);
     },
-    invalidateDashboard: (orgId) => {
-        exports.serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${orgId}(:|$)`));
-        return exports.serverCache.invalidatePattern(new RegExp(`^dash:metrics:${orgId}(:|$)`));
-    },
-    invalidateCampaigns: (orgId, campaignName) => {
-        if (campaignName) {
-            exports.serverCache.invalidatePattern(new RegExp(`^campaigns:details:${orgId}:${campaignName.toLowerCase().trim()}`));
+    invalidateDashboard: (orgId, userId) => {
+        // Throttle heavy org-wide report invalidation so frequent single-lead edits don't thrash 2-vCPU PostgreSQL
+        const now = Date.now();
+        const lastPurge = lastReportInvalidationByOrg.get(orgId) || 0;
+        if (!userId || now - lastPurge >= REPORT_INVALIDATION_COOLDOWN_MS) {
+            lastReportInvalidationByOrg.set(orgId, now);
+            exports.serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${escapeRegex(orgId)}(:|$)`));
         }
-        exports.serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${orgId}(:|$)`));
-        return exports.serverCache.invalidatePattern(new RegExp(`^campaigns:.*:${orgId}(:|$)`));
+        if (userId) {
+            // Immediately clear the acting user's dashboard + any super-admin dashboard caches
+            let deleted = exports.serverCache.invalidatePattern(new RegExp(`^dash:metrics:${escapeRegex(orgId)}:${escapeRegex(userId)}(:|$)`));
+            deleted += exports.serverCache.invalidatePattern(new RegExp(`^dash:metrics:${escapeRegex(orgId)}:.*:super$`));
+            return deleted;
+        }
+        return exports.serverCache.invalidatePattern(new RegExp(`^dash:metrics:${escapeRegex(orgId)}(:|$)`));
+    },
+    invalidateCampaigns: (orgId, campaignName, userId) => {
+        const now = Date.now();
+        const lastPurge = lastReportInvalidationByOrg.get(orgId) || 0;
+        if (!userId || now - lastPurge >= REPORT_INVALIDATION_COOLDOWN_MS) {
+            lastReportInvalidationByOrg.set(orgId, now);
+            exports.serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${escapeRegex(orgId)}(:|$)`));
+        }
+        if (campaignName) {
+            exports.serverCache.invalidatePattern(new RegExp(`^campaigns:details:${escapeRegex(orgId)}:.*${escapeRegex(campaignName.toLowerCase().trim())}`));
+        }
+        if (userId) {
+            let deleted = exports.serverCache.invalidatePattern(new RegExp(`^campaigns:my:${escapeRegex(orgId)}:${escapeRegex(userId)}(:|$)`));
+            deleted += exports.serverCache.invalidatePattern(new RegExp(`^campaigns:details:${escapeRegex(orgId)}:${escapeRegex(userId)}(:|$)`));
+            return deleted;
+        }
+        return exports.serverCache.invalidatePattern(new RegExp(`^campaigns:.*:${escapeRegex(orgId)}(:|$)`));
     },
     invalidateReports: (orgId) => {
-        return exports.serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${orgId}(:|$)`));
+        lastReportInvalidationByOrg.set(orgId, Date.now());
+        return exports.serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${escapeRegex(orgId)}(:|$)`));
     },
     invalidateMaster: (orgId, apiPath) => {
         if (apiPath) {
-            return exports.serverCache.invalidatePattern(new RegExp(`^master:records:${orgId}:${apiPath}(:|$)`));
+            return exports.serverCache.invalidatePattern(new RegExp(`^master:records:${escapeRegex(orgId)}:${escapeRegex(apiPath)}(:|$)`));
         }
-        return exports.serverCache.invalidatePattern(new RegExp(`^master:.*:${orgId}(:|$)`));
+        return exports.serverCache.invalidatePattern(new RegExp(`^master:.*:${escapeRegex(orgId)}(:|$)`));
     },
     invalidateStatuses: (orgId) => {
-        return exports.serverCache.invalidatePattern(new RegExp(`^master:statuses:${orgId}(:|$)`));
+        exports.serverCache.invalidatePattern(new RegExp(`^meta:realstatuses:${escapeRegex(orgId)}(:|$)`));
+        return exports.serverCache.invalidatePattern(new RegExp(`^master:statuses:${escapeRegex(orgId)}(:|$)`));
     },
     invalidateModules: (orgId) => {
-        return exports.serverCache.invalidatePattern(new RegExp(`^master:modules:${orgId}(:|$)`));
+        exports.serverCache.invalidatePattern(new RegExp(`^meta:module:${escapeRegex(orgId)}(:|$)`));
+        return exports.serverCache.invalidatePattern(new RegExp(`^master:modules:${escapeRegex(orgId)}(:|$)`));
     },
     invalidateUsers: (orgId) => {
-        return exports.serverCache.invalidatePattern(new RegExp(`^users:dropdown:${orgId}(:|$)`));
+        exports.serverCache.invalidatePattern(new RegExp(`^meta:hierarchy:${escapeRegex(orgId)}(:|$)`));
+        return exports.serverCache.invalidatePattern(new RegExp(`^users:dropdown:${escapeRegex(orgId)}(:|$)`));
     },
     invalidateAllForOrg: (orgId) => {
-        return exports.serverCache.invalidatePattern(new RegExp(`:${orgId}(:|$)`));
+        return exports.serverCache.invalidatePattern(new RegExp(`:${escapeRegex(orgId)}(:|$)`));
     }
 };

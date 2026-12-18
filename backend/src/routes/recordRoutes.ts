@@ -7,7 +7,7 @@ import Organization from '../models/Organization';
 import Activity from '../models/Activity';
 import AuditLog from '../models/AuditLog';
 import Status from '../models/Status';
-import { getRealLeadRegex, RAW_CAMPAIGN_DISPOSITIONS } from '../utils/leadStatusHelper';
+import { getRealLeadRegex, getRealLeadStatusesLower, RAW_CAMPAIGN_DISPOSITIONS } from '../utils/leadStatusHelper';
 import { FormulaEvaluator } from '../services/formulaEvaluator';
 import { WorkflowEngine } from '../services/workflowEngine';
 import { createNotification } from '../utils/notificationHelper';
@@ -33,7 +33,31 @@ const matchModuleName = (permName: string, targetName: string): boolean => {
   return false;
 };
 
-// Helper: Check Role Permission dynamically
+// Cached helper for ModuleDefinition lookup (avoids repeated DB queries on every request)
+const getCachedModuleDef = async (orgId: string, apiPath: string): Promise<any | null> => {
+  const cleanPath = apiPath.toLowerCase();
+  const cacheKey = `meta:module:${orgId}:${cleanPath}`;
+  const { value } = await serverCache.getOrSet(cacheKey, 300, async () => {
+    return ModuleDefinition.findOne({ organizationId: orgId, apiPath: cleanPath });
+  });
+  return value;
+};
+
+// Cached helper for registered campaigns in an organization
+const getCachedRegisteredCampaigns = async (orgId: string): Promise<any[]> => {
+  const cacheKey = `campaigns:registered:${orgId}`;
+  const { value } = await serverCache.getOrSet(cacheKey, 60, async () => {
+    const campaignModule = await getCachedModuleDef(orgId, 'campaigns');
+    if (!campaignModule) return [];
+    return CustomRecord.find({
+      organizationId: orgId,
+      moduleId: campaignModule._id
+    }).select('_id data.campaignName data.name data.source createdAt').lean();
+  });
+  return value || [];
+};
+
+// Helper: Check Role Permission dynamically (with 60s Role lookup cache)
 const authorizeModuleAction = async (
   req: Request,
   res: Response,
@@ -41,7 +65,11 @@ const authorizeModuleAction = async (
   action: 'create' | 'read' | 'update' | 'delete'
 ): Promise<{ allowed: boolean; scope: 'all' | 'own' }> => {
   try {
-    const role = await Role.findById(req.user?.roleId);
+    const roleId = req.user?.roleId;
+    if (!roleId) return { allowed: false, scope: 'none' as any };
+    const { value: role } = await serverCache.getOrSet(`meta:role:doc:${roleId}`, 60, async () => {
+      return Role.findById(roleId);
+    });
     if (!role) return { allowed: false, scope: 'none' as any };
 
     // Main Admin & Super Admin bypass
@@ -1672,7 +1700,7 @@ router.put('/campaigns/statuses', async (req: Request, res: Response): Promise<v
 // GET my campaigns (assigned to logged in user)
 router.get('/campaigns/my-campaigns', async (req: Request, res: Response): Promise<void> => {
   try {
-    const orgId = req.organizationId;
+    const orgId = req.organizationId!;
     const userId = req.user?.id;
 
     if (!userId) {
@@ -1681,180 +1709,168 @@ router.get('/campaigns/my-campaigns', async (req: Request, res: Response): Promi
     }
 
     const userScopeKey = `${userId}:${req.user?.roleId || 'role'}`;
-    const cacheKey = CacheKeys.campaigns(orgId!, userScopeKey);
-    const cached = serverCache.get(cacheKey);
-    if (cached) {
-      res.setHeader('X-Cache', 'HIT');
-      res.status(200).json({ campaigns: cached });
-      return;
-    }
+    const cacheKey = CacheKeys.campaigns(orgId, userScopeKey);
+    const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
 
-    // 1. Get registered campaigns from the Campaigns module
-    const campaignModule = await ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'campaigns' });
-    let campaignRecords: any[] = [];
-    if (campaignModule) {
-      campaignRecords = await CustomRecord.find({
-        organizationId: orgId,
-        moduleId: campaignModule._id
-      }).select('_id data.campaignName data.name data.source createdAt').lean();
-    }
+    const { value: result, hit } = await serverCache.getOrSet(
+      cacheKey,
+      45,
+      async () => {
+        // 1. Get registered campaigns (cached) & leads module in parallel
+        const [campaignRecords, leadModule] = await Promise.all([
+          getCachedRegisteredCampaigns(orgId),
+          getCachedModuleDef(orgId, 'leads')
+        ]);
 
-    const registeredCampaignNames = new Set(
-      campaignRecords.map((c: any) => {
-        const d = c.data || {};
-        return (d.campaignName || d.name || d.source || '').toString().trim().toLowerCase();
-      }).filter(Boolean)
+        const registeredCampaignNames = new Set(
+          campaignRecords.map((c: any) => {
+            const d = c.data || {};
+            return (d.campaignName || d.name || d.source || '').toString().trim().toLowerCase();
+          }).filter(Boolean)
+        );
+
+        if (registeredCampaignNames.size === 0 || !leadModule) {
+          return [];
+        }
+
+        // Hierarchy-aware scoping:
+        const subIds = await HierarchyService.getSubordinateUserIds(String(userId), String(orgId));
+        const scopeUserIds = Array.from(new Set([String(userId), ...subIds]));
+        const scopeUsers = await User.find({ _id: { $in: scopeUserIds }, organizationId: orgId }).select('_id firstName lastName email userCode');
+
+        const userTokens = new Set<string>();
+        const tokenToOwner = new Map<string, { userId: string; name: string; isSelf: boolean }>();
+
+        const registerToken = (tok: any, owner: { userId: string; name: string; isSelf: boolean }) => {
+          if (!tok) return;
+          const clean = String(tok).toLowerCase().trim();
+          if (!clean) return;
+          userTokens.add(clean);
+          if (!tokenToOwner.has(clean)) {
+            tokenToOwner.set(clean, owner);
+          }
+        };
+
+        scopeUsers.forEach((u: any) => {
+          const uid = String(u._id || u.id);
+          const isSelf = uid === String(userId);
+          const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email || 'User';
+          const owner = { userId: uid, name: fullName, isSelf };
+          registerToken(u._id, owner);
+          registerToken(u.id, owner);
+          registerToken(fullName, owner);
+          registerToken(u.email, owner);
+          registerToken(u.userCode, owner);
+        });
+
+        const tokenArray = Array.from(userTokens);
+        if (tokenArray.length === 0) {
+          return [];
+        }
+
+        // Direct indexed PostgreSQL aggregation (uses idx_cr_org_mod_assigned_lower + idx_cr_org_mod_telecaller_lower)
+        const aggSql = `
+          SELECT
+            LOWER(TRIM(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))) as raw_camp,
+            LOWER(TRIM(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) as owner_token,
+            COUNT(*)::int as total_assigned,
+            COUNT(CASE WHEN
+              (LOWER(COALESCE(data->>'dialStatus', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial')) OR
+              (LOWER(COALESCE(data->>'status', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial')) OR
+              ((CASE WHEN (data->>'callAttempts') ~ '^[0-9]+$' THEN (data->>'callAttempts')::int ELSE 0 END) > 0) OR
+              (data->>'dialedAt' IS NOT NULL AND data->>'dialedAt' != '')
+            THEN 1 END)::int as dialed,
+            MIN(created_at) as earliest_lead_created_at
+          FROM custom_records
+          WHERE organization_id = $1
+            AND module_id = $2
+            AND (
+              LOWER(TRIM(data->>'assignedTo')) = ANY($3::text[]) OR
+              LOWER(TRIM(data->>'telecaller')) = ANY($3::text[])
+            )
+          GROUP BY 1, 2
+        `;
+
+        const rows = await queryPg(aggSql, [orgId, leadModule._id || leadModule.id, tokenArray]);
+
+        const canonicalCampByLower = new Map<string, any>();
+        campaignRecords.forEach((c: any) => {
+          const cd = c.data || {};
+          const key = (cd.campaignName || cd.name || cd.source || '').toString().trim().toLowerCase();
+          if (key && !canonicalCampByLower.has(key)) {
+            canonicalCampByLower.set(key, c);
+          }
+        });
+
+        const campMap = new Map<string, {
+          campaignName: string;
+          totalAssigned: number;
+          dialed: number;
+          createdAt: any;
+          ownersMap: Map<string, { userId: string; name: string; isSelf: boolean; count: number }>;
+        }>();
+
+        (rows || []).forEach((r: any) => {
+          const lower = (r.raw_camp || '').trim().toLowerCase();
+          if (!lower || !registeredCampaignNames.has(lower)) return;
+
+          const canonical = canonicalCampByLower.get(lower);
+          const campName = canonical ? (canonical.data?.campaignName || canonical.data?.name || r.raw_camp) : r.raw_camp;
+          const totalAssigned = parseInt(r.total_assigned, 10) || 0;
+          const dialed = parseInt(r.dialed, 10) || 0;
+          const createdAt = canonical?.createdAt || r.earliest_lead_created_at || new Date();
+
+          if (!campMap.has(lower)) {
+            campMap.set(lower, {
+              campaignName: campName,
+              totalAssigned: 0,
+              dialed: 0,
+              createdAt,
+              ownersMap: new Map()
+            });
+          }
+          const entry = campMap.get(lower)!;
+          entry.totalAssigned += totalAssigned;
+          entry.dialed += dialed;
+
+          const ownerInfo = tokenToOwner.get((r.owner_token || '').trim().toLowerCase());
+          if (ownerInfo) {
+            const existingOwner = entry.ownersMap.get(ownerInfo.userId);
+            if (existingOwner) {
+              existingOwner.count += totalAssigned;
+            } else {
+              entry.ownersMap.set(ownerInfo.userId, { ...ownerInfo, count: totalAssigned });
+            }
+          }
+        });
+
+        return Array.from(campMap.values())
+          .map((entry) => {
+            const assignedToUsers = Array.from(entry.ownersMap.values()).sort((a, b) => {
+              if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1;
+              return a.name.localeCompare(b.name);
+            });
+            const isMine = assignedToUsers.some((u) => u.isSelf);
+            const yetToDial = Math.max(0, entry.totalAssigned - entry.dialed);
+
+            return {
+              campaignName: entry.campaignName,
+              totalAssigned: entry.totalAssigned,
+              dialed: entry.dialed,
+              yetToDial,
+              createdAt: entry.createdAt,
+              dailyTarget: 200,
+              isMine,
+              hasSubordinates: subIds.length > 0,
+              assignedToUsers
+            };
+          })
+          .filter((c: any) => c && c.totalAssigned > 0);
+      },
+      { forceRefresh }
     );
 
-    // If there are no registered campaigns in Campaigns list, return empty array immediately!
-    if (registeredCampaignNames.size === 0) {
-      serverCache.set(cacheKey, [], 60);
-      res.setHeader('X-Cache', 'MISS');
-      res.status(200).json({ campaigns: [] });
-      return;
-    }
-
-    // 2. Get the leads module
-    const leadModule = await ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' });
-    if (!leadModule) {
-      serverCache.set(cacheKey, [], 60);
-      res.status(200).json({ campaigns: [] });
-      return;
-    }
-
-    // Hierarchy-aware scoping:
-    // A user sees campaigns assigned to themselves AND any direct/indirect subordinates (if they are a reporting manager).
-    const subIds = await HierarchyService.getSubordinateUserIds(String(userId), String(orgId));
-    const scopeUserIds = Array.from(new Set([String(userId), ...subIds]));
-    const scopeUsers = await User.find({ _id: { $in: scopeUserIds }, organizationId: orgId }).select('_id firstName lastName email userCode');
-
-    const userTokens = new Set<string>();
-    const tokenToOwner = new Map<string, { userId: string; name: string; isSelf: boolean }>();
-
-    const registerToken = (tok: any, owner: { userId: string; name: string; isSelf: boolean }) => {
-      if (!tok) return;
-      const clean = String(tok).toLowerCase().trim();
-      if (!clean) return;
-      userTokens.add(clean);
-      if (!tokenToOwner.has(clean)) {
-        tokenToOwner.set(clean, owner);
-      }
-    };
-
-    scopeUsers.forEach((u: any) => {
-      const uid = String(u._id || u.id);
-      const isSelf = uid === String(userId);
-      const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email || 'User';
-      const owner = { userId: uid, name: fullName, isSelf };
-      registerToken(u._id, owner);
-      registerToken(u.id, owner);
-      registerToken(fullName, owner);
-      registerToken(u.email, owner);
-      registerToken(u.userCode, owner);
-    });
-
-    const tokenArray = Array.from(userTokens);
-    if (tokenArray.length === 0) {
-      serverCache.set(cacheKey, [], 60);
-      res.status(200).json({ campaigns: [] });
-      return;
-    }
-
-    // Direct high-performance PostgreSQL aggregation grouped by campaign & assignee token
-    const aggSql = `
-      SELECT 
-        LOWER(TRIM(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))) as raw_camp,
-        LOWER(TRIM(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) as owner_token,
-        COUNT(*)::int as total_assigned,
-        COUNT(CASE WHEN 
-          (LOWER(COALESCE(data->>'dialStatus', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial')) OR
-          (LOWER(COALESCE(data->>'status', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial')) OR
-          ((CASE WHEN (data->>'callAttempts') ~ '^[0-9]+$' THEN (data->>'callAttempts')::int ELSE 0 END) > 0) OR
-          (data->>'dialedAt' IS NOT NULL AND data->>'dialedAt' != '')
-        THEN 1 END)::int as dialed,
-        MIN(created_at) as earliest_lead_created_at
-      FROM custom_records
-      WHERE organization_id = $1 
-        AND module_id = $2
-        AND (
-          LOWER(TRIM(data->>'assignedTo')) = ANY($3::text[]) OR 
-          LOWER(TRIM(data->>'telecaller')) = ANY($3::text[])
-        )
-      GROUP BY 1, 2
-    `;
-
-    const rows = await queryPg(aggSql, [orgId, leadModule._id || leadModule.id, tokenArray]);
-
-    const campMap = new Map<string, {
-      campaignName: string;
-      totalAssigned: number;
-      dialed: number;
-      createdAt: any;
-      ownersMap: Map<string, { userId: string; name: string; isSelf: boolean; count: number }>;
-    }>();
-
-    (rows || []).forEach((r: any) => {
-      const lower = (r.raw_camp || '').trim().toLowerCase();
-      if (!lower || !registeredCampaignNames.has(lower)) return;
-
-      const canonical = campaignRecords.find((c: any) => {
-        const cd = c.data || {};
-        return (cd.campaignName || cd.name || cd.source || '').toString().trim().toLowerCase() === lower;
-      });
-      const campName = canonical ? (canonical.data?.campaignName || canonical.data?.name || r.raw_camp) : r.raw_camp;
-      const totalAssigned = parseInt(r.total_assigned, 10) || 0;
-      const dialed = parseInt(r.dialed, 10) || 0;
-      const createdAt = canonical?.createdAt || r.earliest_lead_created_at || new Date();
-
-      if (!campMap.has(lower)) {
-        campMap.set(lower, {
-          campaignName: campName,
-          totalAssigned: 0,
-          dialed: 0,
-          createdAt,
-          ownersMap: new Map()
-        });
-      }
-      const entry = campMap.get(lower)!;
-      entry.totalAssigned += totalAssigned;
-      entry.dialed += dialed;
-
-      const ownerInfo = tokenToOwner.get((r.owner_token || '').trim().toLowerCase());
-      if (ownerInfo) {
-        const existingOwner = entry.ownersMap.get(ownerInfo.userId);
-        if (existingOwner) {
-          existingOwner.count += totalAssigned;
-        } else {
-          entry.ownersMap.set(ownerInfo.userId, { ...ownerInfo, count: totalAssigned });
-        }
-      }
-    });
-
-    const result = Array.from(campMap.values())
-      .map((entry) => {
-        const assignedToUsers = Array.from(entry.ownersMap.values()).sort((a, b) => {
-          if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1;
-          return a.name.localeCompare(b.name);
-        });
-        const isMine = assignedToUsers.some((u) => u.isSelf);
-        const yetToDial = Math.max(0, entry.totalAssigned - entry.dialed);
-
-        return {
-          campaignName: entry.campaignName,
-          totalAssigned: entry.totalAssigned,
-          dialed: entry.dialed,
-          yetToDial,
-          createdAt: entry.createdAt,
-          dailyTarget: 200,
-          isMine,
-          hasSubordinates: subIds.length > 0,
-          assignedToUsers
-        };
-      })
-      .filter((c: any) => c && c.totalAssigned > 0);
-
-    serverCache.set(cacheKey, result, 60);
-    res.setHeader('X-Cache', 'MISS');
+    res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
     res.status(200).json({ campaigns: result });
   } catch (error) {
     console.error('Failed to get my campaigns:', error);
@@ -1879,9 +1895,10 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
     const isAll = req.query.all === 'true';
     const limit = isAll ? 0 : Math.max(1, parseInt(req.query.limit as string) || 10);
     const tab = ((req.query.tab as string) || (req.query.filter as string) || 'all').trim();
+    const tabLower = tab.toLowerCase();
     const search = ((req.query.search as string) || '').trim();
 
-    const detailsCacheKey = CacheKeys.campaignDetails(orgId!, `${userId}:${decodedCampaignName}:${page}:${limit}:${tab}:${search}:${isAll}`);
+    const detailsCacheKey = CacheKeys.campaignDetails(orgId!, `${userId}:${decodedCampaignName}:${page}:${limit}:${tabLower}:${search}:${isAll}`);
     const cachedDetails = serverCache.get(detailsCacheKey);
     if (cachedDetails) {
       res.setHeader('X-Cache', 'HIT');
@@ -1889,25 +1906,24 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
       return;
     }
 
-    const currentUser = await User.findOne({ _id: userId, organizationId: orgId }).select('_id firstName lastName email userCode');
-
-    // Get the leads module
-    const leadModule = await ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' });
+    // Cached lookups for leads module & registered campaigns (avoids repeated regex scans)
+    const [leadModule, registeredCampaignRecords] = await Promise.all([
+      getCachedModuleDef(orgId!, 'leads'),
+      getCachedRegisteredCampaigns(orgId!)
+    ]);
     const moduleId = leadModule?._id || leadModule?.id;
 
     const escName = decodedCampaignName.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+    const campLowerTarget = decodedCampaignName.toLowerCase().trim();
 
-    // Verify the campaign exists in registered campaigns module
-    const campaignModule = await ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'campaigns' });
-    if (campaignModule) {
-      const exists = await CustomRecord.findOne({
-        organizationId: orgId,
-        moduleId: campaignModule._id,
-        $or: [
-          { 'data.campaignName': new RegExp(`^\\s*${escName}\\s*$`, 'i') },
-          { 'data.name': new RegExp(`^\\s*${escName}\\s*$`, 'i') },
-          { 'data.source': new RegExp(`^\\s*${escName}\\s*$`, 'i') }
-        ]
+    if (registeredCampaignRecords.length > 0) {
+      const exists = registeredCampaignRecords.some((c: any) => {
+        const d = c.data || {};
+        return (
+          String(d.campaignName || '').trim().toLowerCase() === campLowerTarget ||
+          String(d.name || '').trim().toLowerCase() === campLowerTarget ||
+          String(d.source || '').trim().toLowerCase() === campLowerTarget
+        );
       });
 
       if (!exists) {
@@ -1930,18 +1946,17 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
         baseConds.push(`module_id = $${baseParams.length}`);
       }
 
-      baseParams.push(decodedCampaignName);
+      // Uses composite indexes: idx_cr_org_mod_campname_lower, idx_cr_org_mod_campaign_lower, idx_cr_org_mod_source_lower, idx_cr_org_mod_camp_alt_lower
+      baseParams.push(campLowerTarget);
       const campParamIdx = baseParams.length;
       baseConds.push(`(
-        LOWER(data->>'campaignName') = LOWER($${campParamIdx}) OR
-        LOWER(data->>'campaign') = LOWER($${campParamIdx}) OR
-        LOWER(data->>'source') = LOWER($${campParamIdx}) OR
-        LOWER(data->>'campaign_name') = LOWER($${campParamIdx})
+        LOWER(TRIM(data->>'campaignName')) = $${campParamIdx} OR
+        LOWER(TRIM(data->>'campaign')) = $${campParamIdx} OR
+        LOWER(TRIM(data->>'source')) = $${campParamIdx} OR
+        LOWER(TRIM(data->>'campaign_name')) = $${campParamIdx}
       )`);
 
-      // Hierarchy-aware scoping:
-      // Show leads allocated to the current user AND any direct/indirect subordinates.
-      // When exporting the whole campaign (isAll = true), all campaign leads are retrieved.
+      // Hierarchy-aware scoping using = ANY($N::text[]) (uses idx_cr_org_mod_assigned_lower + idx_cr_org_mod_telecaller_lower)
       if (!isAll) {
         const subIds = await HierarchyService.getSubordinateUserIds(String(userId), String(orgId));
         const scopeUserIds = Array.from(new Set([String(userId), ...subIds]));
@@ -1949,24 +1964,19 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
 
         const userTermsSet = new Set<string>();
         scopeUsers.forEach((u: any) => {
-          if (u._id) userTermsSet.add(String(u._id).trim());
-          if (u.id) userTermsSet.add(String(u.id).trim());
-          if (u.userCode) userTermsSet.add(String(u.userCode).trim());
-          if (u.email) userTermsSet.add(String(u.email).trim());
-          const full = `${u.firstName || ''} ${u.lastName || ''}`.trim();
+          if (u._id) userTermsSet.add(String(u._id).trim().toLowerCase());
+          if (u.id) userTermsSet.add(String(u.id).trim().toLowerCase());
+          if (u.userCode) userTermsSet.add(String(u.userCode).trim().toLowerCase());
+          if (u.email) userTermsSet.add(String(u.email).trim().toLowerCase());
+          const full = `${u.firstName || ''} ${u.lastName || ''}`.trim().toLowerCase();
           if (full) userTermsSet.add(full);
         });
         const userTerms = Array.from(userTermsSet);
 
-        const userConds: string[] = [];
-        userTerms.forEach(term => {
-          baseParams.push(term);
-          const pIdx = baseParams.length;
-          userConds.push(`(LOWER(TRIM(data->>'assignedTo')) = LOWER($${pIdx}) OR LOWER(TRIM(data->>'telecaller')) = LOWER($${pIdx}))`);
-        });
-
-        if (userConds.length > 0) {
-          baseConds.push(`(${userConds.join(' OR ')})`);
+        if (userTerms.length > 0) {
+          baseParams.push(userTerms);
+          const uIdx = baseParams.length;
+          baseConds.push(`(LOWER(TRIM(data->>'assignedTo')) = ANY($${uIdx}::text[]) OR LOWER(TRIM(data->>'telecaller')) = ANY($${uIdx}::text[]))`);
         } else {
           baseConds.push('1=0');
         }
@@ -1976,9 +1986,9 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
 
       // Query total overall stats for this campaign (<5ms)
       const statsSql = `
-        SELECT 
+        SELECT
           COUNT(*)::int as total_allocated,
-          COUNT(CASE WHEN 
+          COUNT(CASE WHEN
             (LOWER(COALESCE(data->>'dialStatus', data->>'status', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial'))
           THEN 1 END)::int as dialed
         FROM custom_records
@@ -1989,11 +1999,11 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
       const filterParams = [...baseParams];
       const filterConds = [...baseConds];
 
-      if (tab === 'dialed') {
+      if (tabLower === 'dialed') {
         filterConds.push(`(
           (LOWER(COALESCE(data->>'dialStatus', data->>'status', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial'))
         )`);
-      } else if (tab === 'yetToDial') {
+      } else if (tabLower === 'yettodial') {
         filterConds.push(`(
           (LOWER(COALESCE(data->>'dialStatus', data->>'status', '')) IN ('', 'yet to call', 'not called', 'new', 'yet to dial'))
         )`);
@@ -2028,9 +2038,11 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
 
       const filteredWhere = filterConds.join(' AND ');
 
-      // Fetch page data with LIMIT, OFFSET and single-pass count(*) OVER() sorted ASCENDING (01 -> 3726)
+      // Only compute count(*) OVER() when search is active — otherwise statsSql already provides exact counts
+      // and PostgreSQL can stop immediately at LIMIT 10 instead of materializing every row in the campaign!
+      const needWindowCount = limit > 0 && Boolean(search);
       let fetchSql = `
-        SELECT id, data, created_at, updated_at, created_by ${limit > 0 ? ', count(*) OVER() as full_count' : ''}
+        SELECT id, data, created_at, updated_at, created_by ${needWindowCount ? ', count(*) OVER() as full_count' : ''}
         FROM custom_records
         WHERE ${filteredWhere}
         ORDER BY created_at ASC, id ASC
@@ -2078,14 +2090,16 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
       let filteredTotal = 0;
       if (limit === 0) {
         filteredTotal = rows.length;
-      } else if (rows.length > 0) {
+      } else if (needWindowCount && rows.length > 0) {
         filteredTotal = parseInt(rows[0].full_count, 10) || rows.length;
-      } else if (tab === 'all' && !search) {
+      } else if (tabLower === 'all' && !search) {
         filteredTotal = totalAllocated;
-      } else if (tab === 'dialed' && !search) {
+      } else if (tabLower === 'dialed' && !search) {
         filteredTotal = dialed;
-      } else if (tab === 'yetToDial' && !search) {
+      } else if (tabLower === 'yettodial' && !search) {
         filteredTotal = yetToDial;
+      } else {
+        filteredTotal = rows.length;
       }
 
       const leads = rows.map((r: any) => {
@@ -2312,6 +2326,7 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
     }
 
     // 2. Graceful Fallback via CustomRecord Model
+    const currentUser = await User.findOne({ _id: userId, organizationId: orgId }).select('_id firstName lastName email userCode');
     const campaignRegex = new RegExp('^\\s*' + escName + '\\s*$', 'i');
     const matchFilter = {
       $or: [
@@ -2652,7 +2667,7 @@ router.get('/transfer/lead-counts', async (req: Request, res: Response): Promise
       return;
     }
 
-    const realLeadRegexStr = await getRealLeadRegex(req.organizationId);
+    const allowedStatusesLower = await getRealLeadStatusesLower(req.organizationId);
 
     const [users, rows] = await Promise.all([
       User.find({ organizationId: req.organizationId })
@@ -2667,11 +2682,11 @@ router.get('/transfer/lead-counts', async (req: Request, res: Response): Promise
          WHERE organization_id = $1
            AND module_id = $2
            AND (
-             COALESCE(data->>'status', '') ~* $3
-             OR COALESCE(data->>'leadStatus', '') ~* $3
+             LOWER(TRIM(data->>'status')) = ANY($3::text[])
+             OR ((data->>'leadStatus') IS NOT NULL AND (data->>'leadStatus') <> '' AND LOWER(TRIM(data->>'leadStatus')) = ANY($3::text[]))
            )
          GROUP BY 1, 2`,
-        [req.organizationId, moduleDef._id, realLeadRegexStr]
+        [req.organizationId, moduleDef._id, allowedStatusesLower]
       )
     ]);
 
@@ -2736,7 +2751,7 @@ router.post('/transfer/leads', async (req: Request, res: Response): Promise<void
       )
     );
 
-    const realLeadRegexStr = await getRealLeadRegex(req.organizationId);
+    const allowedStatusesLower = await getRealLeadStatusesLower(req.organizationId);
 
     const patchJson = JSON.stringify({
       assignedTo: toAgentName,
@@ -2745,7 +2760,8 @@ router.post('/transfer/leads', async (req: Request, res: Response): Promise<void
 
     const updatedRows = await queryPg(
       `UPDATE custom_records
-       SET data = data || $1::jsonb
+       SET data = data || $1::jsonb,
+           updated_at = CURRENT_TIMESTAMP
        WHERE organization_id = $2
          AND module_id = $3
          AND (
@@ -2753,11 +2769,11 @@ router.post('/transfer/leads', async (req: Request, res: Response): Promise<void
            OR LOWER(TRIM(COALESCE(data->>'assignedToName', ''))) = ANY($4::text[])
          )
          AND (
-           COALESCE(data->>'status', '') ~* $5
-           OR COALESCE(data->>'leadStatus', '') ~* $5
+           LOWER(TRIM(data->>'status')) = ANY($5::text[])
+           OR ((data->>'leadStatus') IS NOT NULL AND (data->>'leadStatus') <> '' AND LOWER(TRIM(data->>'leadStatus')) = ANY($5::text[]))
          )
        RETURNING id`,
-      [patchJson, req.organizationId, moduleDef._id, sourceKeys, realLeadRegexStr]
+      [patchJson, req.organizationId, moduleDef._id, sourceKeys, allowedStatusesLower]
     );
     const modifiedCount = updatedRows ? updatedRows.length : 0;
 
@@ -2819,10 +2835,7 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       }
     }
 
-    const moduleDef = await ModuleDefinition.findOne({
-      organizationId: req.organizationId,
-      apiPath: apiPath.toLowerCase()
-    });
+    const moduleDef = await getCachedModuleDef(req.organizationId!, apiPath);
 
     if (!moduleDef) {
       res.status(404).json({ error: `Module path not found: ${apiPath}` });
@@ -2846,15 +2859,19 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       query.createdBy = req.user?.id;
     }
 
-    // Differentiate Campaign Contacts vs Real Leads:
-    // Raw campaign contacts (dial status 'Yet To Call', 'Not Connected', 'Wrong Number', etc.) belong strictly to Campaigns,
-    // NOT to Leads Process. Only directly created leads and campaign contacts converted via Hot/Warm lead appear in Leads Process.
+    // Differentiate Campaign Contacts vs Real Leads using indexed LOWER(TRIM(...)) IN (...)
+    // (Replaces slow 50-branch POSIX ~* regex full table scan across 500k+ rows!)
     if (apiPath.toLowerCase() === 'leads') {
-      const realLeadRegexStr = await getRealLeadRegex(req.organizationId);
+      const allowedStatusesLower = await getRealLeadStatusesLower(req.organizationId);
       const realLeadFilter = {
         $or: [
-          { 'data.status': { $regex: realLeadRegexStr, $options: 'i' } },
-          { 'data.leadStatus': { $regex: realLeadRegexStr, $options: 'i' } }
+          { 'lower(trim(data.status))': { $in: allowedStatusesLower } },
+          {
+            $and: [
+              { 'data.leadStatus': { $exists: true } },
+              { 'lower(trim(data.leadStatus))': { $in: allowedStatusesLower } }
+            ]
+          }
         ]
       };
       if (query.$and) {
@@ -2874,19 +2891,13 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
 
     if (req.query.followup === 'today' || req.query['data.followup'] === 'today') {
       const istTodayStr = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
-      const closedFinalStatuses = [
-        'REJECTED', 'rejected', 'Rejected',
-        'DROPPED', 'dropped', 'Dropped',
-        'DISBUSED', 'disbused', 'Disbused',
-        'DISBURSED', 'disbursed', 'Disbursed',
-        'DEAD LEADS', 'dead leads', 'Dead Leads',
-        'CLOSED', 'closed', 'Closed'
-      ];
+      const closedFinalLower = ['rejected', 'dropped', 'disbused', 'disbursed', 'dead leads', 'closed'];
       const timeFilter = {
         $and: [
+          { 'data.followUpDate': { $exists: true } },
           { 'data.followUpDate': { $gte: '2000-01-01', $lte: `${istTodayStr}~` } },
           { 'data.followUpDate': { $regex: '^20\\d{2}-\\d{2}-\\d{2}' } },
-          { 'data.status': { $nin: closedFinalStatuses } }
+          { 'lower(trim(data.status))': { $nin: closedFinalLower } }
         ]
       };
       if (query.$and) {
@@ -2904,13 +2915,22 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
           const cleanVal = val.trim();
           if (q === 'data.status' || q === 'data.leadStatus') {
             const synonyms = getStatusSynonyms(cleanVal);
-            const escSynonyms = synonyms.map((s) => s.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
-            const statusRegex = `^\\s*(${escSynonyms.join('|')})\\s*$`;
+            const lowerSynonyms = Array.from(new Set(synonyms.map((s) => s.toLowerCase().trim()).filter(Boolean)));
             const statusFilter = {
               $or: [
-                { 'data.status': { $regex: statusRegex } },
-                { 'data.leadStatus': { $regex: statusRegex } },
-                { 'data.pipelineStage': { $regex: statusRegex } }
+                { 'lower(trim(data.status))': { $in: lowerSynonyms } },
+                {
+                  $and: [
+                    { 'data.leadStatus': { $exists: true } },
+                    { 'lower(trim(data.leadStatus))': { $in: lowerSynonyms } }
+                  ]
+                },
+                {
+                  $and: [
+                    { 'data.pipelineStage': { $exists: true } },
+                    { 'lower(trim(data.pipelineStage))': { $in: lowerSynonyms } }
+                  ]
+                }
               ]
             };
             if (query.$and) {
@@ -3141,26 +3161,50 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
 });
 
 // Helper: generate guaranteed collision-free unique lead number (01, 02, 03... or max+1)
+// Uses partial index idx_cr_org_mod_leadno_num (0.5ms) instead of scanning all 500k+ rows with regexp_replace + COUNT(*)!
+const leadNoSequenceCache = new Map<string, number>();
 const generateUniqueLeadNo = async (organizationId: any, moduleId: any): Promise<string> => {
-  let maxNum = 0;
-  try {
-    const maxRow = await queryPg(
-      `SELECT COALESCE(MAX(NULLIF(regexp_replace(data->>'leadNo', '\\D', '', 'g'), '')::bigint), 0) as max_no 
-       FROM custom_records 
-       WHERE organization_id = $1 AND module_id = $2`,
-      [organizationId, moduleId]
-    );
-    if (maxRow && maxRow[0] && maxRow[0].max_no) {
-      maxNum = Number(maxRow[0].max_no) || 0;
+  const seqKey = `${organizationId}:${moduleId}`;
+  let maxNum = leadNoSequenceCache.get(seqKey) || 0;
+
+  if (maxNum === 0) {
+    try {
+      // Fast O(1) index scan on numeric leadNo values
+      const numRow = await queryPg(
+        `SELECT ((data->>'leadNo')::bigint) AS max_no
+         FROM custom_records
+         WHERE organization_id = $1
+           AND module_id = $2
+           AND (data->>'leadNo') ~ '^[0-9]{1,18}$'
+         ORDER BY ((data->>'leadNo')::bigint) DESC
+         LIMIT 1`,
+        [organizationId, moduleId]
+      );
+      if (numRow && numRow[0] && numRow[0].max_no) {
+        maxNum = Number(numRow[0].max_no) || 0;
+      }
+    } catch (_) {}
+
+    if (maxNum === 0) {
+      // Fallback only across rows that actually have a non-empty leadNo (uses idx_cr_org_mod_leadno)
+      try {
+        const maxRow = await queryPg(
+          `SELECT COALESCE(MAX(NULLIF(regexp_replace(data->>'leadNo', '\\D', '', 'g'), '')::bigint), 0) AS max_no
+           FROM custom_records
+           WHERE organization_id = $1
+             AND module_id = $2
+             AND (data->>'leadNo') IS NOT NULL
+             AND (data->>'leadNo') <> ''`,
+          [organizationId, moduleId]
+        );
+        if (maxRow && maxRow[0] && maxRow[0].max_no) {
+          maxNum = Number(maxRow[0].max_no) || 0;
+        }
+      } catch (_) {}
     }
-  } catch (_) {}
+  }
 
-  const leadCount = await CustomRecord.countDocuments({
-    organizationId,
-    moduleId
-  });
-
-  let nextNum = Math.max(maxNum, Number(leadCount) || 0) + 1;
+  let nextNum = maxNum + 1;
   while (await CustomRecord.findOne({
     organizationId,
     moduleId,
@@ -3169,6 +3213,7 @@ const generateUniqueLeadNo = async (organizationId: any, moduleId: any): Promise
     nextNum++;
   }
 
+  leadNoSequenceCache.set(seqKey, nextNum);
   return String(nextNum).padStart(2, '0');
 };
 
@@ -3423,8 +3468,9 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
         WorkflowEngine.trigger(req.organizationId as any, moduleDef._id as any, 'create', newRec);
       }
 
-      CacheInvalidators.invalidateDashboard(req.organizationId!);
-      CacheInvalidators.invalidateCampaigns(req.organizationId!);
+      const createdCampName = String(recordData.campaignName || recordData.campaign || '').trim() || undefined;
+      CacheInvalidators.invalidateDashboard(req.organizationId!, creatorId);
+      CacheInvalidators.invalidateCampaigns(req.organizationId!, createdCampName, creatorId);
       CacheInvalidators.invalidateMaster(req.organizationId!, apiPath.toLowerCase());
 
       res.status(201).json(createdRecords[0] || { success: true, count: createdRecords.length });
@@ -3474,8 +3520,13 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
     // Execute Workflows
     WorkflowEngine.trigger(req.organizationId as any, moduleDef._id as any, 'create', newRecord);
 
-    CacheInvalidators.invalidateDashboard(req.organizationId!);
-    CacheInvalidators.invalidateCampaigns(req.organizationId!);
+    const isCampaignCreate = apiPath.toLowerCase() === 'campaigns';
+    if (isCampaignCreate) {
+      serverCache.delete(`campaigns:registered:${req.organizationId}`);
+    }
+    const createdCampName = String(recordData.campaignName || recordData.campaign || '').trim() || undefined;
+    CacheInvalidators.invalidateDashboard(req.organizationId!, isCampaignCreate ? undefined : creatorId);
+    CacheInvalidators.invalidateCampaigns(req.organizationId!, createdCampName, isCampaignCreate ? undefined : creatorId);
     CacheInvalidators.invalidateMaster(req.organizationId!, apiPath.toLowerCase());
 
     res.status(201).json(newRecord);
@@ -3785,9 +3836,9 @@ router.put('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
     record.updatedBy = updaterId;
     await record.save();
 
-    // Log Activity logs for status updates or assignments
-    for (const fieldName of changedFields) {
-      await Activity.create({
+    // Log Activity logs for status updates or assignments in a single batch INSERT
+    if (changedFields.length > 0) {
+      const activityDocs = changedFields.map((fieldName) => ({
         organizationId: req.organizationId,
         recordId: record._id,
         userId: updaterId,
@@ -3797,7 +3848,8 @@ router.put('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
           oldValue: oldValues[fieldName],
           newValue: updateData[fieldName]
         }
-      });
+      }));
+      await Activity.insertMany(activityDocs);
     }
 
     // System Audit Log
@@ -3841,8 +3893,13 @@ router.put('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
     // Execute Workflows
     WorkflowEngine.trigger(req.organizationId as any, moduleDef._id as any, 'update', record, changedFields);
 
-    CacheInvalidators.invalidateDashboard(req.organizationId!);
-    CacheInvalidators.invalidateCampaigns(req.organizationId!);
+    const updatedCampName = String(record.data?.campaignName || record.data?.campaign || '').trim() || undefined;
+    const isCampaignMod = apiPath.toLowerCase() === 'campaigns';
+    if (isCampaignMod) {
+      serverCache.delete(`campaigns:registered:${req.organizationId}`);
+    }
+    CacheInvalidators.invalidateDashboard(req.organizationId!, updaterId);
+    CacheInvalidators.invalidateCampaigns(req.organizationId!, updatedCampName, isCampaignMod ? undefined : updaterId);
     CacheInvalidators.invalidateMaster(req.organizationId!, apiPath.toLowerCase());
 
     res.status(200).json(record);
@@ -3931,6 +3988,9 @@ router.delete('/:apiPath/:id', async (req: Request, res: Response): Promise<void
     // Execute delete workflow triggers
     WorkflowEngine.trigger(req.organizationId as any, moduleDef._id as any, 'delete', record);
 
+    if (apiPath.toLowerCase() === 'campaigns') {
+      serverCache.delete(`campaigns:registered:${req.organizationId}`);
+    }
     CacheInvalidators.invalidateDashboard(req.organizationId!);
     CacheInvalidators.invalidateCampaigns(req.organizationId!);
     CacheInvalidators.invalidateMaster(req.organizationId!, apiPath.toLowerCase());

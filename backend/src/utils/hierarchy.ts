@@ -1,15 +1,38 @@
 import User from '../models/User';
 import Role from '../models/Role';
 import ModuleDefinition from '../models/ModuleDefinition';
+import { serverCache } from './cache';
+
+export interface VisibilityScope {
+  isSuper: boolean;
+  allowedUserIds: string[];
+  tokenArray: string[];
+}
 
 export class HierarchyService {
   public static async isSuperAdmin(roleId: any): Promise<boolean> {
     if (!roleId) return false;
+    const roleIdStr = String(roleId);
+    const cacheKey = `meta:role:super:${roleIdStr}`;
+    const cached = serverCache.get<boolean>(cacheKey);
+    if (cached !== null) return cached;
+
     try {
-      const role = await Role.findById(roleId);
-      if (!role) return false;
+      const role = await Role.findById(roleIdStr);
+      if (!role) {
+        serverCache.set(cacheKey, false, 60);
+        return false;
+      }
       const lower = (role.name || '').toLowerCase();
-      return lower === 'main admin' || lower === 'super admin' || lower === 'admin' || lower === 'administrator' || lower === 'org admin' || lower === 'organization admin';
+      const isSuper =
+        lower === 'main admin' ||
+        lower === 'super admin' ||
+        lower === 'admin' ||
+        lower === 'administrator' ||
+        lower === 'org admin' ||
+        lower === 'organization admin';
+      serverCache.set(cacheKey, isSuper, 60);
+      return isSuper;
     } catch (e) {
       return false;
     }
@@ -19,6 +42,10 @@ export class HierarchyService {
     userId: string,
     orgId: string
   ): Promise<string[]> {
+    const cacheKey = `meta:hierarchy:${orgId}:subs:${userId}`;
+    const cached = serverCache.get<string[]>(cacheKey);
+    if (cached) return cached;
+
     const allUsers = await User.find({ organizationId: orgId }).select('_id reportingManager');
     
     const userMap = new Map<string, string[]>();
@@ -46,19 +73,28 @@ export class HierarchyService {
       });
     }
 
+    serverCache.set(cacheKey, descendants, 45);
     return descendants;
   }
 
   public static async getVisibilityScope(
     reqUser: { id: string; roleId: string } | undefined,
     orgId: string
-  ): Promise<{ isSuper: boolean; allowedUserIds: string[]; tokenArray: string[] }> {
+  ): Promise<VisibilityScope> {
     if (!reqUser || !reqUser.id) {
       return { isSuper: true, allowedUserIds: [], tokenArray: [] };
     }
+    const scopeCacheKey = `meta:hierarchy:${orgId}:scope:${reqUser.id}:${reqUser.roleId || 'none'}`;
+    const cachedScope = serverCache.get<VisibilityScope>(scopeCacheKey);
+    if (cachedScope) {
+      return cachedScope;
+    }
+
     const isSuper = await this.isSuperAdmin(reqUser.roleId);
     if (isSuper) {
-      return { isSuper: true, allowedUserIds: [], tokenArray: [] };
+      const res: VisibilityScope = { isSuper: true, allowedUserIds: [], tokenArray: [] };
+      serverCache.set(scopeCacheKey, res, 45);
+      return res;
     }
 
     const descendants = await this.getSubordinateUserIds(reqUser.id, orgId);
@@ -81,7 +117,68 @@ export class HierarchyService {
       if (u.userCode) allowedTokens.add(u.userCode.trim().toLowerCase());
     });
 
-    return { isSuper: false, allowedUserIds, tokenArray: Array.from(allowedTokens) };
+    const res: VisibilityScope = { isSuper: false, allowedUserIds, tokenArray: Array.from(allowedTokens) };
+    serverCache.set(scopeCacheKey, res, 45);
+    return res;
+  }
+
+  /**
+   * Builds an index-friendly SQL predicate for custom_records visibility scoping.
+   * Every OR branch maps directly to a composite/partial index on custom_records.
+   */
+  public static buildSqlFilter(
+    visibility: VisibilityScope,
+    params: any[],
+    tableAlias: string = ''
+  ): string | null {
+    if (visibility.isSuper) return null;
+    const prefix = tableAlias ? `${tableAlias}.` : '';
+    const branches: string[] = [];
+
+    if (visibility.allowedUserIds.length > 0) {
+      params.push(visibility.allowedUserIds);
+      branches.push(`${prefix}created_by = ANY($${params.length}::text[])`);
+    }
+
+    if (visibility.tokenArray.length > 0) {
+      params.push(visibility.tokenArray);
+      const tokIdx = params.length;
+      branches.push(`LOWER(TRIM(${prefix}data->>'assignedTo')) = ANY($${tokIdx}::text[])`);
+      branches.push(`LOWER(TRIM(${prefix}data->>'telecaller')) = ANY($${tokIdx}::text[])`);
+      branches.push(`LOWER(TRIM(${prefix}data->>'source')) = ANY($${tokIdx}::text[])`);
+      branches.push(`LOWER(TRIM(${prefix}data->>'creatorName')) = ANY($${tokIdx}::text[])`);
+      branches.push(`LOWER(TRIM(${prefix}data->>'createdByName')) = ANY($${tokIdx}::text[])`);
+      branches.push(`LOWER(TRIM(${prefix}data->>'dialedBy')) = ANY($${tokIdx}::text[])`);
+
+      const escapedTokens = visibility.tokenArray
+        .filter(Boolean)
+        .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+      if (escapedTokens.length > 0) {
+        params.push(`(^|,)\\s*(${escapedTokens.join('|')})\\s*(,|$)`);
+        const rxIdx = params.length;
+        branches.push(`(position(',' in COALESCE(${prefix}data->>'assignedTo', '')) > 0 AND (${prefix}data->>'assignedTo') ~* $${rxIdx})`);
+      }
+    }
+
+    if (branches.length === 0) return '1=0';
+    return `(${branches.join(' OR ')})`;
+  }
+
+  private static async isSettingsModule(moduleId: any): Promise<boolean> {
+    if (!moduleId) return false;
+    const idStr = String(moduleId);
+    const cacheKey = `meta:mod:issettings:${idStr}`;
+    const cached = serverCache.get<boolean>(cacheKey);
+    if (cached !== null) return cached;
+    try {
+      const moduleDef = await ModuleDefinition.findById(idStr);
+      const settingsPaths = ['bankmasters', 'bankingpartners', 'products', 'departments'];
+      const isSettings = Boolean(moduleDef?.apiPath && settingsPaths.includes(moduleDef.apiPath.toLowerCase()));
+      serverCache.set(cacheKey, isSettings, 300);
+      return isSettings;
+    } catch (e) {
+      return false;
+    }
   }
 
   public static async modifyRecordQuery(
@@ -90,18 +187,8 @@ export class HierarchyService {
     orgId: string
   ): Promise<void> {
     // Skip hierarchy filtering for settings/metadata modules
-    if (query.moduleId) {
-      try {
-        const moduleDef = await ModuleDefinition.findById(query.moduleId);
-        if (moduleDef && moduleDef.apiPath) {
-          const settingsPaths = ['bankmasters', 'bankingpartners', 'products', 'departments'];
-          if (settingsPaths.includes(moduleDef.apiPath.toLowerCase())) {
-            return;
-          }
-        }
-      } catch (e) {
-        // ignore and continue
-      }
+    if (query.moduleId && (await this.isSettingsModule(query.moduleId))) {
+      return;
     }
 
     const { isSuper, allowedUserIds, tokenArray } = await this.getVisibilityScope(reqUser, orgId);
@@ -120,12 +207,13 @@ export class HierarchyService {
     ];
 
     // Support comma-separated multi-assigned agents in data.assignedTo (e.g. "Swati S, Nisha K")
+    // Uses $commaRegex which predicates on position(',' in COALESCE(...)) > 0 to hit partial index idx_cr_org_mod_assigned_multi
     const escapedTokens = tokenArray
       .filter(Boolean)
       .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     if (escapedTokens.length > 0) {
       searchCriteria.push({
-        'data.assignedTo': { $regex: `(^|,)\\s*(${escapedTokens.join('|')})\\s*(,|$)` }
+        'data.assignedTo': { $commaRegex: `(^|,)\\s*(${escapedTokens.join('|')})\\s*(,|$)` }
       });
     }
 

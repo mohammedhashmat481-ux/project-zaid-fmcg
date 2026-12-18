@@ -13,12 +13,11 @@ if (!fs_1.default.existsSync(LOGS_DIR)) {
 const writeLog = (filename, level, message, meta) => {
     const timestamp = new Date().toISOString();
     const logLine = JSON.stringify({ timestamp, level, message, meta }) + '\n';
-    try {
-        fs_1.default.appendFileSync(path_1.default.join(LOGS_DIR, filename), logLine);
-    }
-    catch (err) {
-        console.error('Failed to write log to file:', err);
-    }
+    fs_1.default.appendFile(path_1.default.join(LOGS_DIR, filename), logLine, (err) => {
+        if (err) {
+            console.error('Failed to write log to file:', err);
+        }
+    });
 };
 exports.logger = {
     info: (msg, meta) => {
@@ -37,11 +36,10 @@ exports.logger = {
     access: (method, url, status, responseTimeMs, ip) => {
         const timestamp = new Date().toISOString();
         const logLine = `${timestamp} - ${ip} - ${method} ${url} ${status} - ${responseTimeMs}ms\n`;
-        try {
-            fs_1.default.appendFileSync(path_1.default.join(LOGS_DIR, 'access.log'), logLine);
-        }
-        catch (err) {
-            console.error('Failed to write access log to file:', err);
-        }
+        fs_1.default.appendFile(path_1.default.join(LOGS_DIR, 'access.log'), logLine, (err) => {
+            if (err) {
+                console.error('Failed to write access log to file:', err);
+            }
+        });
     }
 };

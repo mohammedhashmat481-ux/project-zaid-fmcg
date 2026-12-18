@@ -1,4 +1,5 @@
 import Status from '../models/Status';
+import { serverCache } from './cache';
 
 export const RAW_CAMPAIGN_DISPOSITIONS = new Set([
   'NEW',
@@ -48,6 +49,13 @@ export const STANDARD_PIPELINE_STATUSES = [
  * strictly excluding raw campaign dialing dispositions.
  */
 export async function getRealLeadStatuses(organizationId?: any): Promise<Set<string>> {
+  const orgKey = organizationId ? String(organizationId) : '__global__';
+  const cacheKey = `meta:realstatuses:${orgKey}`;
+  const cached = serverCache.get<string[]>(cacheKey);
+  if (cached) {
+    return new Set<string>(cached);
+  }
+
   const statusSet = new Set<string>();
 
   for (const s of STANDARD_PIPELINE_STATUSES) {
@@ -72,7 +80,26 @@ export async function getRealLeadStatuses(organizationId?: any): Promise<Set<str
     } catch (_) {}
   }
 
+  serverCache.set(cacheKey, Array.from(statusSet), 120);
   return statusSet;
+}
+
+/**
+ * Returns a lowercase trimmed array of all legitimate pipeline lead statuses
+ * (excluding raw campaign dispositions) suitable for indexed `LOWER(TRIM(data->>'status')) = ANY($N::text[])`.
+ */
+export async function getRealLeadStatusesLower(organizationId?: any): Promise<string[]> {
+  const statusSet = await getRealLeadStatuses(organizationId);
+  const lowerSet = new Set<string>();
+  statusSet.forEach((s) => {
+    const upper = String(s || '').trim().toUpperCase();
+    const stripped = upper.replace(/\s+LEADS?$/i, '').trim();
+    if (!upper || RAW_CAMPAIGN_DISPOSITIONS.has(upper) || RAW_CAMPAIGN_DISPOSITIONS.has(stripped) || upper === 'NEW' || upper === 'NEWS') {
+      return;
+    }
+    lowerSet.add(upper.toLowerCase());
+  });
+  return Array.from(lowerSet);
 }
 
 /**
