@@ -144,6 +144,7 @@ exports.CacheKeys = {
     campaignDetails: (orgId, campaignName) => `campaigns:details:${orgId}:${campaignName.toLowerCase().trim()}`,
     campaignMatrix: (orgId, queryStr) => `reports:matrix:${orgId}:${queryStr}`,
     leadReports: (orgId, queryStr) => `reports:lead:${orgId}:${queryStr}`,
+    leadsList: (orgId, scopeKey, queryStr) => `leads:list:${orgId}:${scopeKey}:${queryStr}`,
     tenantById: (id) => `tenant:id:${id}`,
     tenantBySubdomain: (subdomain) => `tenant:subdomain:${subdomain.toLowerCase().trim()}`
 };
@@ -166,12 +167,9 @@ exports.CacheInvalidators = {
             lastReportInvalidationByOrg.set(orgId, now);
             exports.serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${escapeRegex(orgId)}(:|$)`));
         }
-        if (userId) {
-            // Immediately clear the acting user's dashboard + any super-admin dashboard caches
-            let deleted = exports.serverCache.invalidatePattern(new RegExp(`^dash:metrics:${escapeRegex(orgId)}:${escapeRegex(userId)}(:|$)`));
-            deleted += exports.serverCache.invalidatePattern(new RegExp(`^dash:metrics:${escapeRegex(orgId)}:.*:super$`));
-            return deleted;
-        }
+        // Invalidate all dashboard metric & leads list caches strictly within this organization so actor,
+        // reporting managers, previous assignee, new assignee, and Super Admins all receive fresh counts immediately
+        exports.serverCache.invalidatePattern(new RegExp(`^leads:list:${escapeRegex(orgId)}(:|$)`));
         return exports.serverCache.invalidatePattern(new RegExp(`^dash:metrics:${escapeRegex(orgId)}(:|$)`));
     },
     invalidateCampaigns: (orgId, campaignName, userId) => {
@@ -197,6 +195,9 @@ exports.CacheInvalidators = {
     },
     invalidateMaster: (orgId, apiPath) => {
         if (apiPath) {
+            if (apiPath.toLowerCase() === 'leads') {
+                exports.serverCache.invalidatePattern(new RegExp(`^leads:list:${escapeRegex(orgId)}:`));
+            }
             return exports.serverCache.invalidatePattern(new RegExp(`^master:records:${escapeRegex(orgId)}:${escapeRegex(apiPath)}(:|$)`));
         }
         return exports.serverCache.invalidatePattern(new RegExp(`^master:.*:${escapeRegex(orgId)}(:|$)`));

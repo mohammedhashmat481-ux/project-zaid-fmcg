@@ -872,15 +872,21 @@ function buildWhereClause(tableName, mappings, query, params = []) {
                             const hasNull = val.$in.some((item) => item === null || item === undefined);
                             const nonNullItems = val.$in.filter((item) => item !== null && item !== undefined);
                             if (nonNullItems.length > 0) {
-                                const inPlaceholders = nonNullItems.map((item) => {
-                                    params.push(String(item._id || item));
-                                    return `$${params.length}`;
-                                }).join(', ');
-                                if (hasNull) {
-                                    conditions.push(`(${col} IN (${inPlaceholders}) OR ${col} IS NULL)`);
+                                if (!hasNull && nonNullItems.length >= 2) {
+                                    params.push(nonNullItems.map((item) => String(item._id || item)));
+                                    conditions.push(`${col} = ANY($${params.length}::text[])`);
                                 }
                                 else {
-                                    conditions.push(`${col} IN (${inPlaceholders})`);
+                                    const inPlaceholders = nonNullItems.map((item) => {
+                                        params.push(String(item._id || item));
+                                        return `$${params.length}`;
+                                    }).join(', ');
+                                    if (hasNull) {
+                                        conditions.push(`(${col} IN (${inPlaceholders}) OR ${col} IS NULL)`);
+                                    }
+                                    else {
+                                        conditions.push(`${col} IN (${inPlaceholders})`);
+                                    }
                                 }
                             }
                             else if (hasNull) {
@@ -1001,6 +1007,14 @@ function buildWhereClause(tableName, mappings, query, params = []) {
                         }
                     }
                 });
+            }
+            else if (val.$nonEmpty !== undefined) {
+                if (val.$nonEmpty) {
+                    conditions.push(`(${col} IS NOT NULL AND ${col} <> '')`);
+                }
+                else {
+                    conditions.push(`(${col} IS NULL OR ${col} = '')`);
+                }
             }
             else if (val.$commaRegex !== undefined) {
                 const pattern = typeof val.$commaRegex === 'string' ? val.$commaRegex : (val.$commaRegex.source || String(val.$commaRegex));

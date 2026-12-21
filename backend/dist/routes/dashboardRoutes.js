@@ -6,7 +6,6 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = require("express");
 const DashboardLayout_1 = __importDefault(require("../models/DashboardLayout"));
 const ModuleDefinition_1 = __importDefault(require("../models/ModuleDefinition"));
-const Activity_1 = __importDefault(require("../models/Activity"));
 const leadStatusHelper_1 = require("../utils/leadStatusHelper");
 const authMiddleware_1 = require("../middleware/authMiddleware");
 const tenantMiddleware_1 = require("../middleware/tenantMiddleware");
@@ -74,7 +73,7 @@ router.get('/metrics', async (req, res) => {
             : (req.user?.id ? `${req.user.id}:${req.user.roleId || 'role'}` : 'anon');
         const cacheKey = cache_1.CacheKeys.dashboardMetrics(orgId, userScopeKey);
         const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
-        const { value: resultData, hit } = await cache_1.serverCache.getOrSet(cacheKey, 30, // 30s TTL with single-flight coalescing prevents stampedes on 2-vCPU VPS
+        const { value: resultData, hit } = await cache_1.serverCache.getOrSet(cacheKey, 45, // 45s TTL with single-flight coalescing prevents stampedes on 2-vCPU VPS
         async () => {
             // Cached module lookups in parallel
             const [leadModule, dealModule, realLeadStatuses, allowedStatusesLower] = await Promise.all([
@@ -129,21 +128,9 @@ router.get('/metrics', async (req, res) => {
             ${leadHierSql ? `AND ${leadHierSql}` : ''}
           GROUP BY LOWER(TRIM(r.data->>'status'))
         `;
-            // 2) Today + Overdue Follow-ups — uses partial index idx_cr_org_mod_followup_active
+            // 2) Today + Overdue Follow-ups — single-pass query (count + top 10) via partial index idx_cr_org_mod_followup_active
             const fuParams = [orgId, leadModId, todayUpperBound, CLOSED_FINAL_LOWER];
             const fuHierSql = hierarchy_1.HierarchyService.buildSqlFilter(visibility, fuParams, 'r');
-            const fuWhereSql = `
-          WHERE r.organization_id = $1
-            AND r.module_id = $2
-            AND (r.data->>'followUpDate') IS NOT NULL
-            AND (r.data->>'followUpDate') <> ''
-            AND (r.data->>'followUpDate') >= '2000-01-01'
-            AND (r.data->>'followUpDate') <= $3
-            AND (r.data->>'followUpDate') ~ '^20\\d{2}-\\d{2}-\\d{2}'
-            AND (r.data->>'status' IS NULL OR LOWER(TRIM(r.data->>'status')) <> ALL($4::text[]))
-            ${fuHierSql ? `AND ${fuHierSql}` : ''}
-        `;
-            const fuCountSql = `SELECT COUNT(*)::int AS cnt FROM custom_records r ${fuWhereSql}`;
             const fuListSql = `
           SELECT
             r.id,
@@ -158,10 +145,19 @@ router.get('/metrics', async (req, res) => {
             r.data->>'caseDetails' AS case_details,
             u.first_name AS cb_first_name,
             u.last_name AS cb_last_name,
-            u.email AS cb_email
+            u.email AS cb_email,
+            COUNT(*) OVER()::int AS total_cnt
           FROM custom_records r
           LEFT JOIN users u ON u.id = r.created_by
-          ${fuWhereSql}
+          WHERE r.organization_id = $1
+            AND r.module_id = $2
+            AND (r.data->>'followUpDate') IS NOT NULL
+            AND (r.data->>'followUpDate') <> ''
+            AND (r.data->>'followUpDate') >= '2000-01-01'
+            AND (r.data->>'followUpDate') <= $3
+            AND (r.data->>'followUpDate') ~ '^20\\d{2}-\\d{2}-\\d{2}'
+            AND (r.data->>'status' IS NULL OR LOWER(TRIM(r.data->>'status')) <> ALL($4::text[]))
+            ${fuHierSql ? `AND ${fuHierSql}` : ''}
           ORDER BY (r.data->>'followUpDate') ASC
           LIMIT 10
         `;
@@ -215,19 +211,33 @@ router.get('/metrics', async (req, res) => {
                     return [];
                 });
             }
-            // 5) Recent activities (indexed on organization_id + user_id + created_at DESC)
-            const activityQuery = { organizationId: orgId };
-            if (!visibility.isSuper) {
-                activityQuery.userId = { $in: visibility.allowedUserIds };
-            }
-            const [leadAgg, todayFollowupsCountRows, todayFollowupsRaw, upcomingFollowupsRaw, dealAggRes, recentActivitiesRes] = await Promise.all([
+            // 5) Recent activities — single SQL query with LEFT JOIN users (eliminates sequential populate round-trip)
+            const actParams = [orgId];
+            const actUserWhere = !visibility.isSuper
+                ? (actParams.push(visibility.allowedUserIds), `AND a.user_id = ANY($${actParams.length}::text[])`)
+                : '';
+            const recentActivitiesSql = `
+          SELECT
+            a.id,
+            a.organization_id,
+            a.record_id,
+            a.user_id,
+            a.type,
+            a.details,
+            a.created_at,
+            u.first_name AS u_first_name,
+            u.last_name AS u_last_name
+          FROM activities a
+          LEFT JOIN users u ON u.id = a.user_id
+          WHERE a.organization_id = $1
+            ${actUserWhere}
+          ORDER BY a.created_at DESC
+          LIMIT 10
+        `;
+            const [leadAgg, todayFollowupsRaw, upcomingFollowupsRaw, dealAggRes, recentActivitiesRaw] = await Promise.all([
                 (0, postgres_1.queryPg)(leadAggSql, leadAggParams).catch((err) => {
                     console.warn('[Dashboard] Lead status aggregation warning:', err.message);
                     return [];
-                }),
-                (0, postgres_1.queryPg)(fuCountSql, fuParams).catch((err) => {
-                    console.warn('[Dashboard] Followup count warning:', err.message);
-                    return [{ cnt: 0 }];
                 }),
                 (0, postgres_1.queryPg)(fuListSql, fuParams).catch((err) => {
                     console.warn('[Dashboard] Today followups list warning:', err.message);
@@ -238,16 +248,28 @@ router.get('/metrics', async (req, res) => {
                     return [];
                 }),
                 dealAggPromise,
-                Activity_1.default.find(activityQuery)
-                    .populate('userId', 'firstName lastName')
-                    .sort({ createdAt: -1 })
-                    .limit(10)
-                    .exec()
-                    .catch((err) => {
+                (0, postgres_1.queryPg)(recentActivitiesSql, actParams).catch((err) => {
                     console.warn('[Dashboard] Activity list warning:', err.message);
                     return [];
                 })
             ]);
+            const recentActivitiesRes = (recentActivitiesRaw || []).map((a) => ({
+                _id: a.id,
+                id: a.id,
+                organizationId: a.organization_id,
+                recordId: a.record_id,
+                type: a.type,
+                details: a.details,
+                createdAt: a.created_at,
+                userId: a.user_id
+                    ? {
+                        _id: a.user_id,
+                        id: a.user_id,
+                        firstName: a.u_first_name,
+                        lastName: a.u_last_name
+                    }
+                    : null
+            }));
             const mapFollowupRow = (row) => ({
                 _id: row.id,
                 id: row.id,
@@ -354,7 +376,7 @@ router.get('/metrics', async (req, res) => {
                 if (statusCounts[withS] === undefined)
                     statusCounts[withS] = count;
             });
-            const todayFollowupsCount = Number(todayFollowupsCountRows?.[0]?.cnt || 0);
+            const todayFollowupsCount = Number(todayFollowupsRaw?.[0]?.total_cnt || 0);
             const todayFollowupsList = (todayFollowupsRaw || []).map(mapFollowupRow);
             const upcomingFollowupsList = (upcomingFollowupsRaw || []).map(mapFollowupRow);
             const upcomingFollowupsCount = upcomingFollowupsList.length;

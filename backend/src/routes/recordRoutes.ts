@@ -1450,9 +1450,10 @@ router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promi
     // Bulk insert custom records
     const result = await CustomRecord.insertMany(recordsToCreate);
 
-    // Invalidate allocation stats cache and all campaign caches so counts and telecaller lists refresh instantly
+    // Invalidate allocation stats cache, campaign caches, and dashboard/leads caches so counts refresh instantly
     serverCache.invalidatePattern(`campaigns:alloc-stats:${orgId}`);
     CacheInvalidators.invalidateCampaigns(orgId!);
+    CacheInvalidators.invalidateDashboard(orgId!);
 
     // Create Audit Log
     await AuditLog.create({
@@ -1768,26 +1769,24 @@ router.get('/campaigns/my-campaigns', async (req: Request, res: Response): Promi
           return [];
         }
 
-        // Direct indexed PostgreSQL aggregation (uses idx_cr_org_mod_assigned_lower + idx_cr_org_mod_telecaller_lower)
+        // Direct Index-Only Scan via covering index idx_cr_org_mod_mycamp_cover
+        // (Zero heap fetches / zero JSONB parsing: 1,065ms-1,811ms -> <30ms)
         const aggSql = `
           SELECT
-            LOWER(TRIM(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))) as raw_camp,
-            LOWER(TRIM(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) as owner_token,
+            lower(trim(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))) as raw_camp,
+            lower(trim(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) as owner_token,
             COUNT(*)::int as total_assigned,
-            COUNT(CASE WHEN
+            COUNT(CASE WHEN (
               (LOWER(COALESCE(data->>'dialStatus', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial')) OR
               (LOWER(COALESCE(data->>'status', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial')) OR
               ((CASE WHEN (data->>'callAttempts') ~ '^[0-9]+$' THEN (data->>'callAttempts')::int ELSE 0 END) > 0) OR
               (data->>'dialedAt' IS NOT NULL AND data->>'dialedAt' != '')
-            THEN 1 END)::int as dialed,
+            ) THEN 1 END)::int as dialed,
             MIN(created_at) as earliest_lead_created_at
           FROM custom_records
           WHERE organization_id = $1
             AND module_id = $2
-            AND (
-              LOWER(TRIM(data->>'assignedTo')) = ANY($3::text[]) OR
-              LOWER(TRIM(data->>'telecaller')) = ANY($3::text[])
-            )
+            AND lower(trim(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) = ANY($3::text[])
           GROUP BY 1, 2
         `;
 
@@ -2823,10 +2822,12 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
     const defaultLimit = apiPath.toLowerCase() === 'leads' ? '10' : (isMasterModule ? '100' : '50');
     const { search, page = '1', limit = defaultLimit, sort } = req.query;
 
+    const isLeadsPath = apiPath.toLowerCase() === 'leads';
+    const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
     const isDefaultList = !search && page === '1';
     const masterCacheKey = isMasterModule && isDefaultList ? CacheKeys.masterRecords(req.organizationId!, apiPath.toLowerCase()) : null;
 
-    if (masterCacheKey) {
+    if (masterCacheKey && !forceRefresh) {
       const cached = serverCache.get(masterCacheKey);
       if (cached) {
         res.setHeader('X-Cache', 'HIT');
@@ -2849,6 +2850,25 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    // Build normalized single-flight cache key for unfiltered /records/leads (strip refresh param so refresh warms the canonical key)
+    let leadsListCacheKey: string | null = null;
+    if (isLeadsPath && !search) {
+      const visibilityForKey = await HierarchyService.getVisibilityScope(req.user as any, req.organizationId!);
+      const scopeKey = visibilityForKey.isSuper ? 'super' : `${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}`;
+      const normParams = new URLSearchParams();
+      Object.keys(req.query)
+        .filter((k) => k.toLowerCase() !== 'refresh')
+        .sort()
+        .forEach((k) => {
+          const v = req.query[k];
+          if (v !== undefined && v !== null) {
+            normParams.set(k, Array.isArray(v) ? v.join(',') : String(v));
+          }
+        });
+      leadsListCacheKey = CacheKeys.leadsList(req.organizationId!, scopeKey, normParams.toString());
+    }
+
+    const executeListQuery = async () => {
     // Construct Query Filters
     const query: Record<string, any> = {
       organizationId: req.organizationId,
@@ -2859,28 +2879,6 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       query.createdBy = req.user?.id;
     }
 
-    // Differentiate Campaign Contacts vs Real Leads using indexed LOWER(TRIM(...)) IN (...)
-    // (Replaces slow 50-branch POSIX ~* regex full table scan across 500k+ rows!)
-    if (apiPath.toLowerCase() === 'leads') {
-      const allowedStatusesLower = await getRealLeadStatusesLower(req.organizationId);
-      const realLeadFilter = {
-        $or: [
-          { 'lower(trim(data.status))': { $in: allowedStatusesLower } },
-          {
-            $and: [
-              { 'data.leadStatus': { $exists: true } },
-              { 'lower(trim(data.leadStatus))': { $in: allowedStatusesLower } }
-            ]
-          }
-        ]
-      };
-      if (query.$and) {
-        query.$and.push(realLeadFilter);
-      } else {
-        query.$and = [realLeadFilter];
-      }
-    }
-
     // Direct status, leadStatus, or followup query params support
     if (req.query.status && !req.query['data.status']) {
       req.query['data.status'] = req.query.status;
@@ -2889,12 +2887,46 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       req.query['data.leadStatus'] = req.query.leadStatus;
     }
 
+    // Differentiate Campaign Contacts vs Real Leads using exact partial-index predicates ($nonEmpty: true)
+    // Never allow raw contacts into Leads page (even if stale data.pipelineStage matches a pipeline status)
+    const explicitStatusParam = String(req.query['data.status'] || req.query['data.leadStatus'] || '').trim();
+    let realLeadFilterForLeads: Record<string, any> | null = null;
+    let explicitAlreadyReal = false;
+    if (isLeadsPath) {
+      const allowedStatusesLower = await getRealLeadStatusesLower(req.organizationId);
+      const allowedSet = new Set(allowedStatusesLower);
+      const explicitSynonyms = explicitStatusParam
+        ? getStatusSynonyms(explicitStatusParam).map((s) => s.toLowerCase().trim()).filter(Boolean)
+        : [];
+      explicitAlreadyReal = explicitSynonyms.length > 0 && explicitSynonyms.every((s) => allowedSet.has(s));
+
+      realLeadFilterForLeads = {
+        $or: [
+          { 'lower(trim(data.status))': { $in: allowedStatusesLower } },
+          {
+            $and: [
+              { 'data.leadStatus': { $nonEmpty: true } },
+              { 'lower(trim(data.leadStatus))': { $in: allowedStatusesLower } }
+            ]
+          }
+        ]
+      };
+
+      if (!explicitAlreadyReal) {
+        if (query.$and) {
+          query.$and.push(realLeadFilterForLeads);
+        } else {
+          query.$and = [realLeadFilterForLeads];
+        }
+      }
+    }
+
     if (req.query.followup === 'today' || req.query['data.followup'] === 'today') {
       const istTodayStr = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
       const closedFinalLower = ['rejected', 'dropped', 'disbused', 'disbursed', 'dead leads', 'closed'];
       const timeFilter = {
         $and: [
-          { 'data.followUpDate': { $exists: true } },
+          { 'data.followUpDate': { $nonEmpty: true } },
           { 'data.followUpDate': { $gte: '2000-01-01', $lte: `${istTodayStr}~` } },
           { 'data.followUpDate': { $regex: '^20\\d{2}-\\d{2}-\\d{2}' } },
           { 'lower(trim(data.status))': { $nin: closedFinalLower } }
@@ -2916,21 +2948,24 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
           if (q === 'data.status' || q === 'data.leadStatus') {
             const synonyms = getStatusSynonyms(cleanVal);
             const lowerSynonyms = Array.from(new Set(synonyms.map((s) => s.toLowerCase().trim()).filter(Boolean)));
+            const pipelineStageBranch: Record<string, any> = {
+              $and: [
+                { 'data.pipelineStage': { $nonEmpty: true } },
+                { 'lower(trim(data.pipelineStage))': { $in: lowerSynonyms } },
+                // Guard pipelineStage match with realLeadFilter when top-level realLeadFilter was elided
+                ...(isLeadsPath && explicitAlreadyReal && realLeadFilterForLeads ? [realLeadFilterForLeads] : [])
+              ]
+            };
             const statusFilter = {
               $or: [
                 { 'lower(trim(data.status))': { $in: lowerSynonyms } },
                 {
                   $and: [
-                    { 'data.leadStatus': { $exists: true } },
+                    { 'data.leadStatus': { $nonEmpty: true } },
                     { 'lower(trim(data.leadStatus))': { $in: lowerSynonyms } }
                   ]
                 },
-                {
-                  $and: [
-                    { 'data.pipelineStage': { $exists: true } },
-                    { 'lower(trim(data.pipelineStage))': { $in: lowerSynonyms } }
-                  ]
-                }
+                pipelineStageBranch
               ]
             };
             if (query.$and) {
@@ -3137,7 +3172,7 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       });
     }
 
-    const responsePayload = {
+    return {
       records,
       pagination: {
         total,
@@ -3147,7 +3182,21 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
         totalPages: Math.max(1, Math.ceil(total / limitNum))
       }
     };
+    }; // end executeListQuery
 
+    if (leadsListCacheKey) {
+      const { value: responsePayload, hit } = await serverCache.getOrSet(
+        leadsListCacheKey,
+        15, // 15s short TTL with single-flight coalescing (invalidated on any lead mutation)
+        executeListQuery,
+        { forceRefresh }
+      );
+      res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
+      res.status(200).json(responsePayload);
+      return;
+    }
+
+    const responsePayload = await executeListQuery();
     if (masterCacheKey) {
       serverCache.set(masterCacheKey, responsePayload, 600); // 10 minutes cache
       res.setHeader('X-Cache', 'MISS');

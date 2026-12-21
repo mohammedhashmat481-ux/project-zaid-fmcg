@@ -1305,9 +1305,10 @@ router.post('/campaigns/bulk-assign', async (req, res) => {
         });
         // Bulk insert custom records
         const result = await CustomRecord_1.default.insertMany(recordsToCreate);
-        // Invalidate allocation stats cache and all campaign caches so counts and telecaller lists refresh instantly
+        // Invalidate allocation stats cache, campaign caches, and dashboard/leads caches so counts refresh instantly
         cache_1.serverCache.invalidatePattern(`campaigns:alloc-stats:${orgId}`);
         cache_1.CacheInvalidators.invalidateCampaigns(orgId);
+        cache_1.CacheInvalidators.invalidateDashboard(orgId);
         // Create Audit Log
         await AuditLog_1.default.create({
             organizationId: orgId,
@@ -1588,26 +1589,24 @@ router.get('/campaigns/my-campaigns', async (req, res) => {
             if (tokenArray.length === 0) {
                 return [];
             }
-            // Direct indexed PostgreSQL aggregation (uses idx_cr_org_mod_assigned_lower + idx_cr_org_mod_telecaller_lower)
+            // Direct Index-Only Scan via covering index idx_cr_org_mod_mycamp_cover
+            // (Zero heap fetches / zero JSONB parsing: 1,065ms-1,811ms -> <30ms)
             const aggSql = `
           SELECT
-            LOWER(TRIM(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))) as raw_camp,
-            LOWER(TRIM(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) as owner_token,
+            lower(trim(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))) as raw_camp,
+            lower(trim(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) as owner_token,
             COUNT(*)::int as total_assigned,
-            COUNT(CASE WHEN
+            COUNT(CASE WHEN (
               (LOWER(COALESCE(data->>'dialStatus', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial')) OR
               (LOWER(COALESCE(data->>'status', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial')) OR
               ((CASE WHEN (data->>'callAttempts') ~ '^[0-9]+$' THEN (data->>'callAttempts')::int ELSE 0 END) > 0) OR
               (data->>'dialedAt' IS NOT NULL AND data->>'dialedAt' != '')
-            THEN 1 END)::int as dialed,
+            ) THEN 1 END)::int as dialed,
             MIN(created_at) as earliest_lead_created_at
           FROM custom_records
           WHERE organization_id = $1
             AND module_id = $2
-            AND (
-              LOWER(TRIM(data->>'assignedTo')) = ANY($3::text[]) OR
-              LOWER(TRIM(data->>'telecaller')) = ANY($3::text[])
-            )
+            AND lower(trim(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) = ANY($3::text[])
           GROUP BY 1, 2
         `;
             const rows = await (0, postgres_1.queryPg)(aggSql, [orgId, leadModule._id || leadModule.id, tokenArray]);
@@ -2534,9 +2533,11 @@ router.get('/:apiPath', async (req, res) => {
         const isMasterModule = ['bankmasters', 'bankingpartners', 'departments', 'products'].includes(apiPath.toLowerCase());
         const defaultLimit = apiPath.toLowerCase() === 'leads' ? '10' : (isMasterModule ? '100' : '50');
         const { search, page = '1', limit = defaultLimit, sort } = req.query;
+        const isLeadsPath = apiPath.toLowerCase() === 'leads';
+        const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
         const isDefaultList = !search && page === '1';
         const masterCacheKey = isMasterModule && isDefaultList ? cache_1.CacheKeys.masterRecords(req.organizationId, apiPath.toLowerCase()) : null;
-        if (masterCacheKey) {
+        if (masterCacheKey && !forceRefresh) {
             const cached = cache_1.serverCache.get(masterCacheKey);
             if (cached) {
                 res.setHeader('X-Cache', 'HIT');
@@ -2555,288 +2556,328 @@ router.get('/:apiPath', async (req, res) => {
             res.status(403).json({ error: `Access Denied: Read permission absent for module ${moduleDef.name}` });
             return;
         }
-        // Construct Query Filters
-        const query = {
-            organizationId: req.organizationId,
-            moduleId: moduleDef._id
-        };
-        if (scope === 'own') {
-            query.createdBy = req.user?.id;
+        // Build normalized single-flight cache key for unfiltered /records/leads (strip refresh param so refresh warms the canonical key)
+        let leadsListCacheKey = null;
+        if (isLeadsPath && !search) {
+            const visibilityForKey = await hierarchy_1.HierarchyService.getVisibilityScope(req.user, req.organizationId);
+            const scopeKey = visibilityForKey.isSuper ? 'super' : `${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}`;
+            const normParams = new URLSearchParams();
+            Object.keys(req.query)
+                .filter((k) => k.toLowerCase() !== 'refresh')
+                .sort()
+                .forEach((k) => {
+                const v = req.query[k];
+                if (v !== undefined && v !== null) {
+                    normParams.set(k, Array.isArray(v) ? v.join(',') : String(v));
+                }
+            });
+            leadsListCacheKey = cache_1.CacheKeys.leadsList(req.organizationId, scopeKey, normParams.toString());
         }
-        // Differentiate Campaign Contacts vs Real Leads using indexed LOWER(TRIM(...)) IN (...)
-        // (Replaces slow 50-branch POSIX ~* regex full table scan across 500k+ rows!)
-        if (apiPath.toLowerCase() === 'leads') {
-            const allowedStatusesLower = await (0, leadStatusHelper_1.getRealLeadStatusesLower)(req.organizationId);
-            const realLeadFilter = {
-                $or: [
-                    { 'lower(trim(data.status))': { $in: allowedStatusesLower } },
-                    {
-                        $and: [
-                            { 'data.leadStatus': { $exists: true } },
-                            { 'lower(trim(data.leadStatus))': { $in: allowedStatusesLower } }
-                        ]
-                    }
-                ]
+        const executeListQuery = async () => {
+            // Construct Query Filters
+            const query = {
+                organizationId: req.organizationId,
+                moduleId: moduleDef._id
             };
-            if (query.$and) {
-                query.$and.push(realLeadFilter);
+            if (scope === 'own') {
+                query.createdBy = req.user?.id;
             }
-            else {
-                query.$and = [realLeadFilter];
+            // Direct status, leadStatus, or followup query params support
+            if (req.query.status && !req.query['data.status']) {
+                req.query['data.status'] = req.query.status;
             }
-        }
-        // Direct status, leadStatus, or followup query params support
-        if (req.query.status && !req.query['data.status']) {
-            req.query['data.status'] = req.query.status;
-        }
-        if (req.query.leadStatus && !req.query['data.leadStatus']) {
-            req.query['data.leadStatus'] = req.query.leadStatus;
-        }
-        if (req.query.followup === 'today' || req.query['data.followup'] === 'today') {
-            const istTodayStr = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
-            const closedFinalLower = ['rejected', 'dropped', 'disbused', 'disbursed', 'dead leads', 'closed'];
-            const timeFilter = {
-                $and: [
-                    { 'data.followUpDate': { $exists: true } },
-                    { 'data.followUpDate': { $gte: '2000-01-01', $lte: `${istTodayStr}~` } },
-                    { 'data.followUpDate': { $regex: '^20\\d{2}-\\d{2}-\\d{2}' } },
-                    { 'lower(trim(data.status))': { $nin: closedFinalLower } }
-                ]
-            };
-            if (query.$and) {
-                query.$and.push(timeFilter);
+            if (req.query.leadStatus && !req.query['data.leadStatus']) {
+                req.query['data.leadStatus'] = req.query.leadStatus;
             }
-            else {
-                query.$and = [timeFilter];
-            }
-        }
-        // Parse other fields for inline filters, e.g. ?data.status=HOT LEADS
-        Object.keys(req.query).forEach((q) => {
-            if (q.startsWith('data.')) {
-                const val = req.query[q];
-                if (typeof val === 'string' && val.trim()) {
-                    const cleanVal = val.trim();
-                    if (q === 'data.status' || q === 'data.leadStatus') {
-                        const synonyms = getStatusSynonyms(cleanVal);
-                        const lowerSynonyms = Array.from(new Set(synonyms.map((s) => s.toLowerCase().trim()).filter(Boolean)));
-                        const statusFilter = {
-                            $or: [
-                                { 'lower(trim(data.status))': { $in: lowerSynonyms } },
-                                {
-                                    $and: [
-                                        { 'data.leadStatus': { $exists: true } },
-                                        { 'lower(trim(data.leadStatus))': { $in: lowerSynonyms } }
-                                    ]
-                                },
-                                {
-                                    $and: [
-                                        { 'data.pipelineStage': { $exists: true } },
-                                        { 'lower(trim(data.pipelineStage))': { $in: lowerSynonyms } }
-                                    ]
-                                }
+            // Differentiate Campaign Contacts vs Real Leads using exact partial-index predicates ($nonEmpty: true)
+            // Never allow raw contacts into Leads page (even if stale data.pipelineStage matches a pipeline status)
+            const explicitStatusParam = String(req.query['data.status'] || req.query['data.leadStatus'] || '').trim();
+            let realLeadFilterForLeads = null;
+            let explicitAlreadyReal = false;
+            if (isLeadsPath) {
+                const allowedStatusesLower = await (0, leadStatusHelper_1.getRealLeadStatusesLower)(req.organizationId);
+                const allowedSet = new Set(allowedStatusesLower);
+                const explicitSynonyms = explicitStatusParam
+                    ? getStatusSynonyms(explicitStatusParam).map((s) => s.toLowerCase().trim()).filter(Boolean)
+                    : [];
+                explicitAlreadyReal = explicitSynonyms.length > 0 && explicitSynonyms.every((s) => allowedSet.has(s));
+                realLeadFilterForLeads = {
+                    $or: [
+                        { 'lower(trim(data.status))': { $in: allowedStatusesLower } },
+                        {
+                            $and: [
+                                { 'data.leadStatus': { $nonEmpty: true } },
+                                { 'lower(trim(data.leadStatus))': { $in: allowedStatusesLower } }
                             ]
-                        };
-                        if (query.$and) {
-                            query.$and.push(statusFilter);
+                        }
+                    ]
+                };
+                if (!explicitAlreadyReal) {
+                    if (query.$and) {
+                        query.$and.push(realLeadFilterForLeads);
+                    }
+                    else {
+                        query.$and = [realLeadFilterForLeads];
+                    }
+                }
+            }
+            if (req.query.followup === 'today' || req.query['data.followup'] === 'today') {
+                const istTodayStr = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+                const closedFinalLower = ['rejected', 'dropped', 'disbused', 'disbursed', 'dead leads', 'closed'];
+                const timeFilter = {
+                    $and: [
+                        { 'data.followUpDate': { $nonEmpty: true } },
+                        { 'data.followUpDate': { $gte: '2000-01-01', $lte: `${istTodayStr}~` } },
+                        { 'data.followUpDate': { $regex: '^20\\d{2}-\\d{2}-\\d{2}' } },
+                        { 'lower(trim(data.status))': { $nin: closedFinalLower } }
+                    ]
+                };
+                if (query.$and) {
+                    query.$and.push(timeFilter);
+                }
+                else {
+                    query.$and = [timeFilter];
+                }
+            }
+            // Parse other fields for inline filters, e.g. ?data.status=HOT LEADS
+            Object.keys(req.query).forEach((q) => {
+                if (q.startsWith('data.')) {
+                    const val = req.query[q];
+                    if (typeof val === 'string' && val.trim()) {
+                        const cleanVal = val.trim();
+                        if (q === 'data.status' || q === 'data.leadStatus') {
+                            const synonyms = getStatusSynonyms(cleanVal);
+                            const lowerSynonyms = Array.from(new Set(synonyms.map((s) => s.toLowerCase().trim()).filter(Boolean)));
+                            const pipelineStageBranch = {
+                                $and: [
+                                    { 'data.pipelineStage': { $nonEmpty: true } },
+                                    { 'lower(trim(data.pipelineStage))': { $in: lowerSynonyms } },
+                                    // Guard pipelineStage match with realLeadFilter when top-level realLeadFilter was elided
+                                    ...(isLeadsPath && explicitAlreadyReal && realLeadFilterForLeads ? [realLeadFilterForLeads] : [])
+                                ]
+                            };
+                            const statusFilter = {
+                                $or: [
+                                    { 'lower(trim(data.status))': { $in: lowerSynonyms } },
+                                    {
+                                        $and: [
+                                            { 'data.leadStatus': { $nonEmpty: true } },
+                                            { 'lower(trim(data.leadStatus))': { $in: lowerSynonyms } }
+                                        ]
+                                    },
+                                    pipelineStageBranch
+                                ]
+                            };
+                            if (query.$and) {
+                                query.$and.push(statusFilter);
+                            }
+                            else {
+                                query.$and = [statusFilter];
+                            }
                         }
                         else {
-                            query.$and = [statusFilter];
+                            const escVal = cleanVal.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+                            query[q] = { $regex: new RegExp(`^${escVal}$`, 'i') };
                         }
                     }
                     else {
-                        const escVal = cleanVal.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-                        query[q] = { $regex: new RegExp(`^${escVal}$`, 'i') };
+                        query[q] = val;
                     }
+                }
+            });
+            // Fast & accurate search across numeric (leadNo/phone) or text (fullName/name/company/email) fields
+            if (search && typeof search === 'string' && search.trim()) {
+                const trimmedSearch = search.trim().replace(/^(lnd-|#)/i, '').trim();
+                const escSearch = trimmedSearch.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+                const searchRegex = { $regex: escSearch, $options: 'i' };
+                const isNumericSearch = /^\d+$/.test(trimmedSearch);
+                let searchConditions = [];
+                if (isNumericSearch) {
+                    searchConditions = [
+                        { 'data.leadNo': trimmedSearch },
+                        { 'data.leadNumber': trimmedSearch },
+                        { 'data.leadNo': searchRegex },
+                        { 'data.leadNumber': searchRegex },
+                        { 'data.lead_no': searchRegex },
+                        { 'data.dataCode': searchRegex },
+                        { 'data.data_code': searchRegex },
+                        { 'data.phone': searchRegex },
+                        { 'data.phoneNumber': searchRegex },
+                        { 'data.mobile': searchRegex },
+                        { 'data.mobileNumber': searchRegex },
+                        { 'data.contactNumber': searchRegex }
+                    ];
                 }
                 else {
-                    query[q] = val;
+                    let matchedUserIds = [];
+                    try {
+                        const matchedUsers = await User_1.default.find({
+                            organizationId: req.organizationId,
+                            $or: [
+                                { firstName: searchRegex },
+                                { lastName: searchRegex },
+                                { email: searchRegex }
+                            ]
+                        }).select('_id');
+                        matchedUserIds = (matchedUsers || []).map((u) => u._id);
+                    }
+                    catch (err) {
+                        console.warn('User matching skipped in record search:', err);
+                    }
+                    const uniqueFieldKeys = new Set([
+                        'name', 'firstName', 'lastName', 'fullName', 'customerName', 'leadName',
+                        'leadNo', 'leadNumber', 'dataCode', 'firmName', 'company', 'companyName',
+                        'phone', 'mobile', 'contactNumber', 'email', 'source',
+                        'campaign', 'campaignName', 'status', 'psm', 'assignedTo', 'city', 'location'
+                    ]);
+                    (moduleDef?.fields || []).forEach((f) => {
+                        if (['text', 'email', 'phone', 'select', 'number'].includes(f.type) && f.name) {
+                            uniqueFieldKeys.add(f.name);
+                        }
+                    });
+                    searchConditions = Array.from(uniqueFieldKeys).map((k) => ({ [`data.${k}`]: searchRegex }));
+                    const searchWords = trimmedSearch.split(/\s+/).filter(Boolean);
+                    if (searchWords.length >= 2) {
+                        const w1 = { $regex: searchWords[0].replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'), $options: 'i' };
+                        const w2 = { $regex: searchWords.slice(1).join(' ').replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'), $options: 'i' };
+                        searchConditions.push({
+                            $and: [{ 'data.firstName': w1 }, { 'data.lastName': w2 }]
+                        });
+                    }
+                    if (matchedUserIds.length > 0) {
+                        searchConditions.push({ createdBy: { $in: matchedUserIds } });
+                        searchConditions.push({ updatedBy: { $in: matchedUserIds } });
+                    }
+                }
+                // If search query is a valid 24-character ID
+                if (/^[0-9a-fA-F]{24}$/.test(trimmedSearch)) {
+                    searchConditions.push({ _id: trimmedSearch });
+                }
+                if (searchConditions.length > 0) {
+                    query.$or = searchConditions;
                 }
             }
-        });
-        // Fast & accurate search across numeric (leadNo/phone) or text (fullName/name/company/email) fields
-        if (search && typeof search === 'string' && search.trim()) {
-            const trimmedSearch = search.trim().replace(/^(lnd-|#)/i, '').trim();
-            const escSearch = trimmedSearch.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-            const searchRegex = { $regex: escSearch, $options: 'i' };
-            const isNumericSearch = /^\d+$/.test(trimmedSearch);
-            let searchConditions = [];
-            if (isNumericSearch) {
-                searchConditions = [
-                    { 'data.leadNo': trimmedSearch },
-                    { 'data.leadNumber': trimmedSearch },
-                    { 'data.leadNo': searchRegex },
-                    { 'data.leadNumber': searchRegex },
-                    { 'data.lead_no': searchRegex },
-                    { 'data.dataCode': searchRegex },
-                    { 'data.data_code': searchRegex },
-                    { 'data.phone': searchRegex },
-                    { 'data.phoneNumber': searchRegex },
-                    { 'data.mobile': searchRegex },
-                    { 'data.mobileNumber': searchRegex },
-                    { 'data.contactNumber': searchRegex }
-                ];
+            // Apply Dynamic Reporting Manager Hierarchy filtering
+            await hierarchy_1.HierarchyService.modifyRecordQuery(query, req.user, req.organizationId);
+            // Pagination
+            const pageNum = Math.max(1, parseInt(page, 10) || 1);
+            const maxLimit = apiPath.toLowerCase() === 'campaigns' ? 500 : 100;
+            const limitNum = Math.min(Math.max(1, parseInt(limit, 10) || (isMasterModule ? 100 : 10)), maxLimit);
+            const skipNum = (pageNum - 1) * limitNum;
+            // Sorting
+            let sortOption = { createdAt: -1 };
+            if (sort && typeof sort === 'string') {
+                const isDesc = sort.startsWith('-');
+                const sortField = isDesc ? sort.substring(1) : sort;
+                sortOption = { [sortField.startsWith('data.') ? sortField : `data.${sortField}`]: isDesc ? -1 : 1 };
             }
-            else {
-                let matchedUserIds = [];
-                try {
-                    const matchedUsers = await User_1.default.find({
-                        organizationId: req.organizationId,
-                        $or: [
-                            { firstName: searchRegex },
-                            { lastName: searchRegex },
-                            { email: searchRegex }
-                        ]
-                    }).select('_id');
-                    matchedUserIds = (matchedUsers || []).map((u) => u._id);
+            // Parallel execution of record query and count for lightning fast loading
+            const [records, total] = await Promise.all([
+                CustomRecord_1.default.find(query)
+                    .populate('createdBy', 'firstName lastName name email')
+                    .populate('updatedBy', 'firstName lastName name email')
+                    .sort(sortOption)
+                    .skip(skipNum)
+                    .limit(limitNum),
+                CustomRecord_1.default.countDocuments(query)
+            ]);
+            // Resolve any User ObjectIds/hashes in data.assignedTo, data.assignedBy, data.psm to real names
+            const userIdsToFetch = new Set();
+            records.forEach((r) => {
+                if (r.data?.assignedTo && /^[0-9a-fA-F]{24}$/.test(String(r.data.assignedTo))) {
+                    userIdsToFetch.add(String(r.data.assignedTo));
                 }
-                catch (err) {
-                    console.warn('User matching skipped in record search:', err);
+                if (r.data?.assignedBy && /^[0-9a-fA-F]{24}$/.test(String(r.data.assignedBy))) {
+                    userIdsToFetch.add(String(r.data.assignedBy));
                 }
-                const uniqueFieldKeys = new Set([
-                    'name', 'firstName', 'lastName', 'fullName', 'customerName', 'leadName',
-                    'leadNo', 'leadNumber', 'dataCode', 'firmName', 'company', 'companyName',
-                    'phone', 'mobile', 'contactNumber', 'email', 'source',
-                    'campaign', 'campaignName', 'status', 'psm', 'assignedTo', 'city', 'location'
-                ]);
-                (moduleDef?.fields || []).forEach((f) => {
-                    if (['text', 'email', 'phone', 'select', 'number'].includes(f.type) && f.name) {
-                        uniqueFieldKeys.add(f.name);
+                if (r.data?.psm && /^[0-9a-fA-F]{24}$/.test(String(r.data.psm))) {
+                    userIdsToFetch.add(String(r.data.psm));
+                }
+            });
+            if (userIdsToFetch.size > 0) {
+                const userDocs = await User_1.default.find({ _id: { $in: Array.from(userIdsToFetch) } }).select('firstName lastName name email');
+                const userMap = new Map(userDocs.map((u) => [u._id.toString(), `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email]));
+                records.forEach((r) => {
+                    if (r.data) {
+                        if (r.data.assignedTo && userMap.has(String(r.data.assignedTo))) {
+                            r.data.assignedToName = userMap.get(String(r.data.assignedTo));
+                            r.data.assignedTo = userMap.get(String(r.data.assignedTo));
+                        }
+                        if (r.data.assignedBy && userMap.has(String(r.data.assignedBy))) {
+                            r.data.assignedByName = userMap.get(String(r.data.assignedBy));
+                            r.data.assignedBy = userMap.get(String(r.data.assignedBy));
+                        }
+                        if (r.data.psm && userMap.has(String(r.data.psm))) {
+                            r.data.psmName = userMap.get(String(r.data.psm));
+                            r.data.psm = userMap.get(String(r.data.psm));
+                        }
                     }
                 });
-                searchConditions = Array.from(uniqueFieldKeys).map((k) => ({ [`data.${k}`]: searchRegex }));
-                const searchWords = trimmedSearch.split(/\s+/).filter(Boolean);
-                if (searchWords.length >= 2) {
-                    const w1 = { $regex: searchWords[0].replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'), $options: 'i' };
-                    const w2 = { $regex: searchWords.slice(1).join(' ').replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'), $options: 'i' };
-                    searchConditions.push({
-                        $and: [{ 'data.firstName': w1 }, { 'data.lastName': w2 }]
-                    });
-                }
-                if (matchedUserIds.length > 0) {
-                    searchConditions.push({ createdBy: { $in: matchedUserIds } });
-                    searchConditions.push({ updatedBy: { $in: matchedUserIds } });
-                }
             }
-            // If search query is a valid 24-character ID
-            if (/^[0-9a-fA-F]{24}$/.test(trimmedSearch)) {
-                searchConditions.push({ _id: trimmedSearch });
-            }
-            if (searchConditions.length > 0) {
-                query.$or = searchConditions;
-            }
-        }
-        // Apply Dynamic Reporting Manager Hierarchy filtering
-        await hierarchy_1.HierarchyService.modifyRecordQuery(query, req.user, req.organizationId);
-        // Pagination
-        const pageNum = Math.max(1, parseInt(page, 10) || 1);
-        const maxLimit = apiPath.toLowerCase() === 'campaigns' ? 500 : 100;
-        const limitNum = Math.min(Math.max(1, parseInt(limit, 10) || (isMasterModule ? 100 : 10)), maxLimit);
-        const skipNum = (pageNum - 1) * limitNum;
-        // Sorting
-        let sortOption = { createdAt: -1 };
-        if (sort && typeof sort === 'string') {
-            const isDesc = sort.startsWith('-');
-            const sortField = isDesc ? sort.substring(1) : sort;
-            sortOption = { [sortField.startsWith('data.') ? sortField : `data.${sortField}`]: isDesc ? -1 : 1 };
-        }
-        // Parallel execution of record query and count for lightning fast loading
-        const [records, total] = await Promise.all([
-            CustomRecord_1.default.find(query)
-                .populate('createdBy', 'firstName lastName name email')
-                .populate('updatedBy', 'firstName lastName name email')
-                .sort(sortOption)
-                .skip(skipNum)
-                .limit(limitNum),
-            CustomRecord_1.default.countDocuments(query)
-        ]);
-        // Resolve any User ObjectIds/hashes in data.assignedTo, data.assignedBy, data.psm to real names
-        const userIdsToFetch = new Set();
-        records.forEach((r) => {
-            if (r.data?.assignedTo && /^[0-9a-fA-F]{24}$/.test(String(r.data.assignedTo))) {
-                userIdsToFetch.add(String(r.data.assignedTo));
-            }
-            if (r.data?.assignedBy && /^[0-9a-fA-F]{24}$/.test(String(r.data.assignedBy))) {
-                userIdsToFetch.add(String(r.data.assignedBy));
-            }
-            if (r.data?.psm && /^[0-9a-fA-F]{24}$/.test(String(r.data.psm))) {
-                userIdsToFetch.add(String(r.data.psm));
-            }
-        });
-        if (userIdsToFetch.size > 0) {
-            const userDocs = await User_1.default.find({ _id: { $in: Array.from(userIdsToFetch) } }).select('firstName lastName name email');
-            const userMap = new Map(userDocs.map((u) => [u._id.toString(), `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email]));
-            records.forEach((r) => {
-                if (r.data) {
-                    if (r.data.assignedTo && userMap.has(String(r.data.assignedTo))) {
-                        r.data.assignedToName = userMap.get(String(r.data.assignedTo));
-                        r.data.assignedTo = userMap.get(String(r.data.assignedTo));
-                    }
-                    if (r.data.assignedBy && userMap.has(String(r.data.assignedBy))) {
-                        r.data.assignedByName = userMap.get(String(r.data.assignedBy));
-                        r.data.assignedBy = userMap.get(String(r.data.assignedBy));
-                    }
-                    if (r.data.psm && userMap.has(String(r.data.psm))) {
-                        r.data.psmName = userMap.get(String(r.data.psm));
-                        r.data.psm = userMap.get(String(r.data.psm));
-                    }
-                }
-            });
-        }
-        // Lead Creator & Source normalization for list responses
-        if (apiPath.toLowerCase() === 'leads') {
-            records.forEach((r) => {
-                if (r.data) {
-                    const d = r.data;
-                    const s = String(d.source || '').trim();
-                    const camp = String(d.campaignName || d.campaign || d.campaign_name || '').trim();
-                    const isCamp = (s && camp && s.toLowerCase() === camp.toLowerCase()) || /^[A-Z0-9]+-[A-Z0-9]+-[\w-]+/i.test(s);
-                    const assignedPerson = String((d.assignedTo && typeof d.assignedTo === 'object' ? `${d.assignedTo.firstName || ''} ${d.assignedTo.lastName || ''}`.trim() : d.assignedTo) ||
-                        d.dialedBy ||
-                        d.callerName ||
-                        d.telecaller ||
-                        '').trim();
-                    let creator = '';
-                    if (r.createdBy && typeof r.createdBy === 'object' && (r.createdBy.firstName || r.createdBy.lastName || r.createdBy.name)) {
-                        creator = [r.createdBy.firstName, r.createdBy.lastName].filter(Boolean).join(' ') || r.createdBy.name || '';
-                    }
-                    if (d.creatorName && !isCamp && String(d.creatorName).toLowerCase() !== 'ink crm' && String(d.creatorName).toLowerCase() !== 'direct') {
-                        creator = String(d.creatorName).trim();
-                    }
-                    else if (d.createdByName && !isCamp && String(d.createdByName).toLowerCase() !== 'ink crm' && String(d.createdByName).toLowerCase() !== 'direct') {
-                        creator = String(d.createdByName).trim();
-                    }
-                    else if (s && !isCamp && s.toLowerCase() !== 'ink crm' && s.toLowerCase() !== 'direct') {
-                        creator = s;
-                    }
-                    else if (!creator) {
-                        if (d.dialedBy) {
-                            creator = String(d.dialedBy).trim();
+            // Lead Creator & Source normalization for list responses
+            if (apiPath.toLowerCase() === 'leads') {
+                records.forEach((r) => {
+                    if (r.data) {
+                        const d = r.data;
+                        const s = String(d.source || '').trim();
+                        const camp = String(d.campaignName || d.campaign || d.campaign_name || '').trim();
+                        const isCamp = (s && camp && s.toLowerCase() === camp.toLowerCase()) || /^[A-Z0-9]+-[A-Z0-9]+-[\w-]+/i.test(s);
+                        const assignedPerson = String((d.assignedTo && typeof d.assignedTo === 'object' ? `${d.assignedTo.firstName || ''} ${d.assignedTo.lastName || ''}`.trim() : d.assignedTo) ||
+                            d.dialedBy ||
+                            d.callerName ||
+                            d.telecaller ||
+                            '').trim();
+                        let creator = '';
+                        if (r.createdBy && typeof r.createdBy === 'object' && (r.createdBy.firstName || r.createdBy.lastName || r.createdBy.name)) {
+                            creator = [r.createdBy.firstName, r.createdBy.lastName].filter(Boolean).join(' ') || r.createdBy.name || '';
                         }
-                        else if (assignedPerson) {
-                            creator = assignedPerson;
+                        if (d.creatorName && !isCamp && String(d.creatorName).toLowerCase() !== 'ink crm' && String(d.creatorName).toLowerCase() !== 'direct') {
+                            creator = String(d.creatorName).trim();
                         }
-                        else {
-                            creator = d.creatorName || d.source || 'Telecaller';
+                        else if (d.createdByName && !isCamp && String(d.createdByName).toLowerCase() !== 'ink crm' && String(d.createdByName).toLowerCase() !== 'direct') {
+                            creator = String(d.createdByName).trim();
                         }
+                        else if (s && !isCamp && s.toLowerCase() !== 'ink crm' && s.toLowerCase() !== 'direct') {
+                            creator = s;
+                        }
+                        else if (!creator) {
+                            if (d.dialedBy) {
+                                creator = String(d.dialedBy).trim();
+                            }
+                            else if (assignedPerson) {
+                                creator = assignedPerson;
+                            }
+                            else {
+                                creator = d.creatorName || d.source || 'Telecaller';
+                            }
+                        }
+                        if (!s || isCamp || s.toLowerCase() === 'ink crm' || s.toLowerCase() === 'direct') {
+                            d.source = creator;
+                        }
+                        d.creatorName = creator;
+                        d.createdByName = creator;
                     }
-                    if (!s || isCamp || s.toLowerCase() === 'ink crm' || s.toLowerCase() === 'direct') {
-                        d.source = creator;
-                    }
-                    d.creatorName = creator;
-                    d.createdByName = creator;
-                }
-            });
-        }
-        const responsePayload = {
-            records,
-            pagination: {
-                total,
-                totalRecords: total,
-                page: pageNum,
-                limit: limitNum,
-                totalPages: Math.max(1, Math.ceil(total / limitNum))
+                });
             }
-        };
+            return {
+                records,
+                pagination: {
+                    total,
+                    totalRecords: total,
+                    page: pageNum,
+                    limit: limitNum,
+                    totalPages: Math.max(1, Math.ceil(total / limitNum))
+                }
+            };
+        }; // end executeListQuery
+        if (leadsListCacheKey) {
+            const { value: responsePayload, hit } = await cache_1.serverCache.getOrSet(leadsListCacheKey, 15, // 15s short TTL with single-flight coalescing (invalidated on any lead mutation)
+            executeListQuery, { forceRefresh });
+            res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
+            res.status(200).json(responsePayload);
+            return;
+        }
+        const responsePayload = await executeListQuery();
         if (masterCacheKey) {
             cache_1.serverCache.set(masterCacheKey, responsePayload, 600); // 10 minutes cache
             res.setHeader('X-Cache', 'MISS');

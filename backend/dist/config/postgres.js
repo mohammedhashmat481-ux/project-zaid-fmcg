@@ -546,6 +546,14 @@ const PERFORMANCE_INDEX_SPECS = [
     {
         name: 'idx_cr_org_mod_leadno_num',
         definition: `ON custom_records (organization_id, module_id, ((data->>'leadNo')::bigint) DESC) WHERE (data->>'leadNo') ~ '^[0-9]{1,18}$'`
+    },
+    {
+        name: 'idx_cr_org_mod_mycamp_cover',
+        definition: `ON custom_records (organization_id, module_id, lower(trim(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))), lower(trim(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))), ((LOWER(COALESCE(data->>'dialStatus', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial')) OR (LOWER(COALESCE(data->>'status', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial')) OR ((CASE WHEN (data->>'callAttempts') ~ '^[0-9]+$' THEN (data->>'callAttempts')::int ELSE 0 END) > 0) OR (data->>'dialedAt' IS NOT NULL AND data->>'dialedAt' != ''))) INCLUDE (created_at)`
+    },
+    {
+        name: 'idx_cr_org_mod_status_created',
+        definition: `ON custom_records (organization_id, module_id, lower(trim(data->>'status')), created_at DESC)`
     }
 ];
 /**

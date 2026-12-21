@@ -283,19 +283,8 @@ router.post('/login', async (req, res) => {
             });
             return;
         }
-        // ── Step 2: Location verification & Dynamic currentLocation Update ──────
+        // ── Step 2: Location verification FIRST, then update currentLocation only on pass ──────
         const isLocationSkipped = !!(user.skipLocation || user.locationVerificationSkipped);
-        // Update user's current GPS location on successful authentication attempt
-        if (typeof latitude === 'number' && typeof longitude === 'number') {
-            const address = await (0, geocoding_1.reverseGeocode)(latitude, longitude);
-            user.currentLocation = {
-                latitude,
-                longitude,
-                address,
-                lastUpdated: new Date()
-            };
-            user.locationVerificationSkipped = isLocationSkipped;
-        }
         if (!isLocationSkipped && regLoc && typeof regLoc.latitude === 'number' && typeof regLoc.longitude === 'number') {
             if (typeof latitude !== 'number' || typeof longitude !== 'number') {
                 res.status(200).json({
@@ -308,7 +297,7 @@ router.post('/login', async (req, res) => {
             const allowedRadius = user.locationRadius || 100;
             if (distance > allowedRadius) {
                 console.warn(`[AUTH] Location mismatch for ${email}: distance=${distance.toFixed(1)}m, allowed=${allowedRadius}m at ${new Date().toISOString()}`);
-                await user.save();
+                // Do NOT overwrite user.currentLocation on failed LOCATION_MISMATCH attempts
                 res.status(403).json({
                     error: `Login denied: You are not at the registered location. You are ${Math.round(distance)}m away (allowed: ${allowedRadius}m).`,
                     code: 'LOCATION_MISMATCH',
@@ -317,6 +306,24 @@ router.post('/login', async (req, res) => {
                 });
                 return;
             }
+        }
+        // Location check passed (or skipped) — safely update user's current GPS location
+        // Skip slow external reverseGeocode if coordinates barely moved (~20m) and cached address exists
+        if (typeof latitude === 'number' && typeof longitude === 'number') {
+            const prevLoc = user.currentLocation;
+            const sameSpot = prevLoc?.address &&
+                typeof prevLoc.latitude === 'number' &&
+                typeof prevLoc.longitude === 'number' &&
+                Math.abs(prevLoc.latitude - latitude) < 0.0002 &&
+                Math.abs(prevLoc.longitude - longitude) < 0.0002;
+            const address = sameSpot ? prevLoc.address : await (0, geocoding_1.reverseGeocode)(latitude, longitude);
+            user.currentLocation = {
+                latitude,
+                longitude,
+                address,
+                lastUpdated: new Date()
+            };
+            user.locationVerificationSkipped = isLocationSkipped;
         }
         await user.save();
         // ── Step 3: Issue face MFA temp token (always required if enrolled) ──────
