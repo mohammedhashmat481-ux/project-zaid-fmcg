@@ -79,6 +79,82 @@ export default function Dashboard() {
     setRevealedPhones(prev => ({ ...prev, [id]: !prev[id] }));
   };
 
+  // Download Today's Follow-ups ONLY (Excel .xlsx with full lead details)
+  const [downloadingFollowups, setDownloadingFollowups] = useState(false);
+  const handleDownloadTodayFollowups = async (e?: React.MouseEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (downloadingFollowups) return;
+    try {
+      setDownloadingFollowups(true);
+      const res = await api.get('/dashboard/today-followups/export');
+      const rows: any[] = res.data?.records || [];
+      const exportDate = res.data?.date || new Date().toISOString().slice(0, 10);
+
+      if (rows.length === 0) {
+        showToast("No today's follow-ups available to download.", 'info');
+        return;
+      }
+
+      const XLSX = await import('xlsx');
+      const sheetRows = rows.map((item, index) => ({
+        'S.No': index + 1,
+        'Lead No': item.leadNo || '',
+        'Customer Name': item.customerName || '',
+        'Phone': item.phone || '',
+        'Email': item.email || '',
+        'Company / Firm': item.company || '',
+        'Location': item.location || '',
+        'Status': item.status || '',
+        'Follow-up Date': item.followUpDate || '',
+        'Loan Type': item.loanType || '',
+        'Loan Amount': item.loanAmount || '',
+        'Bank Partner': item.bankPartner || '',
+        'Assigned To': item.assignedTo || '',
+        'PSM': item.psm || '',
+        'Created By': item.createdBy || '',
+        'Campaign': item.campaign || '',
+        'Case Details': item.caseDetails || '',
+        'Remarks / Notes': item.remarks || '',
+        'Created Date': item.createdAt ? formatDate(item.createdAt) : ''
+      }));
+
+      const worksheet = XLSX.utils.json_to_sheet(sheetRows);
+      worksheet['!cols'] = [
+        { wch: 6 },
+        { wch: 10 },
+        { wch: 24 },
+        { wch: 15 },
+        { wch: 24 },
+        { wch: 22 },
+        { wch: 18 },
+        { wch: 18 },
+        { wch: 15 },
+        { wch: 18 },
+        { wch: 14 },
+        { wch: 18 },
+        { wch: 20 },
+        { wch: 18 },
+        { wch: 20 },
+        { wch: 24 },
+        { wch: 26 },
+        { wch: 30 },
+        { wch: 14 }
+      ];
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, "Today's Followups");
+      XLSX.writeFile(workbook, `Todays_Followups_${exportDate}.xlsx`);
+      showToast(`Downloaded ${rows.length.toLocaleString('en-IN')} today's follow-ups.`, 'success');
+    } catch (err) {
+      console.error('Failed to download today followups:', err);
+      showToast("Failed to download today's follow-ups.", 'error');
+    } finally {
+      setDownloadingFollowups(false);
+    }
+  };
+
   const extractLeadPhone = (obj: any): string => {
     if (!obj || typeof obj !== 'object') return '';
     const direct = obj.phone || obj.mobile || obj.contactNumber || obj.mobileNo || obj.name_contact_num || obj.contact_num || obj.contactNum || obj.contact || obj.phoneNumber || obj.phone_number || obj.mobile_no || obj.contact_number;
@@ -601,18 +677,36 @@ export default function Dashboard() {
                 )}
               </div>
 
-              {/* Card Footer: Status Dot + Subtext + Arrow slide on hover */}
-              <div className="pt-2 border-t border-border-subtle/70 flex items-center justify-between mt-auto">
+              {/* Card Footer: Status Dot + Subtext + Download (TODAY'S FOLLOWUPS only) + Arrow */}
+              <div className="pt-2 border-t border-border-subtle/70 flex items-center justify-between gap-2 mt-auto">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <span 
-                    className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${tokens.dotClass}`} 
-                    style={{ backgroundColor: tokens.accentHex }} 
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${tokens.dotClass}`}
+                    style={{ backgroundColor: tokens.accentHex }}
                   />
                   <span className="text-[10.5px] font-medium text-content-muted truncate">
                     {metric.sub}
                   </span>
                 </div>
-                <Icons.ArrowRight className="w-3 h-3 text-content-muted transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-brand-500 flex-shrink-0" />
+                <div className="flex items-center gap-1.5 flex-shrink-0">
+                  {metric.rawName === "TODAY'S FOLLOWUPS" && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadTodayFollowups}
+                      disabled={isZero || downloadingFollowups}
+                      title={isZero ? "No follow-ups to download" : "Download Today's Follow-ups (Excel)"}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-control text-[10.5px] font-semibold bg-brand-500/10 text-brand-600 dark:text-brand-400 hover:bg-brand-500 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                    >
+                      {downloadingFollowups ? (
+                        <Icons.Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Icons.Download className="w-3 h-3" />
+                      )}
+                      <span>{downloadingFollowups ? 'Exporting...' : 'Download'}</span>
+                    </button>
+                  )}
+                  <Icons.ArrowRight className="w-3 h-3 text-content-muted transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-brand-500 flex-shrink-0" />
+                </div>
               </div>
             </Link>
           );
@@ -825,41 +919,60 @@ export default function Dashboard() {
             </div>
           </div>
 
-          {/* Segmented Pill Tabs */}
-          <div className="flex items-center bg-surface-raised border border-border-subtle p-1 rounded-control shadow-card">
-            <button
-              onClick={() => setFollowupTab('today')}
-              className={`px-3 py-1.5 rounded-control text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
-                followupTab === 'today'
-                  ? 'bg-surface-card text-brand-600 dark:text-brand-400 shadow-card'
-                  : 'text-content-secondary hover:text-content-primary'
-              }`}
-            >
-              <Icons.Calendar className="w-3.5 h-3.5" />
-              <span>Today's Followups</span>
-              <span className={`px-1.5 py-0.5 rounded-full text-[10px] tabular-nums font-mono ${
-                followupTab === 'today' ? 'bg-brand-500/10 text-brand-600 dark:text-brand-400 font-bold' : 'bg-surface-card text-content-muted'
-              }`}>
-                {metricsData?.todayFollowupsCount || 0}
-              </span>
-            </button>
+          {/* Segmented Pill Tabs + Download Button (Today's Followups ONLY) */}
+          <div className="flex flex-wrap items-center gap-2">
+            {followupTab === 'today' && (
+              <button
+                type="button"
+                onClick={handleDownloadTodayFollowups}
+                disabled={!(metricsData?.todayFollowupsCount > 0) || downloadingFollowups}
+                title="Download all Today's Follow-ups as Excel"
+                className="px-3 py-1.5 rounded-control text-xs font-semibold bg-brand-500 hover:bg-brand-600 text-brand-contrast disabled:opacity-40 disabled:cursor-not-allowed shadow-card transition-all flex items-center gap-1.5 cursor-pointer"
+              >
+                {downloadingFollowups ? (
+                  <Icons.Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Icons.Download className="w-3.5 h-3.5" />
+                )}
+                <span>{downloadingFollowups ? 'Downloading...' : 'Download Excel'}</span>
+              </button>
+            )}
 
-            <button
-              onClick={() => setFollowupTab('upcoming')}
-              className={`px-3 py-1.5 rounded-control text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
-                followupTab === 'upcoming'
-                  ? 'bg-surface-card text-brand-600 dark:text-brand-400 shadow-card'
-                  : 'text-content-secondary hover:text-content-primary'
-              }`}
-            >
-              <Icons.Clock className="w-3.5 h-3.5" />
-              <span>Upcoming Followups</span>
-              <span className={`px-1.5 py-0.5 rounded-full text-[10px] tabular-nums font-mono ${
-                followupTab === 'upcoming' ? 'bg-brand-500/10 text-brand-600 dark:text-brand-400 font-bold' : 'bg-surface-card text-content-muted'
-              }`}>
-                {metricsData?.upcomingFollowupsCount || 0}
-              </span>
-            </button>
+            <div className="flex items-center bg-surface-raised border border-border-subtle p-1 rounded-control shadow-card">
+              <button
+                onClick={() => setFollowupTab('today')}
+                className={`px-3 py-1.5 rounded-control text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
+                  followupTab === 'today'
+                    ? 'bg-surface-card text-brand-600 dark:text-brand-400 shadow-card'
+                    : 'text-content-secondary hover:text-content-primary'
+                }`}
+              >
+                <Icons.Calendar className="w-3.5 h-3.5" />
+                <span>Today's Followups</span>
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] tabular-nums font-mono ${
+                  followupTab === 'today' ? 'bg-brand-500/10 text-brand-600 dark:text-brand-400 font-bold' : 'bg-surface-card text-content-muted'
+                }`}>
+                  {metricsData?.todayFollowupsCount || 0}
+                </span>
+              </button>
+
+              <button
+                onClick={() => setFollowupTab('upcoming')}
+                className={`px-3 py-1.5 rounded-control text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
+                  followupTab === 'upcoming'
+                    ? 'bg-surface-card text-brand-600 dark:text-brand-400 shadow-card'
+                    : 'text-content-secondary hover:text-content-primary'
+                }`}
+              >
+                <Icons.Clock className="w-3.5 h-3.5" />
+                <span>Upcoming Followups</span>
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] tabular-nums font-mono ${
+                  followupTab === 'upcoming' ? 'bg-brand-500/10 text-brand-600 dark:text-brand-400 font-bold' : 'bg-surface-card text-content-muted'
+                }`}>
+                  {metricsData?.upcomingFollowupsCount || 0}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
         

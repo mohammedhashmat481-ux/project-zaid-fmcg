@@ -1896,14 +1896,9 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
     const tab = ((req.query.tab as string) || (req.query.filter as string) || 'all').trim();
     const tabLower = tab.toLowerCase();
     const search = ((req.query.search as string) || '').trim();
+    const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
 
     const detailsCacheKey = CacheKeys.campaignDetails(orgId!, `${userId}:${decodedCampaignName}:${page}:${limit}:${tabLower}:${search}:${isAll}`);
-    const cachedDetails = serverCache.get(detailsCacheKey);
-    if (cachedDetails) {
-      res.setHeader('X-Cache', 'HIT');
-      res.status(200).json(cachedDetails);
-      return;
-    }
 
     // Cached lookups for leads module & registered campaigns (avoids repeated regex scans)
     const [leadModule, registeredCampaignRecords] = await Promise.all([
@@ -1935,27 +1930,38 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
       }
     }
 
-    // 1. Ultra-fast indexed PostgreSQL direct execution (<25ms)
+    // 1. Ultra-fast indexed PostgreSQL direct execution with single-flight caching (<20ms)
     try {
+      const { value: payload, hit } = await serverCache.getOrSet(
+        detailsCacheKey,
+        30,
+        async () => {
       const baseParams: any[] = [orgId];
-      let baseConds: string[] = ['organization_id = $1'];
+      const baseConds: string[] = ['organization_id = $1'];
 
       if (moduleId) {
         baseParams.push(moduleId);
         baseConds.push(`module_id = $${baseParams.length}`);
       }
 
-      // Uses composite indexes: idx_cr_org_mod_campname_lower, idx_cr_org_mod_campaign_lower, idx_cr_org_mod_source_lower, idx_cr_org_mod_camp_alt_lower
+      // For !isAll (normal campaign views), align 1:1 with /my-campaigns so PG uses idx_cr_org_mod_mycamp_cover directly.
+      // For isAll (?all=true export), use the 4 existing individual campaign indexes.
       baseParams.push(campLowerTarget);
       const campParamIdx = baseParams.length;
-      baseConds.push(`(
-        LOWER(TRIM(data->>'campaignName')) = $${campParamIdx} OR
-        LOWER(TRIM(data->>'campaign')) = $${campParamIdx} OR
-        LOWER(TRIM(data->>'source')) = $${campParamIdx} OR
-        LOWER(TRIM(data->>'campaign_name')) = $${campParamIdx}
-      )`);
+      if (!isAll) {
+        baseConds.push(
+          `lower(trim(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))) = $${campParamIdx}`
+        );
+      } else {
+        baseConds.push(`(
+          LOWER(TRIM(data->>'campaignName')) = $${campParamIdx} OR
+          LOWER(TRIM(data->>'campaign')) = $${campParamIdx} OR
+          LOWER(TRIM(data->>'source')) = $${campParamIdx} OR
+          LOWER(TRIM(data->>'campaign_name')) = $${campParamIdx}
+        )`);
+      }
 
-      // Hierarchy-aware scoping using = ANY($N::text[]) (uses idx_cr_org_mod_assigned_lower + idx_cr_org_mod_telecaller_lower)
+      // Hierarchy-aware scoping using exact expression from idx_cr_org_mod_mycamp_cover
       if (!isAll) {
         const subIds = await HierarchyService.getSubordinateUserIds(String(userId), String(orgId));
         const scopeUserIds = Array.from(new Set([String(userId), ...subIds]));
@@ -1975,7 +1981,7 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
         if (userTerms.length > 0) {
           baseParams.push(userTerms);
           const uIdx = baseParams.length;
-          baseConds.push(`(LOWER(TRIM(data->>'assignedTo')) = ANY($${uIdx}::text[]) OR LOWER(TRIM(data->>'telecaller')) = ANY($${uIdx}::text[]))`);
+          baseConds.push(`lower(trim(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) = ANY($${uIdx}::text[])`);
         } else {
           baseConds.push('1=0');
         }
@@ -2038,27 +2044,44 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
       const filteredWhere = filterConds.join(' AND ');
 
       // Only compute count(*) OVER() when search is active — otherwise statsSql already provides exact counts
-      // and PostgreSQL can stop immediately at LIMIT 10 instead of materializing every row in the campaign!
+      // For !isAll, MATERIALIZED CTE prevents PG from gambling on global idx_cr_created_at and forces idx_cr_org_mod_mycamp_cover.
+      // For isAll, prefixing ORDER BY with constant (org, mod, camp_expr) forces idx_cr_org_mod_camp_norm_created.
       const needWindowCount = limit > 0 && Boolean(search);
-      let fetchSql = `
-        SELECT id, data, created_at, updated_at, created_by ${needWindowCount ? ', count(*) OVER() as full_count' : ''}
-        FROM custom_records
-        WHERE ${filteredWhere}
-        ORDER BY created_at ASC, id ASC
-      `;
+      const campNormExpr = `lower(trim(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), '')))`;
       const fetchParams = [...filterParams];
+      let limitOffsetClause = '';
       if (limit > 0) {
         const skip = (page - 1) * limit;
         fetchParams.push(limit);
-        fetchSql += ` LIMIT $${fetchParams.length}`;
+        limitOffsetClause += ` LIMIT $${fetchParams.length}`;
         fetchParams.push(skip);
-        fetchSql += ` OFFSET $${fetchParams.length}`;
+        limitOffsetClause += ` OFFSET $${fetchParams.length}`;
       } else {
         // Safe upper bound for full export (?all=true) to prevent Node.js OOM
         const maxExportLimit = 25000;
         fetchParams.push(maxExportLimit);
-        fetchSql += ` LIMIT $${fetchParams.length}`;
+        limitOffsetClause += ` LIMIT $${fetchParams.length}`;
       }
+
+      const fetchSql = !isAll
+        ? `
+          WITH scoped AS MATERIALIZED (
+            SELECT id, data, created_at, updated_at, created_by
+            FROM custom_records
+            WHERE ${filteredWhere}
+          )
+          SELECT id, data, created_at, updated_at, created_by ${needWindowCount ? ', count(*) OVER() as full_count' : ''}
+          FROM scoped
+          ORDER BY created_at ASC, id ASC
+          ${limitOffsetClause}
+        `
+        : `
+          SELECT id, data, created_at, updated_at, created_by ${needWindowCount ? ', count(*) OVER() as full_count' : ''}
+          FROM custom_records
+          WHERE ${filteredWhere}
+          ORDER BY created_at ASC, id ASC
+          ${limitOffsetClause}
+        `;
 
       // Execute stats and fetch simultaneously in parallel for instant response (<25ms)
       const [statsRes, rows] = await Promise.all([
@@ -2305,7 +2328,7 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
         };
       });
 
-      const payload = {
+      return {
         leads,
         total: filteredTotal,
         page,
@@ -2315,9 +2338,11 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
         dialed,
         yetToDial
       };
+        },
+        { forceRefresh }
+      );
 
-      serverCache.set(detailsCacheKey, payload, 30);
-      res.setHeader('X-Cache', 'MISS');
+      res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
       res.status(200).json(payload);
       return;
     } catch (pgErr) {
@@ -2852,9 +2877,10 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
 
     // Build normalized single-flight cache key for unfiltered /records/leads (strip refresh param so refresh warms the canonical key)
     let leadsListCacheKey: string | null = null;
+    let leadsVisibility: any = null;
     if (isLeadsPath && !search) {
-      const visibilityForKey = await HierarchyService.getVisibilityScope(req.user as any, req.organizationId!);
-      const scopeKey = visibilityForKey.isSuper ? 'super' : `${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}`;
+      leadsVisibility = await HierarchyService.getVisibilityScope(req.user as any, req.organizationId!);
+      const scopeKey = leadsVisibility.isSuper ? 'super' : `${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}`;
       const normParams = new URLSearchParams();
       Object.keys(req.query)
         .filter((k) => k.toLowerCase() !== 'refresh')
@@ -2890,15 +2916,19 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
     // Differentiate Campaign Contacts vs Real Leads using exact partial-index predicates ($nonEmpty: true)
     // Never allow raw contacts into Leads page (even if stale data.pipelineStage matches a pipeline status)
     const explicitStatusParam = String(req.query['data.status'] || req.query['data.leadStatus'] || '').trim();
+    let allowedStatusesLower: string[] = [];
+    let allowedStatusSet = new Set<string>();
+    let explicitAllowedSynonyms: string[] = [];
     let realLeadFilterForLeads: Record<string, any> | null = null;
     let explicitAlreadyReal = false;
     if (isLeadsPath) {
-      const allowedStatusesLower = await getRealLeadStatusesLower(req.organizationId);
-      const allowedSet = new Set(allowedStatusesLower);
+      allowedStatusesLower = await getRealLeadStatusesLower(req.organizationId);
+      allowedStatusSet = new Set(allowedStatusesLower);
       const explicitSynonyms = explicitStatusParam
         ? getStatusSynonyms(explicitStatusParam).map((s) => s.toLowerCase().trim()).filter(Boolean)
         : [];
-      explicitAlreadyReal = explicitSynonyms.length > 0 && explicitSynonyms.every((s) => allowedSet.has(s));
+      explicitAllowedSynonyms = Array.from(new Set(explicitSynonyms.filter((s) => allowedStatusSet.has(s))));
+      explicitAlreadyReal = explicitAllowedSynonyms.length > 0;
 
       realLeadFilterForLeads = {
         $or: [
@@ -2947,7 +2977,9 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
           const cleanVal = val.trim();
           if (q === 'data.status' || q === 'data.leadStatus') {
             const synonyms = getStatusSynonyms(cleanVal);
-            const lowerSynonyms = Array.from(new Set(synonyms.map((s) => s.toLowerCase().trim()).filter(Boolean)));
+            const rawLowerSynonyms = Array.from(new Set(synonyms.map((s) => s.toLowerCase().trim()).filter(Boolean)));
+            const filteredAllowed = isLeadsPath ? rawLowerSynonyms.filter((s) => allowedStatusSet.has(s)) : rawLowerSynonyms;
+            const lowerSynonyms = isLeadsPath && filteredAllowed.length > 0 ? filteredAllowed : rawLowerSynonyms;
             const pipelineStageBranch: Record<string, any> = {
               $and: [
                 { 'data.pipelineStage': { $nonEmpty: true } },
@@ -3080,15 +3112,203 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
     }
 
     // Parallel execution of record query and count for lightning fast loading
-    const [records, total] = await Promise.all([
-      CustomRecord.find(query)
-        .populate('createdBy', 'firstName lastName name email')
-        .populate('updatedBy', 'firstName lastName name email')
-        .sort(sortOption)
-        .skip(skipNum)
-        .limit(limitNum),
-      CustomRecord.countDocuments(query)
-    ]);
+    // Fast-path for /records/leads on default createdAt DESC sort: uses CROSS JOIN LATERAL + UNION
+    // on idx_cr_org_mod_status_created / partial leadStatus / partial pipelineStage so rare statuses
+    // (e.g. GIVEN LOGIN) or limit=100 NEVER scan backward across 100k+ recent raw 'Yet To Call' rows.
+    const extraDataFilterKeys = Object.keys(req.query).filter(
+      (q) => q.startsWith('data.') && q !== 'data.status' && q !== 'data.leadStatus' && q !== 'data.followup'
+    );
+    const bothDistinctStatusParams =
+      Boolean(String(req.query['data.status'] || '').trim()) &&
+      Boolean(String(req.query['data.leadStatus'] || '').trim()) &&
+      String(req.query['data.status']).trim().toLowerCase() !== String(req.query['data.leadStatus']).trim().toLowerCase();
+    const canUseIndexedLeadsFastPath =
+      isLeadsPath &&
+      (!search || !String(search).trim()) &&
+      !sort &&
+      req.query.followup !== 'today' &&
+      req.query['data.followup'] !== 'today' &&
+      extraDataFilterKeys.length === 0 &&
+      !bothDistinctStatusParams &&
+      (!explicitStatusParam || explicitAlreadyReal);
+
+    let records: any[] = [];
+    let total = 0;
+
+    if (canUseIndexedLeadsFastPath) {
+      const targetStatuses = explicitAlreadyReal ? explicitAllowedSynonyms : allowedStatusesLower;
+      const vis = leadsVisibility || (await HierarchyService.getVisibilityScope(req.user as any, req.organizationId!));
+      const fastParams: any[] = [req.organizationId, String(moduleDef._id || moduleDef.id), targetStatuses];
+      let allowedParamIdx = 3;
+      if (explicitAlreadyReal) {
+        fastParams.push(allowedStatusesLower);
+        allowedParamIdx = fastParams.length;
+      }
+
+      const extraConds: string[] = [];
+      if (scope === 'own' && req.user?.id) {
+        fastParams.push(String(req.user.id));
+        extraConds.push(`created_by = $${fastParams.length}`);
+      }
+      const hierSql = HierarchyService.buildSqlFilter(vis, fastParams);
+      if (hierSql) {
+        extraConds.push(hierSql);
+      }
+      const extraWhere = extraConds.length > 0 ? ` AND ${extraConds.join(' AND ')}` : '';
+      const branchCap = skipNum + limitNum;
+
+      // Note: Branch 2 (leadStatus) and Branch 3 (pipelineStage) intentionally omit inner ORDER BY/LIMIT
+      // so PostgreSQL MUST use partial indexes idx_cr_org_mod_lower_trim_leadstatus / pipelinestage (<0.1ms)
+      // instead of scanning global idx_cr_created_at across 100k+ raw rows.
+      const pipeStageBranch = explicitAlreadyReal
+        ? `
+          UNION
+          (
+            SELECT id, created_at
+            FROM custom_records
+            WHERE organization_id = $1
+              AND module_id = $2
+              AND (data->>'pipelineStage') IS NOT NULL
+              AND (data->>'pipelineStage') <> ''
+              AND LOWER(TRIM(data->>'pipelineStage')) = ANY($3::text[])
+              AND (
+                LOWER(TRIM(data->>'status')) = ANY($${allowedParamIdx}::text[])
+                OR ((data->>'leadStatus') IS NOT NULL AND (data->>'leadStatus') <> '' AND LOWER(TRIM(data->>'leadStatus')) = ANY($${allowedParamIdx}::text[]))
+              )
+              ${extraWhere}
+          )`
+        : '';
+
+      const fetchFastSql = `
+        WITH matched AS (
+          (
+            SELECT t.id, t.created_at
+            FROM unnest($3::text[]) AS st(val)
+            CROSS JOIN LATERAL (
+              SELECT id, created_at
+              FROM custom_records
+              WHERE organization_id = $1
+                AND module_id = $2
+                AND LOWER(TRIM(data->>'status')) = st.val
+                ${extraWhere}
+              ORDER BY created_at DESC
+              LIMIT ${branchCap}
+            ) t
+          )
+          UNION
+          (
+            SELECT id, created_at
+            FROM custom_records
+            WHERE organization_id = $1
+              AND module_id = $2
+              AND (data->>'leadStatus') IS NOT NULL
+              AND (data->>'leadStatus') <> ''
+              AND LOWER(TRIM(data->>'leadStatus')) = ANY($3::text[])
+              ${extraWhere}
+          )
+          ${pipeStageBranch}
+        )
+        SELECT r.id, r.organization_id, r.module_id, r.data, r.created_by, r.updated_by, r.created_at, r.updated_at
+        FROM (
+          SELECT id, created_at
+          FROM matched
+          ORDER BY created_at DESC, id DESC
+          LIMIT ${limitNum} OFFSET ${skipNum}
+        ) page_ids
+        JOIN custom_records r ON r.id = page_ids.id
+        ORDER BY r.created_at DESC, r.id DESC
+      `;
+
+      const countPipeBranch = explicitAlreadyReal
+        ? `
+          UNION
+          SELECT id
+          FROM custom_records
+          WHERE organization_id = $1
+            AND module_id = $2
+            AND (data->>'pipelineStage') IS NOT NULL
+            AND (data->>'pipelineStage') <> ''
+            AND LOWER(TRIM(data->>'pipelineStage')) = ANY($3::text[])
+            AND (
+              LOWER(TRIM(data->>'status')) = ANY($${allowedParamIdx}::text[])
+              OR ((data->>'leadStatus') IS NOT NULL AND (data->>'leadStatus') <> '' AND LOWER(TRIM(data->>'leadStatus')) = ANY($${allowedParamIdx}::text[]))
+            )
+            ${extraWhere}`
+        : '';
+
+      const countFastSql = `
+        SELECT COUNT(*)::int AS count
+        FROM (
+          SELECT id
+          FROM custom_records
+          WHERE organization_id = $1
+            AND module_id = $2
+            AND LOWER(TRIM(data->>'status')) = ANY($3::text[])
+            ${extraWhere}
+          UNION
+          SELECT id
+          FROM custom_records
+          WHERE organization_id = $1
+            AND module_id = $2
+            AND (data->>'leadStatus') IS NOT NULL
+            AND (data->>'leadStatus') <> ''
+            AND LOWER(TRIM(data->>'leadStatus')) = ANY($3::text[])
+            ${extraWhere}
+          ${countPipeBranch}
+        ) u
+      `;
+
+      const [fastRows, countRows] = await Promise.all([
+        queryPg(fetchFastSql, fastParams),
+        queryPg(countFastSql, fastParams)
+      ]);
+
+      total = parseInt(countRows?.[0]?.count, 10) || 0;
+
+      // Batch populate createdBy and updatedBy to match CustomRecord.find().populate(...)
+      const popUserIds = new Set<string>();
+      (fastRows || []).forEach((r: any) => {
+        if (r.created_by) popUserIds.add(String(r.created_by));
+        if (r.updated_by) popUserIds.add(String(r.updated_by));
+      });
+      const popUserMap = new Map<string, any>();
+      if (popUserIds.size > 0) {
+        const popUsers = await User.find({ _id: { $in: Array.from(popUserIds) } })
+          .select('_id firstName lastName name email')
+          .lean();
+        (popUsers || []).forEach((u: any) => {
+          popUserMap.set(String(u._id || u.id), {
+            _id: u._id || u.id,
+            firstName: u.firstName,
+            lastName: u.lastName,
+            name: u.name,
+            email: u.email
+          });
+        });
+      }
+
+      records = (fastRows || []).map((r: any) => ({
+        _id: r.id,
+        id: r.id,
+        organizationId: r.organization_id,
+        moduleId: r.module_id,
+        data: r.data ? { ...r.data } : {},
+        createdBy: (r.created_by && popUserMap.get(String(r.created_by))) || r.created_by,
+        updatedBy: (r.updated_by && popUserMap.get(String(r.updated_by))) || r.updated_by,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at
+      }));
+    } else {
+      [records, total] = await Promise.all([
+        CustomRecord.find(query)
+          .populate('createdBy', 'firstName lastName name email')
+          .populate('updatedBy', 'firstName lastName name email')
+          .sort(sortOption)
+          .skip(skipNum)
+          .limit(limitNum),
+        CustomRecord.countDocuments(query)
+      ]);
+    }
 
     // Resolve any User ObjectIds/hashes in data.assignedTo, data.assignedBy, data.psm to real names
     const userIdsToFetch = new Set<string>();

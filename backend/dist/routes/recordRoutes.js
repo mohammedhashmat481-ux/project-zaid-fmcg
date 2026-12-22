@@ -1699,13 +1699,8 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req, res) => 
         const tab = (req.query.tab || req.query.filter || 'all').trim();
         const tabLower = tab.toLowerCase();
         const search = (req.query.search || '').trim();
+        const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
         const detailsCacheKey = cache_1.CacheKeys.campaignDetails(orgId, `${userId}:${decodedCampaignName}:${page}:${limit}:${tabLower}:${search}:${isAll}`);
-        const cachedDetails = cache_1.serverCache.get(detailsCacheKey);
-        if (cachedDetails) {
-            res.setHeader('X-Cache', 'HIT');
-            res.status(200).json(cachedDetails);
-            return;
-        }
         // Cached lookups for leads module & registered campaigns (avoids repeated regex scans)
         const [leadModule, registeredCampaignRecords] = await Promise.all([
             getCachedModuleDef(orgId, 'leads'),
@@ -1730,55 +1725,62 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req, res) => 
                 return;
             }
         }
-        // 1. Ultra-fast indexed PostgreSQL direct execution (<25ms)
+        // 1. Ultra-fast indexed PostgreSQL direct execution with single-flight caching (<20ms)
         try {
-            const baseParams = [orgId];
-            let baseConds = ['organization_id = $1'];
-            if (moduleId) {
-                baseParams.push(moduleId);
-                baseConds.push(`module_id = $${baseParams.length}`);
-            }
-            // Uses composite indexes: idx_cr_org_mod_campname_lower, idx_cr_org_mod_campaign_lower, idx_cr_org_mod_source_lower, idx_cr_org_mod_camp_alt_lower
-            baseParams.push(campLowerTarget);
-            const campParamIdx = baseParams.length;
-            baseConds.push(`(
-        LOWER(TRIM(data->>'campaignName')) = $${campParamIdx} OR
-        LOWER(TRIM(data->>'campaign')) = $${campParamIdx} OR
-        LOWER(TRIM(data->>'source')) = $${campParamIdx} OR
-        LOWER(TRIM(data->>'campaign_name')) = $${campParamIdx}
-      )`);
-            // Hierarchy-aware scoping using = ANY($N::text[]) (uses idx_cr_org_mod_assigned_lower + idx_cr_org_mod_telecaller_lower)
-            if (!isAll) {
-                const subIds = await hierarchy_1.HierarchyService.getSubordinateUserIds(String(userId), String(orgId));
-                const scopeUserIds = Array.from(new Set([String(userId), ...subIds]));
-                const scopeUsers = await User_1.default.find({ _id: { $in: scopeUserIds }, organizationId: orgId }).select('_id firstName lastName email userCode');
-                const userTermsSet = new Set();
-                scopeUsers.forEach((u) => {
-                    if (u._id)
-                        userTermsSet.add(String(u._id).trim().toLowerCase());
-                    if (u.id)
-                        userTermsSet.add(String(u.id).trim().toLowerCase());
-                    if (u.userCode)
-                        userTermsSet.add(String(u.userCode).trim().toLowerCase());
-                    if (u.email)
-                        userTermsSet.add(String(u.email).trim().toLowerCase());
-                    const full = `${u.firstName || ''} ${u.lastName || ''}`.trim().toLowerCase();
-                    if (full)
-                        userTermsSet.add(full);
-                });
-                const userTerms = Array.from(userTermsSet);
-                if (userTerms.length > 0) {
-                    baseParams.push(userTerms);
-                    const uIdx = baseParams.length;
-                    baseConds.push(`(LOWER(TRIM(data->>'assignedTo')) = ANY($${uIdx}::text[]) OR LOWER(TRIM(data->>'telecaller')) = ANY($${uIdx}::text[]))`);
+            const { value: payload, hit } = await cache_1.serverCache.getOrSet(detailsCacheKey, 30, async () => {
+                const baseParams = [orgId];
+                const baseConds = ['organization_id = $1'];
+                if (moduleId) {
+                    baseParams.push(moduleId);
+                    baseConds.push(`module_id = $${baseParams.length}`);
+                }
+                // For !isAll (normal campaign views), align 1:1 with /my-campaigns so PG uses idx_cr_org_mod_mycamp_cover directly.
+                // For isAll (?all=true export), use the 4 existing individual campaign indexes.
+                baseParams.push(campLowerTarget);
+                const campParamIdx = baseParams.length;
+                if (!isAll) {
+                    baseConds.push(`lower(trim(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))) = $${campParamIdx}`);
                 }
                 else {
-                    baseConds.push('1=0');
+                    baseConds.push(`(
+          LOWER(TRIM(data->>'campaignName')) = $${campParamIdx} OR
+          LOWER(TRIM(data->>'campaign')) = $${campParamIdx} OR
+          LOWER(TRIM(data->>'source')) = $${campParamIdx} OR
+          LOWER(TRIM(data->>'campaign_name')) = $${campParamIdx}
+        )`);
                 }
-            }
-            const baseWhere = baseConds.join(' AND ');
-            // Query total overall stats for this campaign (<5ms)
-            const statsSql = `
+                // Hierarchy-aware scoping using exact expression from idx_cr_org_mod_mycamp_cover
+                if (!isAll) {
+                    const subIds = await hierarchy_1.HierarchyService.getSubordinateUserIds(String(userId), String(orgId));
+                    const scopeUserIds = Array.from(new Set([String(userId), ...subIds]));
+                    const scopeUsers = await User_1.default.find({ _id: { $in: scopeUserIds }, organizationId: orgId }).select('_id firstName lastName email userCode');
+                    const userTermsSet = new Set();
+                    scopeUsers.forEach((u) => {
+                        if (u._id)
+                            userTermsSet.add(String(u._id).trim().toLowerCase());
+                        if (u.id)
+                            userTermsSet.add(String(u.id).trim().toLowerCase());
+                        if (u.userCode)
+                            userTermsSet.add(String(u.userCode).trim().toLowerCase());
+                        if (u.email)
+                            userTermsSet.add(String(u.email).trim().toLowerCase());
+                        const full = `${u.firstName || ''} ${u.lastName || ''}`.trim().toLowerCase();
+                        if (full)
+                            userTermsSet.add(full);
+                    });
+                    const userTerms = Array.from(userTermsSet);
+                    if (userTerms.length > 0) {
+                        baseParams.push(userTerms);
+                        const uIdx = baseParams.length;
+                        baseConds.push(`lower(trim(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) = ANY($${uIdx}::text[])`);
+                    }
+                    else {
+                        baseConds.push('1=0');
+                    }
+                }
+                const baseWhere = baseConds.join(' AND ');
+                // Query total overall stats for this campaign (<5ms)
+                const statsSql = `
         SELECT
           COUNT(*)::int as total_allocated,
           COUNT(CASE WHEN
@@ -1787,23 +1789,23 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req, res) => 
         FROM custom_records
         WHERE ${baseWhere}
       `;
-            // Now build current filtered query
-            const filterParams = [...baseParams];
-            const filterConds = [...baseConds];
-            if (tabLower === 'dialed') {
-                filterConds.push(`(
+                // Now build current filtered query
+                const filterParams = [...baseParams];
+                const filterConds = [...baseConds];
+                if (tabLower === 'dialed') {
+                    filterConds.push(`(
           (LOWER(COALESCE(data->>'dialStatus', data->>'status', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial'))
         )`);
-            }
-            else if (tabLower === 'yettodial') {
-                filterConds.push(`(
+                }
+                else if (tabLower === 'yettodial') {
+                    filterConds.push(`(
           (LOWER(COALESCE(data->>'dialStatus', data->>'status', '')) IN ('', 'yet to call', 'not called', 'new', 'yet to dial'))
         )`);
-            }
-            if (search) {
-                filterParams.push(`%${search}%`);
-                const searchIdx = filterParams.length;
-                filterConds.push(`(
+                }
+                if (search) {
+                    filterParams.push(`%${search}%`);
+                    const searchIdx = filterParams.length;
+                    filterConds.push(`(
           (data->>'firstName') ILIKE $${searchIdx} OR
           (data->>'lastName') ILIKE $${searchIdx} OR
           (data->>'customerName') ILIKE $${searchIdx} OR
@@ -1825,269 +1827,285 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req, res) => 
           (data->>'leadCategory') ILIKE $${searchIdx} OR
           (data->>'loanType') ILIKE $${searchIdx}
         )`);
-            }
-            const filteredWhere = filterConds.join(' AND ');
-            // Only compute count(*) OVER() when search is active — otherwise statsSql already provides exact counts
-            // and PostgreSQL can stop immediately at LIMIT 10 instead of materializing every row in the campaign!
-            const needWindowCount = limit > 0 && Boolean(search);
-            let fetchSql = `
-        SELECT id, data, created_at, updated_at, created_by ${needWindowCount ? ', count(*) OVER() as full_count' : ''}
-        FROM custom_records
-        WHERE ${filteredWhere}
-        ORDER BY created_at ASC, id ASC
-      `;
-            const fetchParams = [...filterParams];
-            if (limit > 0) {
-                const skip = (page - 1) * limit;
-                fetchParams.push(limit);
-                fetchSql += ` LIMIT $${fetchParams.length}`;
-                fetchParams.push(skip);
-                fetchSql += ` OFFSET $${fetchParams.length}`;
-            }
-            else {
-                // Safe upper bound for full export (?all=true) to prevent Node.js OOM
-                const maxExportLimit = 25000;
-                fetchParams.push(maxExportLimit);
-                fetchSql += ` LIMIT $${fetchParams.length}`;
-            }
-            // Execute stats and fetch simultaneously in parallel for instant response (<25ms)
-            const [statsRes, rows] = await Promise.all([
-                (0, postgres_1.queryPg)(statsSql, baseParams),
-                (0, postgres_1.queryPg)(fetchSql, fetchParams)
-            ]);
-            const creatorIds = Array.from(new Set(rows.map((r) => r.created_by).filter(Boolean)));
-            const userMap = {};
-            if (creatorIds.length > 0) {
-                try {
-                    const matchedUsers = await User_1.default.find({ _id: { $in: creatorIds } }).select('_id firstName lastName name email').lean();
-                    matchedUsers.forEach((u) => {
-                        const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.name || u.email?.split('@')[0] || '';
-                        if (fullName) {
-                            userMap[u._id.toString()] = fullName;
-                        }
-                    });
                 }
-                catch (uErr) {
-                    console.warn('Could not populate user creators:', uErr);
-                }
-            }
-            const totalAllocated = statsRes[0]?.total_allocated || 0;
-            const dialed = statsRes[0]?.dialed || 0;
-            const yetToDial = Math.max(0, totalAllocated - dialed);
-            let filteredTotal = 0;
-            if (limit === 0) {
-                filteredTotal = rows.length;
-            }
-            else if (needWindowCount && rows.length > 0) {
-                filteredTotal = parseInt(rows[0].full_count, 10) || rows.length;
-            }
-            else if (tabLower === 'all' && !search) {
-                filteredTotal = totalAllocated;
-            }
-            else if (tabLower === 'dialed' && !search) {
-                filteredTotal = dialed;
-            }
-            else if (tabLower === 'yettodial' && !search) {
-                filteredTotal = yetToDial;
-            }
-            else {
-                filteredTotal = rows.length;
-            }
-            const leads = rows.map((r) => {
-                const d = { ...(r.data || {}) };
-                // Resolve assigned telecaller or caller
-                const assignedPerson = String((d.assignedTo && typeof d.assignedTo === 'object' ? `${d.assignedTo.firstName || ''} ${d.assignedTo.lastName || ''}`.trim() : d.assignedTo) ||
-                    d.dialedBy ||
-                    d.callerName ||
-                    d.telecaller ||
-                    '').trim();
-                const existingCreator = String(d.creatorName || d.createdByName || '').trim();
-                const dbCreator = (r.created_by && userMap[r.created_by.toString()]) || '';
-                let realCreator = '';
-                if (existingCreator && existingCreator.toLowerCase() !== 'super admin') {
-                    realCreator = existingCreator;
-                }
-                else if (assignedPerson && assignedPerson.toLowerCase() !== 'super admin') {
-                    realCreator = assignedPerson;
-                }
-                else if (dbCreator && dbCreator.toLowerCase() !== 'super admin') {
-                    realCreator = dbCreator;
+                const filteredWhere = filterConds.join(' AND ');
+                // Only compute count(*) OVER() when search is active — otherwise statsSql already provides exact counts
+                // For !isAll, MATERIALIZED CTE prevents PG from gambling on global idx_cr_created_at and forces idx_cr_org_mod_mycamp_cover.
+                // For isAll, prefixing ORDER BY with constant (org, mod, camp_expr) forces idx_cr_org_mod_camp_norm_created.
+                const needWindowCount = limit > 0 && Boolean(search);
+                const campNormExpr = `lower(trim(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), '')))`;
+                const fetchParams = [...filterParams];
+                let limitOffsetClause = '';
+                if (limit > 0) {
+                    const skip = (page - 1) * limit;
+                    fetchParams.push(limit);
+                    limitOffsetClause += ` LIMIT $${fetchParams.length}`;
+                    fetchParams.push(skip);
+                    limitOffsetClause += ` OFFSET $${fetchParams.length}`;
                 }
                 else {
-                    realCreator = assignedPerson || dbCreator || 'Telecaller';
+                    // Safe upper bound for full export (?all=true) to prevent Node.js OOM
+                    const maxExportLimit = 25000;
+                    fetchParams.push(maxExportLimit);
+                    limitOffsetClause += ` LIMIT $${fetchParams.length}`;
                 }
-                d.creatorName = realCreator;
-                d.createdByName = realCreator;
-                const s = String(d.source || '').trim();
-                const camp = String(d.campaignName || d.campaign || d.campaign_name || decodedCampaignName || '').trim();
-                const isCampSource = !s || (camp && s.toLowerCase() === camp.toLowerCase()) || /^[A-Z0-9]+-[A-Z0-9]+-[\w-]+/i.test(s);
-                if (isCampSource || s.toLowerCase() === 'super admin') {
-                    d.source = (realCreator && realCreator.toLowerCase() !== 'super admin') ? realCreator : (assignedPerson || 'Telecaller');
+                const fetchSql = !isAll
+                    ? `
+          WITH scoped AS MATERIALIZED (
+            SELECT id, data, created_at, updated_at, created_by
+            FROM custom_records
+            WHERE ${filteredWhere}
+          )
+          SELECT id, data, created_at, updated_at, created_by ${needWindowCount ? ', count(*) OVER() as full_count' : ''}
+          FROM scoped
+          ORDER BY created_at ASC, id ASC
+          ${limitOffsetClause}
+        `
+                    : `
+          SELECT id, data, created_at, updated_at, created_by ${needWindowCount ? ', count(*) OVER() as full_count' : ''}
+          FROM custom_records
+          WHERE ${filteredWhere}
+          ORDER BY created_at ASC, id ASC
+          ${limitOffsetClause}
+        `;
+                // Execute stats and fetch simultaneously in parallel for instant response (<25ms)
+                const [statsRes, rows] = await Promise.all([
+                    (0, postgres_1.queryPg)(statsSql, baseParams),
+                    (0, postgres_1.queryPg)(fetchSql, fetchParams)
+                ]);
+                const creatorIds = Array.from(new Set(rows.map((r) => r.created_by).filter(Boolean)));
+                const userMap = {};
+                if (creatorIds.length > 0) {
+                    try {
+                        const matchedUsers = await User_1.default.find({ _id: { $in: creatorIds } }).select('_id firstName lastName name email').lean();
+                        matchedUsers.forEach((u) => {
+                            const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.name || u.email?.split('@')[0] || '';
+                            if (fullName) {
+                                userMap[u._id.toString()] = fullName;
+                            }
+                        });
+                    }
+                    catch (uErr) {
+                        console.warn('Could not populate user creators:', uErr);
+                    }
                 }
-                // 1. Ensure customerName / leadName is populated from any available column
-                let rawCust = String(d.customerName || d.firstName || '').trim();
-                if (!rawCust || ['UNNAMED', 'N/A', 'UNDEFINED', 'NULL'].includes(rawCust.toUpperCase())) {
-                    for (const [k, v] of Object.entries(d)) {
-                        const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
-                        if (cleanK.includes('company') || cleanK.includes('firm') || cleanK.includes('bank') || cleanK.includes('psm') || cleanK.includes('campaign') || cleanK.includes('source') || cleanK.includes('assignedto') || cleanK.includes('agent'))
-                            continue;
-                        if (cleanK.includes('customer') || cleanK.includes('client') || cleanK.includes('leadname') ||
-                            cleanK.includes('applicant') || cleanK.includes('borrower') || cleanK.includes('party') ||
-                            cleanK.includes('contactperson') || cleanK.includes('custname') || cleanK === 'name' || cleanK === 'fullname' || cleanK === 'firstname' || cleanK === 'lead') {
-                            if (v && String(v).trim() && !['UNNAMED', 'N/A', 'UNDEFINED', 'NULL'].includes(String(v).trim().toUpperCase())) {
-                                d.customerName = String(v).trim();
-                                d.firstName = String(v).trim();
-                                d.fullName = String(v).trim();
-                                break;
+                const totalAllocated = statsRes[0]?.total_allocated || 0;
+                const dialed = statsRes[0]?.dialed || 0;
+                const yetToDial = Math.max(0, totalAllocated - dialed);
+                let filteredTotal = 0;
+                if (limit === 0) {
+                    filteredTotal = rows.length;
+                }
+                else if (needWindowCount && rows.length > 0) {
+                    filteredTotal = parseInt(rows[0].full_count, 10) || rows.length;
+                }
+                else if (tabLower === 'all' && !search) {
+                    filteredTotal = totalAllocated;
+                }
+                else if (tabLower === 'dialed' && !search) {
+                    filteredTotal = dialed;
+                }
+                else if (tabLower === 'yettodial' && !search) {
+                    filteredTotal = yetToDial;
+                }
+                else {
+                    filteredTotal = rows.length;
+                }
+                const leads = rows.map((r) => {
+                    const d = { ...(r.data || {}) };
+                    // Resolve assigned telecaller or caller
+                    const assignedPerson = String((d.assignedTo && typeof d.assignedTo === 'object' ? `${d.assignedTo.firstName || ''} ${d.assignedTo.lastName || ''}`.trim() : d.assignedTo) ||
+                        d.dialedBy ||
+                        d.callerName ||
+                        d.telecaller ||
+                        '').trim();
+                    const existingCreator = String(d.creatorName || d.createdByName || '').trim();
+                    const dbCreator = (r.created_by && userMap[r.created_by.toString()]) || '';
+                    let realCreator = '';
+                    if (existingCreator && existingCreator.toLowerCase() !== 'super admin') {
+                        realCreator = existingCreator;
+                    }
+                    else if (assignedPerson && assignedPerson.toLowerCase() !== 'super admin') {
+                        realCreator = assignedPerson;
+                    }
+                    else if (dbCreator && dbCreator.toLowerCase() !== 'super admin') {
+                        realCreator = dbCreator;
+                    }
+                    else {
+                        realCreator = assignedPerson || dbCreator || 'Telecaller';
+                    }
+                    d.creatorName = realCreator;
+                    d.createdByName = realCreator;
+                    const s = String(d.source || '').trim();
+                    const camp = String(d.campaignName || d.campaign || d.campaign_name || decodedCampaignName || '').trim();
+                    const isCampSource = !s || (camp && s.toLowerCase() === camp.toLowerCase()) || /^[A-Z0-9]+-[A-Z0-9]+-[\w-]+/i.test(s);
+                    if (isCampSource || s.toLowerCase() === 'super admin') {
+                        d.source = (realCreator && realCreator.toLowerCase() !== 'super admin') ? realCreator : (assignedPerson || 'Telecaller');
+                    }
+                    // 1. Ensure customerName / leadName is populated from any available column
+                    let rawCust = String(d.customerName || d.firstName || '').trim();
+                    if (!rawCust || ['UNNAMED', 'N/A', 'UNDEFINED', 'NULL'].includes(rawCust.toUpperCase())) {
+                        for (const [k, v] of Object.entries(d)) {
+                            const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
+                            if (cleanK.includes('company') || cleanK.includes('firm') || cleanK.includes('bank') || cleanK.includes('psm') || cleanK.includes('campaign') || cleanK.includes('source') || cleanK.includes('assignedto') || cleanK.includes('agent'))
+                                continue;
+                            if (cleanK.includes('customer') || cleanK.includes('client') || cleanK.includes('leadname') ||
+                                cleanK.includes('applicant') || cleanK.includes('borrower') || cleanK.includes('party') ||
+                                cleanK.includes('contactperson') || cleanK.includes('custname') || cleanK === 'name' || cleanK === 'fullname' || cleanK === 'firstname' || cleanK === 'lead') {
+                                if (v && String(v).trim() && !['UNNAMED', 'N/A', 'UNDEFINED', 'NULL'].includes(String(v).trim().toUpperCase())) {
+                                    d.customerName = String(v).trim();
+                                    d.firstName = String(v).trim();
+                                    d.fullName = String(v).trim();
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                // 2. Ensure phone / mobile is populated from any available column
-                let rawPhone = String(d.phone || d.mobile || d.contactNumber || d.mobileNo || '').trim();
-                if (!rawPhone || ['N/A', 'UNDEFINED', 'NULL', 'XXXXXXXXXX'].includes(rawPhone.toUpperCase())) {
-                    for (const [k, v] of Object.entries(d)) {
-                        const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
-                        if (cleanK.includes('psm') || cleanK.includes('datacode') || cleanK.includes('leadno') || cleanK.includes('slno'))
-                            continue;
-                        if (cleanK.includes('phone') || cleanK.includes('mobile') || cleanK.includes('contact') ||
-                            cleanK.includes('cell') || cleanK.includes('mob') || cleanK.includes('tel') ||
-                            cleanK.includes('calling') || cleanK.includes('dial') || cleanK === 'number' || cleanK === 'no') {
-                            if (v && String(v).trim() && !['N/A', 'UNDEFINED', 'NULL'].includes(String(v).trim().toUpperCase())) {
-                                const cleanP = String(v).trim().replace(/\.0+$/, '');
-                                d.phone = cleanP;
-                                d.mobile = cleanP;
-                                d.contactNumber = cleanP;
-                                break;
+                    // 2. Ensure phone / mobile is populated from any available column
+                    let rawPhone = String(d.phone || d.mobile || d.contactNumber || d.mobileNo || '').trim();
+                    if (!rawPhone || ['N/A', 'UNDEFINED', 'NULL', 'XXXXXXXXXX'].includes(rawPhone.toUpperCase())) {
+                        for (const [k, v] of Object.entries(d)) {
+                            const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
+                            if (cleanK.includes('psm') || cleanK.includes('datacode') || cleanK.includes('leadno') || cleanK.includes('slno'))
+                                continue;
+                            if (cleanK.includes('phone') || cleanK.includes('mobile') || cleanK.includes('contact') ||
+                                cleanK.includes('cell') || cleanK.includes('mob') || cleanK.includes('tel') ||
+                                cleanK.includes('calling') || cleanK.includes('dial') || cleanK === 'number' || cleanK === 'no') {
+                                if (v && String(v).trim() && !['N/A', 'UNDEFINED', 'NULL'].includes(String(v).trim().toUpperCase())) {
+                                    const cleanP = String(v).trim().replace(/\.0+$/, '');
+                                    d.phone = cleanP;
+                                    d.mobile = cleanP;
+                                    d.contactNumber = cleanP;
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                // 3. Ensure city / location is populated from any available column
-                let rawLoc = String(d.city || d.location || d.place || '').trim();
-                if (!rawLoc || ['N/A', 'UNDEFINED', 'NULL', '—', '-'].includes(rawLoc.toUpperCase())) {
-                    for (const [k, v] of Object.entries(d)) {
-                        const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
-                        if (cleanK.includes('location') || cleanK.includes('city') || cleanK.includes('place') ||
-                            cleanK.includes('area') || cleanK.includes('district') || cleanK.includes('branch') ||
-                            cleanK.includes('address') || cleanK.includes('state') || cleanK.includes('town') ||
-                            cleanK.includes('zone') || cleanK.includes('region')) {
-                            if (v && String(v).trim() && !['N/A', 'UNDEFINED', 'NULL', '—', '-'].includes(String(v).trim().toUpperCase())) {
-                                d.city = String(v).trim();
-                                d.location = String(v).trim();
-                                break;
+                    // 3. Ensure city / location is populated from any available column
+                    let rawLoc = String(d.city || d.location || d.place || '').trim();
+                    if (!rawLoc || ['N/A', 'UNDEFINED', 'NULL', '—', '-'].includes(rawLoc.toUpperCase())) {
+                        for (const [k, v] of Object.entries(d)) {
+                            const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
+                            if (cleanK.includes('location') || cleanK.includes('city') || cleanK.includes('place') ||
+                                cleanK.includes('area') || cleanK.includes('district') || cleanK.includes('branch') ||
+                                cleanK.includes('address') || cleanK.includes('state') || cleanK.includes('town') ||
+                                cleanK.includes('zone') || cleanK.includes('region')) {
+                                if (v && String(v).trim() && !['N/A', 'UNDEFINED', 'NULL', '—', '-'].includes(String(v).trim().toUpperCase())) {
+                                    d.city = String(v).trim();
+                                    d.location = String(v).trim();
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                // 4. Ensure dataCode is populated from any available column
-                let rawCode = String(d.dataCode || d.data_code || d.code || '').trim();
-                if (!rawCode || ['N/A', 'UNDEFINED', 'NULL'].includes(rawCode.toUpperCase())) {
-                    for (const [k, v] of Object.entries(d)) {
-                        const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
-                        if (cleanK.includes('datacode') || cleanK.includes('leadcode') || cleanK.includes('customercode') || cleanK.includes('datano') || cleanK === 'code' || cleanK === 'dcode') {
-                            if (v && String(v).trim() && !['N/A', 'UNDEFINED', 'NULL'].includes(String(v).trim().toUpperCase())) {
-                                d.dataCode = String(v).trim();
-                                d.data_code = String(v).trim();
-                                break;
+                    // 4. Ensure dataCode is populated from any available column
+                    let rawCode = String(d.dataCode || d.data_code || d.code || '').trim();
+                    if (!rawCode || ['N/A', 'UNDEFINED', 'NULL'].includes(rawCode.toUpperCase())) {
+                        for (const [k, v] of Object.entries(d)) {
+                            const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
+                            if (cleanK.includes('datacode') || cleanK.includes('leadcode') || cleanK.includes('customercode') || cleanK.includes('datano') || cleanK === 'code' || cleanK === 'dcode') {
+                                if (v && String(v).trim() && !['N/A', 'UNDEFINED', 'NULL'].includes(String(v).trim().toUpperCase())) {
+                                    d.dataCode = String(v).trim();
+                                    d.data_code = String(v).trim();
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                // 5. Ensure company / firm is populated from any available column
-                let rawFirm = String(d.company || d.firm || d.firmName || d.firm_name || '').trim();
-                if (!rawFirm || ['N/A', 'UNDEFINED', 'NULL', '—', '-'].includes(rawFirm.toUpperCase())) {
-                    for (const [k, v] of Object.entries(d)) {
-                        const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
-                        if (cleanK.includes('company') || cleanK.includes('firm') || cleanK.includes('employer') || cleanK.includes('organization') || cleanK.includes('business')) {
-                            if (v && String(v).trim() && !['N/A', 'UNDEFINED', 'NULL', '—', '-'].includes(String(v).trim().toUpperCase())) {
-                                d.company = String(v).trim();
-                                d.firmName = String(v).trim();
-                                break;
+                    // 5. Ensure company / firm is populated from any available column
+                    let rawFirm = String(d.company || d.firm || d.firmName || d.firm_name || '').trim();
+                    if (!rawFirm || ['N/A', 'UNDEFINED', 'NULL', '—', '-'].includes(rawFirm.toUpperCase())) {
+                        for (const [k, v] of Object.entries(d)) {
+                            const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
+                            if (cleanK.includes('company') || cleanK.includes('firm') || cleanK.includes('employer') || cleanK.includes('organization') || cleanK.includes('business')) {
+                                if (v && String(v).trim() && !['N/A', 'UNDEFINED', 'NULL', '—', '-'].includes(String(v).trim().toUpperCase())) {
+                                    d.company = String(v).trim();
+                                    d.firmName = String(v).trim();
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                // 6. Ensure leadCategory is populated from any available column
-                let rawCat = String(d.leadCategory || d.lead_category || d.category || '').trim();
-                if (!rawCat || ['N/A', 'UNDEFINED', 'NULL', 'PERSONAL LOAN'].includes(rawCat.toUpperCase())) {
-                    for (const [k, v] of Object.entries(d)) {
-                        const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
-                        if (cleanK.includes('leadcat') || cleanK.includes('category') || cleanK.includes('leadtype') || cleanK.includes('cattype')) {
-                            if (v && String(v).trim() && !['N/A', 'UNDEFINED', 'NULL', 'PERSONAL LOAN'].includes(String(v).trim().toUpperCase())) {
-                                d.leadCategory = String(v).trim();
-                                d.lead_category = String(v).trim();
-                                break;
+                    // 6. Ensure leadCategory is populated from any available column
+                    let rawCat = String(d.leadCategory || d.lead_category || d.category || '').trim();
+                    if (!rawCat || ['N/A', 'UNDEFINED', 'NULL', 'PERSONAL LOAN'].includes(rawCat.toUpperCase())) {
+                        for (const [k, v] of Object.entries(d)) {
+                            const cleanK = k.toLowerCase().replace(/[^a-z0-9]/g, '');
+                            if (cleanK.includes('leadcat') || cleanK.includes('category') || cleanK.includes('leadtype') || cleanK.includes('cattype')) {
+                                if (v && String(v).trim() && !['N/A', 'UNDEFINED', 'NULL', 'PERSONAL LOAN'].includes(String(v).trim().toUpperCase())) {
+                                    d.leadCategory = String(v).trim();
+                                    d.lead_category = String(v).trim();
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                // 7. Ensure loanAmount / amount / budget
-                const rawAmt = d.loanAmount || d.amount || d.budget || d['Loan Amount'] || d['Loan amount'] || d['loan amount'] || d['Amount'] || d['amount'] || d.loan_amount || d.requiredLoan;
-                if (rawAmt !== undefined && rawAmt !== null && String(rawAmt).trim() !== '') {
-                    d.loanAmount = rawAmt;
-                    d.amount = rawAmt;
-                }
-                // 8. Ensure loanType / product
-                const rawLt = d.loanType || d.product || d['Loan type'] || d['Loan Type'] || d['loan type'] || d.loan_type || d.productType || d.serviceType || d.loanProduct;
-                if (rawLt && String(rawLt).trim() !== '') {
-                    d.loanType = String(rawLt).trim();
-                    d.product = String(rawLt).trim();
-                }
-                // 9. Ensure bankNames / bankPartner
-                const rawBank = d.bankNames || d.bank || d.bankPartner || d.businessPartner || d['Bank Names'] || d['Bank Name'] || d['bank name'] || d.bankName || d.bank_partner;
-                if (rawBank && String(rawBank).trim() !== '') {
-                    d.bankNames = String(rawBank).trim();
-                    d.bankPartner = String(rawBank).trim();
-                    d.bank = String(rawBank).trim();
-                    d.businessPartner = String(rawBank).trim();
-                }
-                // 10. Ensure psm
-                const rawPsm = d.psm || d.psmName || d.psm_name || d['PSM'] || d['psm'] || d.manager;
-                if (rawPsm && String(rawPsm).trim() !== '') {
-                    d.psm = String(rawPsm).trim();
-                    d.psmName = String(rawPsm).trim();
-                }
-                // 11. Ensure caseDetails
-                const rawCd = d.caseDetails || d.case_details || d['CASE DEATAILS'] || d['CASE DETAILS'] || d['Case Details'] || d.caseStatus;
-                if (rawCd && String(rawCd).trim() !== '') {
-                    d.caseDetails = String(rawCd).trim();
-                }
-                // 12. Ensure remarks
-                const rawRem = d.remarks || d.notes || d.remark || d['Remarks'] || d['remarks'];
-                if (rawRem && String(rawRem).trim() !== '') {
-                    d.remarks = String(rawRem).trim();
-                }
-                const isDialed = d.dialedAt || d.lastCallDate || (d.callAttempts && Number(d.callAttempts) > 0) ||
-                    (d.status && !['YET TO CALL', 'NOT CALLED', 'NEW', 'YET TO DIAL'].includes(String(d.status).trim().toUpperCase()));
-                if (!isDialed) {
-                    if (d.psm && (d.psm === decodedCampaignName || String(d.psm).toUpperCase() === 'N/A' || String(d.psm).includes('DEMO'))) {
-                        delete d.psm;
-                        delete d.psmName;
+                    // 7. Ensure loanAmount / amount / budget
+                    const rawAmt = d.loanAmount || d.amount || d.budget || d['Loan Amount'] || d['Loan amount'] || d['loan amount'] || d['Amount'] || d['amount'] || d.loan_amount || d.requiredLoan;
+                    if (rawAmt !== undefined && rawAmt !== null && String(rawAmt).trim() !== '') {
+                        d.loanAmount = rawAmt;
+                        d.amount = rawAmt;
                     }
-                }
+                    // 8. Ensure loanType / product
+                    const rawLt = d.loanType || d.product || d['Loan type'] || d['Loan Type'] || d['loan type'] || d.loan_type || d.productType || d.serviceType || d.loanProduct;
+                    if (rawLt && String(rawLt).trim() !== '') {
+                        d.loanType = String(rawLt).trim();
+                        d.product = String(rawLt).trim();
+                    }
+                    // 9. Ensure bankNames / bankPartner
+                    const rawBank = d.bankNames || d.bank || d.bankPartner || d.businessPartner || d['Bank Names'] || d['Bank Name'] || d['bank name'] || d.bankName || d.bank_partner;
+                    if (rawBank && String(rawBank).trim() !== '') {
+                        d.bankNames = String(rawBank).trim();
+                        d.bankPartner = String(rawBank).trim();
+                        d.bank = String(rawBank).trim();
+                        d.businessPartner = String(rawBank).trim();
+                    }
+                    // 10. Ensure psm
+                    const rawPsm = d.psm || d.psmName || d.psm_name || d['PSM'] || d['psm'] || d.manager;
+                    if (rawPsm && String(rawPsm).trim() !== '') {
+                        d.psm = String(rawPsm).trim();
+                        d.psmName = String(rawPsm).trim();
+                    }
+                    // 11. Ensure caseDetails
+                    const rawCd = d.caseDetails || d.case_details || d['CASE DEATAILS'] || d['CASE DETAILS'] || d['Case Details'] || d.caseStatus;
+                    if (rawCd && String(rawCd).trim() !== '') {
+                        d.caseDetails = String(rawCd).trim();
+                    }
+                    // 12. Ensure remarks
+                    const rawRem = d.remarks || d.notes || d.remark || d['Remarks'] || d['remarks'];
+                    if (rawRem && String(rawRem).trim() !== '') {
+                        d.remarks = String(rawRem).trim();
+                    }
+                    const isDialed = d.dialedAt || d.lastCallDate || (d.callAttempts && Number(d.callAttempts) > 0) ||
+                        (d.status && !['YET TO CALL', 'NOT CALLED', 'NEW', 'YET TO DIAL'].includes(String(d.status).trim().toUpperCase()));
+                    if (!isDialed) {
+                        if (d.psm && (d.psm === decodedCampaignName || String(d.psm).toUpperCase() === 'N/A' || String(d.psm).includes('DEMO'))) {
+                            delete d.psm;
+                            delete d.psmName;
+                        }
+                    }
+                    return {
+                        _id: r.id,
+                        id: r.id,
+                        data: d,
+                        createdBy: r.created_by,
+                        createdByName: d.creatorName,
+                        createdAt: r.created_at,
+                        updatedAt: r.updated_at
+                    };
+                });
                 return {
-                    _id: r.id,
-                    id: r.id,
-                    data: d,
-                    createdBy: r.created_by,
-                    createdByName: d.creatorName,
-                    createdAt: r.created_at,
-                    updatedAt: r.updated_at
+                    leads,
+                    total: filteredTotal,
+                    page,
+                    limit: limit || filteredTotal,
+                    totalPages: limit > 0 ? Math.ceil(filteredTotal / limit) : 1,
+                    totalAllocated,
+                    dialed,
+                    yetToDial
                 };
-            });
-            const payload = {
-                leads,
-                total: filteredTotal,
-                page,
-                limit: limit || filteredTotal,
-                totalPages: limit > 0 ? Math.ceil(filteredTotal / limit) : 1,
-                totalAllocated,
-                dialed,
-                yetToDial
-            };
-            cache_1.serverCache.set(detailsCacheKey, payload, 30);
-            res.setHeader('X-Cache', 'MISS');
+            }, { forceRefresh });
+            res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
             res.status(200).json(payload);
             return;
         }
@@ -2558,9 +2576,10 @@ router.get('/:apiPath', async (req, res) => {
         }
         // Build normalized single-flight cache key for unfiltered /records/leads (strip refresh param so refresh warms the canonical key)
         let leadsListCacheKey = null;
+        let leadsVisibility = null;
         if (isLeadsPath && !search) {
-            const visibilityForKey = await hierarchy_1.HierarchyService.getVisibilityScope(req.user, req.organizationId);
-            const scopeKey = visibilityForKey.isSuper ? 'super' : `${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}`;
+            leadsVisibility = await hierarchy_1.HierarchyService.getVisibilityScope(req.user, req.organizationId);
+            const scopeKey = leadsVisibility.isSuper ? 'super' : `${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}`;
             const normParams = new URLSearchParams();
             Object.keys(req.query)
                 .filter((k) => k.toLowerCase() !== 'refresh')
@@ -2592,15 +2611,19 @@ router.get('/:apiPath', async (req, res) => {
             // Differentiate Campaign Contacts vs Real Leads using exact partial-index predicates ($nonEmpty: true)
             // Never allow raw contacts into Leads page (even if stale data.pipelineStage matches a pipeline status)
             const explicitStatusParam = String(req.query['data.status'] || req.query['data.leadStatus'] || '').trim();
+            let allowedStatusesLower = [];
+            let allowedStatusSet = new Set();
+            let explicitAllowedSynonyms = [];
             let realLeadFilterForLeads = null;
             let explicitAlreadyReal = false;
             if (isLeadsPath) {
-                const allowedStatusesLower = await (0, leadStatusHelper_1.getRealLeadStatusesLower)(req.organizationId);
-                const allowedSet = new Set(allowedStatusesLower);
+                allowedStatusesLower = await (0, leadStatusHelper_1.getRealLeadStatusesLower)(req.organizationId);
+                allowedStatusSet = new Set(allowedStatusesLower);
                 const explicitSynonyms = explicitStatusParam
                     ? getStatusSynonyms(explicitStatusParam).map((s) => s.toLowerCase().trim()).filter(Boolean)
                     : [];
-                explicitAlreadyReal = explicitSynonyms.length > 0 && explicitSynonyms.every((s) => allowedSet.has(s));
+                explicitAllowedSynonyms = Array.from(new Set(explicitSynonyms.filter((s) => allowedStatusSet.has(s))));
+                explicitAlreadyReal = explicitAllowedSynonyms.length > 0;
                 realLeadFilterForLeads = {
                     $or: [
                         { 'lower(trim(data.status))': { $in: allowedStatusesLower } },
@@ -2647,7 +2670,9 @@ router.get('/:apiPath', async (req, res) => {
                         const cleanVal = val.trim();
                         if (q === 'data.status' || q === 'data.leadStatus') {
                             const synonyms = getStatusSynonyms(cleanVal);
-                            const lowerSynonyms = Array.from(new Set(synonyms.map((s) => s.toLowerCase().trim()).filter(Boolean)));
+                            const rawLowerSynonyms = Array.from(new Set(synonyms.map((s) => s.toLowerCase().trim()).filter(Boolean)));
+                            const filteredAllowed = isLeadsPath ? rawLowerSynonyms.filter((s) => allowedStatusSet.has(s)) : rawLowerSynonyms;
+                            const lowerSynonyms = isLeadsPath && filteredAllowed.length > 0 ? filteredAllowed : rawLowerSynonyms;
                             const pipelineStageBranch = {
                                 $and: [
                                     { 'data.pipelineStage': { $nonEmpty: true } },
@@ -2772,15 +2797,191 @@ router.get('/:apiPath', async (req, res) => {
                 sortOption = { [sortField.startsWith('data.') ? sortField : `data.${sortField}`]: isDesc ? -1 : 1 };
             }
             // Parallel execution of record query and count for lightning fast loading
-            const [records, total] = await Promise.all([
-                CustomRecord_1.default.find(query)
-                    .populate('createdBy', 'firstName lastName name email')
-                    .populate('updatedBy', 'firstName lastName name email')
-                    .sort(sortOption)
-                    .skip(skipNum)
-                    .limit(limitNum),
-                CustomRecord_1.default.countDocuments(query)
-            ]);
+            // Fast-path for /records/leads on default createdAt DESC sort: uses CROSS JOIN LATERAL + UNION
+            // on idx_cr_org_mod_status_created / partial leadStatus / partial pipelineStage so rare statuses
+            // (e.g. GIVEN LOGIN) or limit=100 NEVER scan backward across 100k+ recent raw 'Yet To Call' rows.
+            const extraDataFilterKeys = Object.keys(req.query).filter((q) => q.startsWith('data.') && q !== 'data.status' && q !== 'data.leadStatus' && q !== 'data.followup');
+            const bothDistinctStatusParams = Boolean(String(req.query['data.status'] || '').trim()) &&
+                Boolean(String(req.query['data.leadStatus'] || '').trim()) &&
+                String(req.query['data.status']).trim().toLowerCase() !== String(req.query['data.leadStatus']).trim().toLowerCase();
+            const canUseIndexedLeadsFastPath = isLeadsPath &&
+                (!search || !String(search).trim()) &&
+                !sort &&
+                req.query.followup !== 'today' &&
+                req.query['data.followup'] !== 'today' &&
+                extraDataFilterKeys.length === 0 &&
+                !bothDistinctStatusParams &&
+                (!explicitStatusParam || explicitAlreadyReal);
+            let records = [];
+            let total = 0;
+            if (canUseIndexedLeadsFastPath) {
+                const targetStatuses = explicitAlreadyReal ? explicitAllowedSynonyms : allowedStatusesLower;
+                const vis = leadsVisibility || (await hierarchy_1.HierarchyService.getVisibilityScope(req.user, req.organizationId));
+                const fastParams = [req.organizationId, String(moduleDef._id || moduleDef.id), targetStatuses];
+                let allowedParamIdx = 3;
+                if (explicitAlreadyReal) {
+                    fastParams.push(allowedStatusesLower);
+                    allowedParamIdx = fastParams.length;
+                }
+                const extraConds = [];
+                if (scope === 'own' && req.user?.id) {
+                    fastParams.push(String(req.user.id));
+                    extraConds.push(`created_by = $${fastParams.length}`);
+                }
+                const hierSql = hierarchy_1.HierarchyService.buildSqlFilter(vis, fastParams);
+                if (hierSql) {
+                    extraConds.push(hierSql);
+                }
+                const extraWhere = extraConds.length > 0 ? ` AND ${extraConds.join(' AND ')}` : '';
+                const branchCap = skipNum + limitNum;
+                // Note: Branch 2 (leadStatus) and Branch 3 (pipelineStage) intentionally omit inner ORDER BY/LIMIT
+                // so PostgreSQL MUST use partial indexes idx_cr_org_mod_lower_trim_leadstatus / pipelinestage (<0.1ms)
+                // instead of scanning global idx_cr_created_at across 100k+ raw rows.
+                const pipeStageBranch = explicitAlreadyReal
+                    ? `
+          UNION
+          (
+            SELECT id, created_at
+            FROM custom_records
+            WHERE organization_id = $1
+              AND module_id = $2
+              AND (data->>'pipelineStage') IS NOT NULL
+              AND (data->>'pipelineStage') <> ''
+              AND LOWER(TRIM(data->>'pipelineStage')) = ANY($3::text[])
+              AND (
+                LOWER(TRIM(data->>'status')) = ANY($${allowedParamIdx}::text[])
+                OR ((data->>'leadStatus') IS NOT NULL AND (data->>'leadStatus') <> '' AND LOWER(TRIM(data->>'leadStatus')) = ANY($${allowedParamIdx}::text[]))
+              )
+              ${extraWhere}
+          )`
+                    : '';
+                const fetchFastSql = `
+        WITH matched AS (
+          (
+            SELECT t.id, t.created_at
+            FROM unnest($3::text[]) AS st(val)
+            CROSS JOIN LATERAL (
+              SELECT id, created_at
+              FROM custom_records
+              WHERE organization_id = $1
+                AND module_id = $2
+                AND LOWER(TRIM(data->>'status')) = st.val
+                ${extraWhere}
+              ORDER BY created_at DESC
+              LIMIT ${branchCap}
+            ) t
+          )
+          UNION
+          (
+            SELECT id, created_at
+            FROM custom_records
+            WHERE organization_id = $1
+              AND module_id = $2
+              AND (data->>'leadStatus') IS NOT NULL
+              AND (data->>'leadStatus') <> ''
+              AND LOWER(TRIM(data->>'leadStatus')) = ANY($3::text[])
+              ${extraWhere}
+          )
+          ${pipeStageBranch}
+        )
+        SELECT r.id, r.organization_id, r.module_id, r.data, r.created_by, r.updated_by, r.created_at, r.updated_at
+        FROM (
+          SELECT id, created_at
+          FROM matched
+          ORDER BY created_at DESC, id DESC
+          LIMIT ${limitNum} OFFSET ${skipNum}
+        ) page_ids
+        JOIN custom_records r ON r.id = page_ids.id
+        ORDER BY r.created_at DESC, r.id DESC
+      `;
+                const countPipeBranch = explicitAlreadyReal
+                    ? `
+          UNION
+          SELECT id
+          FROM custom_records
+          WHERE organization_id = $1
+            AND module_id = $2
+            AND (data->>'pipelineStage') IS NOT NULL
+            AND (data->>'pipelineStage') <> ''
+            AND LOWER(TRIM(data->>'pipelineStage')) = ANY($3::text[])
+            AND (
+              LOWER(TRIM(data->>'status')) = ANY($${allowedParamIdx}::text[])
+              OR ((data->>'leadStatus') IS NOT NULL AND (data->>'leadStatus') <> '' AND LOWER(TRIM(data->>'leadStatus')) = ANY($${allowedParamIdx}::text[]))
+            )
+            ${extraWhere}`
+                    : '';
+                const countFastSql = `
+        SELECT COUNT(*)::int AS count
+        FROM (
+          SELECT id
+          FROM custom_records
+          WHERE organization_id = $1
+            AND module_id = $2
+            AND LOWER(TRIM(data->>'status')) = ANY($3::text[])
+            ${extraWhere}
+          UNION
+          SELECT id
+          FROM custom_records
+          WHERE organization_id = $1
+            AND module_id = $2
+            AND (data->>'leadStatus') IS NOT NULL
+            AND (data->>'leadStatus') <> ''
+            AND LOWER(TRIM(data->>'leadStatus')) = ANY($3::text[])
+            ${extraWhere}
+          ${countPipeBranch}
+        ) u
+      `;
+                const [fastRows, countRows] = await Promise.all([
+                    (0, postgres_1.queryPg)(fetchFastSql, fastParams),
+                    (0, postgres_1.queryPg)(countFastSql, fastParams)
+                ]);
+                total = parseInt(countRows?.[0]?.count, 10) || 0;
+                // Batch populate createdBy and updatedBy to match CustomRecord.find().populate(...)
+                const popUserIds = new Set();
+                (fastRows || []).forEach((r) => {
+                    if (r.created_by)
+                        popUserIds.add(String(r.created_by));
+                    if (r.updated_by)
+                        popUserIds.add(String(r.updated_by));
+                });
+                const popUserMap = new Map();
+                if (popUserIds.size > 0) {
+                    const popUsers = await User_1.default.find({ _id: { $in: Array.from(popUserIds) } })
+                        .select('_id firstName lastName name email')
+                        .lean();
+                    (popUsers || []).forEach((u) => {
+                        popUserMap.set(String(u._id || u.id), {
+                            _id: u._id || u.id,
+                            firstName: u.firstName,
+                            lastName: u.lastName,
+                            name: u.name,
+                            email: u.email
+                        });
+                    });
+                }
+                records = (fastRows || []).map((r) => ({
+                    _id: r.id,
+                    id: r.id,
+                    organizationId: r.organization_id,
+                    moduleId: r.module_id,
+                    data: r.data ? { ...r.data } : {},
+                    createdBy: (r.created_by && popUserMap.get(String(r.created_by))) || r.created_by,
+                    updatedBy: (r.updated_by && popUserMap.get(String(r.updated_by))) || r.updated_by,
+                    createdAt: r.created_at,
+                    updatedAt: r.updated_at
+                }));
+            }
+            else {
+                [records, total] = await Promise.all([
+                    CustomRecord_1.default.find(query)
+                        .populate('createdBy', 'firstName lastName name email')
+                        .populate('updatedBy', 'firstName lastName name email')
+                        .sort(sortOption)
+                        .skip(skipNum)
+                        .limit(limitNum),
+                    CustomRecord_1.default.countDocuments(query)
+                ]);
+            }
             // Resolve any User ObjectIds/hashes in data.assignedTo, data.assignedBy, data.psm to real names
             const userIdsToFetch = new Set();
             records.forEach((r) => {

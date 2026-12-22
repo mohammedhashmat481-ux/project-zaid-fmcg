@@ -439,4 +439,150 @@ router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
+// 4. Export Today's Follow-ups ONLY (strictly org + hierarchy scoped, uses partial index idx_cr_org_mod_followup_active)
+router.get('/today-followups/export', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const orgId = req.organizationId!;
+    const visibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
+
+    const leadModule = await serverCache.getOrSet<any>(`meta:module:${orgId}:leads`, 300, async () =>
+      ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' }).lean()
+    ).then((r) => r.value);
+
+    const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+    const istTodayStr = istNow.toISOString().slice(0, 10);
+
+    if (!leadModule) {
+      res.status(200).json({ date: istTodayStr, total: 0, records: [] });
+      return;
+    }
+
+    const leadModId = String(leadModule._id || leadModule.id);
+    const todayUpperBound = `${istTodayStr}~`;
+    const CLOSED_FINAL_LOWER = [
+      'rejected', 'dropped', 'disbused', 'disbursed', 'dead leads', 'closed'
+    ];
+
+    const params: any[] = [orgId, leadModId, todayUpperBound, CLOSED_FINAL_LOWER];
+    const hierSql = HierarchyService.buildSqlFilter(visibility, params, 'r');
+
+    const sql = `
+      SELECT
+        r.id,
+        r.created_by,
+        r.created_at,
+        r.updated_at,
+        r.data,
+        u.first_name AS cb_first_name,
+        u.last_name AS cb_last_name,
+        u.email AS cb_email
+      FROM custom_records r
+      LEFT JOIN users u ON u.id = r.created_by
+      WHERE r.organization_id = $1
+        AND r.module_id = $2
+        AND (r.data->>'followUpDate') IS NOT NULL
+        AND (r.data->>'followUpDate') <> ''
+        AND (r.data->>'followUpDate') >= '2000-01-01'
+        AND (r.data->>'followUpDate') <= $3
+        AND (r.data->>'followUpDate') ~ '^20\\d{2}-\\d{2}-\\d{2}'
+        AND (r.data->>'status' IS NULL OR LOWER(TRIM(r.data->>'status')) <> ALL($4::text[]))
+        ${hierSql ? `AND ${hierSql}` : ''}
+      ORDER BY (r.data->>'followUpDate') ASC, r.created_at DESC
+      LIMIT 10000
+    `;
+
+    const rows = await queryPg(sql, params);
+
+    // Resolve any 24-char user IDs stored in assignedTo / psm / assignedBy to readable names
+    const userIdsToResolve = new Set<string>();
+    (rows || []).forEach((r: any) => {
+      const d = r.data || {};
+      [d.assignedTo, d.assignTo, d.psm, d.assignedBy].forEach((v) => {
+        if (v && typeof v === 'string' && /^[0-9a-fA-F]{24}$/.test(v.trim())) {
+          userIdsToResolve.add(v.trim());
+        }
+      });
+    });
+
+    const userNameMap = new Map<string, string>();
+    if (userIdsToResolve.size > 0) {
+      const users = await User.find({ _id: { $in: Array.from(userIdsToResolve) }, organizationId: orgId })
+        .select('_id firstName lastName name email')
+        .lean();
+      (users || []).forEach((u: any) => {
+        const full = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.name || u.email || '';
+        if (full) userNameMap.set(String(u._id || u.id), full);
+      });
+    }
+
+    const resolveName = (val: any): string => {
+      if (!val) return '';
+      const s = String(val).trim();
+      return userNameMap.get(s) || s;
+    };
+
+    const records = (rows || []).map((r: any) => {
+      const d = r.data || {};
+      const customerName =
+        `${d.firstName || ''} ${d.lastName || ''}`.trim() ||
+        d.fullName ||
+        d.customerName ||
+        d.name ||
+        d.leadName ||
+        '';
+      const phone = String(d.phone || d.mobile || d.mobileNo || d.contactNumber || d.phoneNumber || '').trim();
+      const company = String(d.company || d.firmName || d.firm_name || d.companyName || '').trim();
+      const location = String(
+        d.location || [d.city, d.state].filter(Boolean).join(', ') || d.city || d.presentAddress || d.address || ''
+      ).trim();
+      const loanAmount = d.budget ?? d.loanAmount ?? d.amount ?? '';
+      const loanType = String(d.loanType || d.product || '').trim();
+      const bankPartner = String(d.bankNames || d.bankPartner || d.bank || d.businessPartner || '').trim();
+      const createdByName =
+        `${r.cb_first_name || ''} ${r.cb_last_name || ''}`.trim() ||
+        r.cb_email ||
+        d.creatorName ||
+        d.createdByName ||
+        d.source ||
+        '';
+      const assignedTo = resolveName(d.assignedToName || d.assignedTo || d.assignTo || d.telecaller || '');
+      const psm = resolveName(d.psmName || d.psm || '');
+      const campaign = String(d.campaignName || d.campaign || d.campaign_name || '').trim();
+      const remarks = String(d.remarks || d.notes || '').trim();
+
+      return {
+        id: r.id,
+        leadNo: String(d.leadNo || d.leadNumber || '').trim(),
+        customerName,
+        phone,
+        email: String(d.email || '').trim(),
+        company,
+        location,
+        loanType,
+        loanAmount: loanAmount !== null && loanAmount !== undefined ? String(loanAmount).trim() : '',
+        bankPartner,
+        status: String(d.status || '').trim(),
+        followUpDate: String(d.followUpDate || '').trim(),
+        assignedTo,
+        psm,
+        createdBy: createdByName,
+        campaign,
+        caseDetails: String(d.caseDetails || '').trim(),
+        remarks,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at
+      };
+    });
+
+    res.status(200).json({
+      date: istTodayStr,
+      total: records.length,
+      records
+    });
+  } catch (error) {
+    console.error('Today Followups Export Error:', error);
+    res.status(500).json({ error: "Failed to export today's follow-ups." });
+  }
+});
+
 export default router;
