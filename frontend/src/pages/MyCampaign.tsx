@@ -16,6 +16,7 @@ interface AssignedCampaignUser {
   name: string;
   isSelf: boolean;
   count?: number;
+  dialed?: number;
 }
 
 interface CampaignStats {
@@ -23,12 +24,28 @@ interface CampaignStats {
   totalAssigned: number;
   dialed: number;
   yetToDial: number;
+  myTotalAssigned?: number;
+  myDialed?: number;
+  myYetToDial?: number;
+  teamTotalAssigned?: number;
+  teamDialed?: number;
+  teamYetToDial?: number;
   createdAt: string;
   dailyTarget: number;
   isMine?: boolean;
   hasSubordinates?: boolean;
   assignedToUsers?: AssignedCampaignUser[];
 }
+
+// Normalize legacy bulk-import placeholder status ('New', 'Not Called', 'Yet To Dial', blank) -> 'Yet To Call'
+const normalizeCampaignStatus = (raw?: any): string => {
+  const str = String(raw || '').trim();
+  const upper = str.toUpperCase();
+  if (!str || upper === 'NEW' || upper === 'NOT CALLED' || upper === 'YET TO DIAL' || upper === 'UNASSIGNED') {
+    return 'Yet To Call';
+  }
+  return str;
+};
 
 interface LeadRecord {
   _id: string;
@@ -599,9 +616,10 @@ export default function MyCampaign() {
     targetLimit: number = pageSize,
     targetTab: 'yetToDial' | 'dialed' | 'all' = filterTab,
     targetSearch: string = searchQuery,
-    isSilent: boolean = false
+    isSilent: boolean = false,
+    targetOwnerScope: 'all' | 'mine' | 'team' = ownerFilter
   ) => {
-    const cacheKey = `${campaignName}:${targetTab}:${targetSearch.trim()}:${targetLimit}:${targetPage}`;
+    const cacheKey = `${campaignName}:${targetOwnerScope}:${targetTab}:${targetSearch.trim()}:${targetLimit}:${targetPage}`;
     if (pageCacheRef.current[cacheKey]) {
       const cached = pageCacheRef.current[cacheKey];
       setLeads(cached.leads);
@@ -621,6 +639,7 @@ export default function MyCampaign() {
           page: targetPage,
           limit: targetLimit,
           tab: targetTab,
+          ownerScope: targetOwnerScope,
           search: targetSearch.trim() || undefined
         }
       });
@@ -629,9 +648,9 @@ export default function MyCampaign() {
       const total = typeof res.data.total === 'number' ? res.data.total : fetchedLeads.length;
       const totalPages = typeof res.data.totalPages === 'number' ? res.data.totalPages : Math.max(1, Math.ceil(total / targetLimit));
       const stats = {
-        totalAllocated: res.data.totalAllocated ?? activeCampaign?.totalAssigned ?? total,
-        dialed: res.data.dialed ?? activeCampaign?.dialed ?? 0,
-        yetToDial: res.data.yetToDial ?? activeCampaign?.yetToDial ?? Math.max(0, total - (res.data.dialed || 0))
+        totalAllocated: res.data.totalAllocated ?? total,
+        dialed: res.data.dialed ?? 0,
+        yetToDial: res.data.yetToDial ?? Math.max(0, total - (res.data.dialed || 0))
       };
 
       setLeads(fetchedLeads);
@@ -650,7 +669,7 @@ export default function MyCampaign() {
 
       // Trigger background prefetching for the next page so clicking 'Next' is instant
       if (targetPage < totalPages) {
-        const nextKey = `${campaignName}:${targetTab}:${targetSearch.trim()}:${targetLimit}:${targetPage + 1}`;
+        const nextKey = `${campaignName}:${targetOwnerScope}:${targetTab}:${targetSearch.trim()}:${targetLimit}:${targetPage + 1}`;
         if (!pageCacheRef.current[nextKey]) {
           setTimeout(async () => {
             try {
@@ -659,6 +678,7 @@ export default function MyCampaign() {
                   page: targetPage + 1,
                   limit: targetLimit,
                   tab: targetTab,
+                  ownerScope: targetOwnerScope,
                   search: targetSearch.trim() || undefined
                 }
               });
@@ -684,19 +704,42 @@ export default function MyCampaign() {
     }
   };
 
+  const getScopedCampaignCounts = (campaign: CampaignStats, scope: 'all' | 'mine' | 'team') => {
+    if (scope === 'mine' && campaign.myTotalAssigned !== undefined) {
+      return {
+        totalAssigned: campaign.myTotalAssigned,
+        dialed: campaign.myDialed ?? 0,
+        yetToDial: campaign.myYetToDial ?? Math.max(0, campaign.myTotalAssigned - (campaign.myDialed ?? 0))
+      };
+    }
+    if (scope === 'team' && campaign.teamTotalAssigned !== undefined) {
+      return {
+        totalAssigned: campaign.teamTotalAssigned,
+        dialed: campaign.teamDialed ?? 0,
+        yetToDial: campaign.teamYetToDial ?? Math.max(0, campaign.teamTotalAssigned - (campaign.teamDialed ?? 0))
+      };
+    }
+    return {
+      totalAssigned: campaign.totalAssigned,
+      dialed: campaign.dialed,
+      yetToDial: campaign.yetToDial
+    };
+  };
+
   const handleViewDetails = (
     campaign: CampaignStats,
     initialPage: number = 1,
     initialSize: number = 10,
     initialTab: 'yetToDial' | 'dialed' | 'all' = 'yetToDial'
   ) => {
+    const scopedCounts = getScopedCampaignCounts(campaign, ownerFilter);
     setActiveCampaign(campaign);
     setCampaignStats({
-      totalAllocated: campaign.totalAssigned,
-      dialed: campaign.dialed,
-      yetToDial: campaign.yetToDial
+      totalAllocated: scopedCounts.totalAssigned,
+      dialed: scopedCounts.dialed,
+      yetToDial: scopedCounts.yetToDial
     });
-    const totalCount = initialTab === 'yetToDial' ? campaign.yetToDial : (initialTab === 'dialed' ? campaign.dialed : campaign.totalAssigned);
+    const totalCount = initialTab === 'yetToDial' ? scopedCounts.yetToDial : (initialTab === 'dialed' ? scopedCounts.dialed : scopedCounts.totalAssigned);
     setServerTotalLeads(totalCount);
     setServerTotalPages(Math.max(1, Math.ceil(totalCount / initialSize)));
     setCurrentPage(initialPage);
@@ -704,7 +747,16 @@ export default function MyCampaign() {
     setFilterTab(initialTab);
     setSearchQuery('');
     setLeadStates({});
-    fetchLeadDetails(campaign.campaignName, initialPage, initialSize, initialTab, '');
+    fetchLeadDetails(campaign.campaignName, initialPage, initialSize, initialTab, '', false, ownerFilter);
+  };
+
+  const handleDetailOwnerScopeChange = (newScope: 'all' | 'mine' | 'team') => {
+    if (ownerFilter === newScope) return;
+    setOwnerFilter(newScope);
+    setCurrentPage(1);
+    if (activeCampaign) {
+      fetchLeadDetails(activeCampaign.campaignName, 1, pageSize, filterTab, searchQuery, false, newScope);
+    }
   };
 
   const autoOpenedRef = useRef<string | null>(null);
@@ -796,7 +848,12 @@ export default function MyCampaign() {
   const handleDownloadCampaign = async (campaignName: string) => {
     try {
       showToast(`Exporting report for "${campaignName}"...`, 'info');
-      const res = await api.get(`/records/campaigns/my-campaigns/details/${encodeURIComponent(campaignName)}?all=true`);
+      const res = await api.get(`/records/campaigns/my-campaigns/details/${encodeURIComponent(campaignName)}`, {
+        params: {
+          all: 'true',
+          ownerScope: ownerFilter
+        }
+      });
       const targetLeads: LeadRecord[] = res.data.leads || [];
 
       if (!targetLeads || targetLeads.length === 0) {
@@ -1052,9 +1109,9 @@ export default function MyCampaign() {
     return Boolean(isDialedStatus);
   };
 
-  const totalAllocatedCount = campaignStats.totalAllocated || (activeCampaign?.totalAssigned || 0);
-  const dialedCount = campaignStats.dialed || (activeCampaign?.dialed || 0);
-  const yetToDialCount = campaignStats.yetToDial || Math.max(0, totalAllocatedCount - dialedCount);
+  const totalAllocatedCount = campaignStats.totalAllocated ?? 0;
+  const dialedCount = campaignStats.dialed ?? 0;
+  const yetToDialCount = campaignStats.yetToDial ?? Math.max(0, totalAllocatedCount - dialedCount);
 
   // Since backend filters and paginates, filteredLeads and paginatedLeads are the current page's leads
   const filteredLeads = leads;
@@ -1381,7 +1438,7 @@ export default function MyCampaign() {
                       <div className="text-left">
                         <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider block">Total Leads</span>
                         <span className="text-base font-bold text-emerald-700 dark:text-emerald-400 font-mono leading-tight">
-                          {safeCampaigns.reduce((sum, c) => sum + (c?.totalAssigned || 0), 0)}
+                          {filteredCampaigns.reduce((sum, c) => sum + getScopedCampaignCounts(c, ownerFilter).totalAssigned, 0)}
                         </span>
                       </div>
                     </div>
@@ -1483,8 +1540,9 @@ export default function MyCampaign() {
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
                   {paginatedCampaigns.map((campaign) => {
-                    const pct = campaign.totalAssigned > 0 
-                      ? Math.round((campaign.dialed / campaign.totalAssigned) * 100)
+                    const scoped = getScopedCampaignCounts(campaign, ownerFilter);
+                    const pct = scoped.totalAssigned > 0
+                      ? Math.round((scoped.dialed / scoped.totalAssigned) * 100)
                       : 0;
 
                     return (
@@ -1536,7 +1594,7 @@ export default function MyCampaign() {
 
                             <div className="text-right flex-shrink-0">
                               <div className="inline-flex flex-col items-end bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700 px-2.5 py-1 rounded-xl">
-                                <span className="text-sm font-black text-slate-800 dark:text-slate-100 leading-tight font-mono">{campaign.totalAssigned}</span>
+                                <span className="text-sm font-black text-slate-800 dark:text-slate-100 leading-tight font-mono">{scoped.totalAssigned}</span>
                                 <span className="text-[9px] font-bold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Total Leads</span>
                               </div>
                             </div>
@@ -1548,7 +1606,7 @@ export default function MyCampaign() {
                               <div>
                                 <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider block">Dialed</span>
                                 <span className="text-lg font-bold text-emerald-600 dark:text-emerald-400 font-mono leading-none mt-1 block">
-                                  {campaign.dialed}
+                                  {scoped.dialed}
                                 </span>
                               </div>
                               <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200/60 dark:border-emerald-900/40 flex items-center justify-center text-emerald-600 dark:text-emerald-400">
@@ -1560,7 +1618,7 @@ export default function MyCampaign() {
                               <div>
                                 <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider block">Yet to Dial</span>
                                 <span className="text-lg font-bold text-amber-600 dark:text-amber-400 font-mono leading-none mt-1 block">
-                                  {campaign.yetToDial}
+                                  {scoped.yetToDial}
                                 </span>
                               </div>
                               <div className="w-8 h-8 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200/60 dark:border-amber-900/40 flex items-center justify-center text-amber-600 dark:text-amber-400">
@@ -1674,6 +1732,45 @@ export default function MyCampaign() {
 
             {/* Campaign Controls & Progress */}
             <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+              {/* Owner Scope Switcher inside View Details for Reporting Managers */}
+              {activeCampaign.hasSubordinates && (
+                <div className="inline-flex p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700">
+                  <button
+                    type="button"
+                    onClick={() => handleDetailOwnerScopeChange('all')}
+                    className={`px-2 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer ${
+                      ownerFilter === 'all'
+                        ? 'bg-white dark:bg-slate-700 text-indigo-700 dark:text-indigo-300 shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDetailOwnerScopeChange('mine')}
+                    className={`px-2 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer ${
+                      ownerFilter === 'mine'
+                        ? 'bg-white dark:bg-slate-700 text-emerald-700 dark:text-emerald-300 shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Mine
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDetailOwnerScopeChange('team')}
+                    className={`px-2 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer ${
+                      ownerFilter === 'team'
+                        ? 'bg-white dark:bg-slate-700 text-sky-700 dark:text-sky-300 shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Team Only
+                  </button>
+                </div>
+              )}
+
               {/* View Switcher */}
               <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-0.5 rounded-lg border border-slate-200 dark:border-slate-700">
                 <button
@@ -1708,8 +1805,8 @@ export default function MyCampaign() {
                 Export CSV
               </button>
               {(() => {
-                const pct = activeCampaign.totalAssigned > 0 
-                  ? Math.round((activeCampaign.dialed / activeCampaign.totalAssigned) * 100)
+                const pct = totalAllocatedCount > 0
+                  ? Math.round((dialedCount / totalAllocatedCount) * 100)
                   : 0;
                 return (
                   <div className="flex items-center gap-2 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-2.5 py-1 rounded-lg min-w-[120px]">
@@ -1944,7 +2041,7 @@ export default function MyCampaign() {
                             const leadCategory = leadStates[lead._id]?.leadCategory || lead.data?.leadCategory || lead.data?.lead_category || 'N/A';
                             const agentAssigned = lead.data?.assignedTo || (lead as any).assignedToName || 'Unassigned';
                             
-                            const dialStatus = leadStates[lead._id]?.status || lead.data?.status || 'Not Called';
+                            const dialStatus = normalizeCampaignStatus(leadStates[lead._id]?.status || lead.data?.status);
                             const isDialed = isLeadDialed(lead);
 
                             let dialedDatetime = 'Not Called';
@@ -2046,7 +2143,7 @@ export default function MyCampaign() {
                                 <td className="py-2 px-2 border-r border-slate-100 dark:border-slate-800">
                                   <div className="flex items-center gap-1">
                                     <select
-                                      value={leadStates[lead._id]?.status || lead.data?.status || 'Yet To Call'}
+                                      value={dialStatus}
                                       onChange={(e) => handleStatusSelect(lead, e.target.value)}
                                       className="w-full text-xs font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 text-slate-800 dark:text-white cursor-pointer"
                                     >
@@ -2054,10 +2151,10 @@ export default function MyCampaign() {
                                         <option key={statusOpt} value={statusOpt}>{statusOpt}</option>
                                       ))}
                                     </select>
-                                    {isStatusTrigger(leadStates[lead._id]?.status || lead.data?.status || 'Yet To Call') && (
+                                    {isStatusTrigger(dialStatus) && (
                                       <button
                                         type="button"
-                                        onClick={() => handleStatusSelect(lead, leadStates[lead._id]?.status || lead.data?.status || 'Yet To Call')}
+                                        onClick={() => handleStatusSelect(lead, dialStatus)}
                                         className="p-1 rounded bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 border border-emerald-300 text-xs cursor-pointer flex-shrink-0"
                                         title="Open Create Lead form"
                                       >
@@ -2302,7 +2399,7 @@ export default function MyCampaign() {
                         ? leadStates[lead._id].followupDate
                         : cleanFollowup;
 
-                      const currentStatus = leadStates[lead._id]?.status || lead.data?.status || 'Yet To Call';
+                      const currentStatus = normalizeCampaignStatus(leadStates[lead._id]?.status || lead.data?.status);
                       const campaignNameDisplay = activeCampaign?.campaignName || lead.data?.campaignName || lead.data?.campaign || '—';
                       // Source name is strictly same as Created By (who is dialing / creating)
                       const sourceNameDisplay = createdByDisplay;
@@ -3080,7 +3177,7 @@ export default function MyCampaign() {
 
                                 {isCreation && (
                                   <div className="font-semibold text-slate-700 dark:text-slate-300">
-                                    Lead initially registered in system with status: <span className="font-bold text-indigo-600 uppercase">{activeHistoryRecord.data?.status || 'New'}</span>
+                                    Lead initially registered in system with status: <span className="font-bold text-indigo-600 uppercase">{normalizeCampaignStatus(activeHistoryRecord.data?.status)}</span>
                                   </div>
                                 )}
 

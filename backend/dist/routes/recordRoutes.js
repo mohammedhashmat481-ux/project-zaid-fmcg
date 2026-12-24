@@ -1284,7 +1284,7 @@ router.post('/campaigns/bulk-assign', async (req, res) => {
                     psm: psmVal,
                     notes: lead.notes || lead.remarks || lead.remark || lead['Remarks'] || lead['remarks'] || '',
                     remarks: lead.notes || lead.remarks || lead.remark || lead['Remarks'] || lead['remarks'] || '',
-                    status: lead.status || 'New',
+                    status: (lead.status && String(lead.status).trim().toUpperCase() !== 'NEW') ? lead.status : 'Yet To Call',
                     dialStatus: 'Yet To Call',
                     source: creatorName,
                     creatorName: creatorName,
@@ -1633,6 +1633,10 @@ router.get('/campaigns/my-campaigns', async (req, res) => {
                         campaignName: campName,
                         totalAssigned: 0,
                         dialed: 0,
+                        myTotalAssigned: 0,
+                        myDialed: 0,
+                        teamTotalAssigned: 0,
+                        teamDialed: 0,
                         createdAt,
                         ownersMap: new Map()
                     });
@@ -1642,12 +1646,21 @@ router.get('/campaigns/my-campaigns', async (req, res) => {
                 entry.dialed += dialed;
                 const ownerInfo = tokenToOwner.get((r.owner_token || '').trim().toLowerCase());
                 if (ownerInfo) {
+                    if (ownerInfo.isSelf) {
+                        entry.myTotalAssigned += totalAssigned;
+                        entry.myDialed += dialed;
+                    }
+                    else {
+                        entry.teamTotalAssigned += totalAssigned;
+                        entry.teamDialed += dialed;
+                    }
                     const existingOwner = entry.ownersMap.get(ownerInfo.userId);
                     if (existingOwner) {
                         existingOwner.count += totalAssigned;
+                        existingOwner.dialed += dialed;
                     }
                     else {
-                        entry.ownersMap.set(ownerInfo.userId, { ...ownerInfo, count: totalAssigned });
+                        entry.ownersMap.set(ownerInfo.userId, { ...ownerInfo, count: totalAssigned, dialed });
                     }
                 }
             });
@@ -1660,11 +1673,19 @@ router.get('/campaigns/my-campaigns', async (req, res) => {
                 });
                 const isMine = assignedToUsers.some((u) => u.isSelf);
                 const yetToDial = Math.max(0, entry.totalAssigned - entry.dialed);
+                const myYetToDial = Math.max(0, entry.myTotalAssigned - entry.myDialed);
+                const teamYetToDial = Math.max(0, entry.teamTotalAssigned - entry.teamDialed);
                 return {
                     campaignName: entry.campaignName,
                     totalAssigned: entry.totalAssigned,
                     dialed: entry.dialed,
                     yetToDial,
+                    myTotalAssigned: entry.myTotalAssigned,
+                    myDialed: entry.myDialed,
+                    myYetToDial,
+                    teamTotalAssigned: entry.teamTotalAssigned,
+                    teamDialed: entry.teamDialed,
+                    teamYetToDial,
                     createdAt: entry.createdAt,
                     dailyTarget: 200,
                     isMine,
@@ -1700,7 +1721,9 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req, res) => 
         const tabLower = tab.toLowerCase();
         const search = (req.query.search || '').trim();
         const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
-        const detailsCacheKey = cache_1.CacheKeys.campaignDetails(orgId, `${userId}:${decodedCampaignName}:${page}:${limit}:${tabLower}:${search}:${isAll}`);
+        const rawOwnerScope = String(req.query.ownerScope || 'all').trim().toLowerCase();
+        const ownerScope = rawOwnerScope === 'mine' ? 'mine' : (rawOwnerScope === 'team' ? 'team' : 'all');
+        const detailsCacheKey = cache_1.CacheKeys.campaignDetails(orgId, `${userId}:${ownerScope}:${decodedCampaignName}:${page}:${limit}:${tabLower}:${search}:${isAll}`);
         // Cached lookups for leads module & registered campaigns (avoids repeated regex scans)
         const [leadModule, registeredCampaignRecords] = await Promise.all([
             getCachedModuleDef(orgId, 'leads'),
@@ -1734,11 +1757,13 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req, res) => 
                     baseParams.push(moduleId);
                     baseConds.push(`module_id = $${baseParams.length}`);
                 }
-                // For !isAll (normal campaign views), align 1:1 with /my-campaigns so PG uses idx_cr_org_mod_mycamp_cover directly.
-                // For isAll (?all=true export), use the 4 existing individual campaign indexes.
+                // Apply owner scoping whenever not doing an unscoped full export (?all=true without mine/team filter)
+                const applyOwnerFilter = !isAll || ownerScope === 'mine' || ownerScope === 'team';
+                // For scoped campaign views, align 1:1 with /my-campaigns so PG uses idx_cr_org_mod_mycamp_cover directly.
+                // For unscoped ?all=true export, use the 4 existing individual campaign indexes.
                 baseParams.push(campLowerTarget);
                 const campParamIdx = baseParams.length;
-                if (!isAll) {
+                if (applyOwnerFilter) {
                     baseConds.push(`lower(trim(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))) = $${campParamIdx}`);
                 }
                 else {
@@ -1750,10 +1775,24 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req, res) => 
         )`);
                 }
                 // Hierarchy-aware scoping using exact expression from idx_cr_org_mod_mycamp_cover
-                if (!isAll) {
-                    const subIds = await hierarchy_1.HierarchyService.getSubordinateUserIds(String(userId), String(orgId));
-                    const scopeUserIds = Array.from(new Set([String(userId), ...subIds]));
-                    const scopeUsers = await User_1.default.find({ _id: { $in: scopeUserIds }, organizationId: orgId }).select('_id firstName lastName email userCode');
+                // Respects ownerScope: 'mine' = strictly self, 'team' = strictly subordinates, 'all' = self + subordinates
+                if (applyOwnerFilter) {
+                    let scopeUserIds = [];
+                    if (ownerScope === 'mine') {
+                        scopeUserIds = [String(userId)];
+                    }
+                    else {
+                        const subIds = await hierarchy_1.HierarchyService.getSubordinateUserIds(String(userId), String(orgId));
+                        if (ownerScope === 'team') {
+                            scopeUserIds = Array.from(new Set(subIds.filter((id) => String(id) !== String(userId))));
+                        }
+                        else {
+                            scopeUserIds = Array.from(new Set([String(userId), ...subIds]));
+                        }
+                    }
+                    const scopeUsers = scopeUserIds.length > 0
+                        ? await User_1.default.find({ _id: { $in: scopeUserIds }, organizationId: orgId }).select('_id firstName lastName email userCode')
+                        : [];
                     const userTermsSet = new Set();
                     scopeUsers.forEach((u) => {
                         if (u._id)
@@ -1849,7 +1888,7 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req, res) => 
                     fetchParams.push(maxExportLimit);
                     limitOffsetClause += ` LIMIT $${fetchParams.length}`;
                 }
-                const fetchSql = !isAll
+                const fetchSql = applyOwnerFilter
                     ? `
           WITH scoped AS MATERIALIZED (
             SELECT id, data, created_at, updated_at, created_by
@@ -1913,6 +1952,11 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req, res) => 
                 }
                 const leads = rows.map((r) => {
                     const d = { ...(r.data || {}) };
+                    // Normalize legacy bulk-upload placeholder status 'New' to 'Yet To Call' so UI badge & dropdown stay consistent
+                    const rawStUpper = String(d.status || '').trim().toUpperCase();
+                    if (!rawStUpper || rawStUpper === 'NEW' || rawStUpper === 'NOT CALLED' || rawStUpper === 'YET TO DIAL') {
+                        d.status = 'Yet To Call';
+                    }
                     // Resolve assigned telecaller or caller
                     const assignedPerson = String((d.assignedTo && typeof d.assignedTo === 'object' ? `${d.assignedTo.firstName || ''} ${d.assignedTo.lastName || ''}`.trim() : d.assignedTo) ||
                         d.dialedBy ||
