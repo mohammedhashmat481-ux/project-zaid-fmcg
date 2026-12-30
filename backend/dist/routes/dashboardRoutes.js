@@ -419,7 +419,7 @@ router.get('/today-followups/export', async (req, res) => {
         const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
         const istTodayStr = istNow.toISOString().slice(0, 10);
         if (!leadModule) {
-            res.status(200).json({ date: istTodayStr, total: 0, records: [] });
+            res.status(200).json({ date: istTodayStr, total: 0, userSummary: [] });
             return;
         }
         const leadModId = String(leadModule._id || leadModule.id);
@@ -429,13 +429,22 @@ router.get('/today-followups/export', async (req, res) => {
         ];
         const params = [orgId, leadModId, todayUpperBound, CLOSED_FINAL_LOWER];
         const hierSql = hierarchy_1.HierarchyService.buildSqlFilter(visibility, params, 'r');
+        // Lightweight query matching the EXACT same WHERE clause as /dashboard/metrics todayFollowupsCount
+        // so the user-wise summary total ALWAYS reconciles 1:1 with the Dashboard card count.
         const sql = `
       SELECT
         r.id,
         r.created_by,
-        r.created_at,
-        r.updated_at,
-        r.data,
+        r.data->>'assignedToName' AS assigned_to_name,
+        r.data->>'assignedTo' AS assigned_to,
+        r.data->>'assignTo' AS assign_to,
+        r.data->>'pipelineAssignedTo' AS pipeline_assigned_to,
+        r.data->>'telecaller' AS telecaller,
+        r.data->>'dialedBy' AS dialed_by,
+        r.data->>'callerName' AS caller_name,
+        r.data->>'creatorName' AS creator_name,
+        r.data->>'createdByName' AS created_by_name,
+        r.data->>'source' AS source,
         u.first_name AS cb_first_name,
         u.last_name AS cb_last_name,
         u.email AS cb_email
@@ -450,88 +459,95 @@ router.get('/today-followups/export', async (req, res) => {
         AND (r.data->>'followUpDate') ~ '^20\\d{2}-\\d{2}-\\d{2}'
         AND (r.data->>'status' IS NULL OR LOWER(TRIM(r.data->>'status')) <> ALL($4::text[]))
         ${hierSql ? `AND ${hierSql}` : ''}
-      ORDER BY (r.data->>'followUpDate') ASC, r.created_at DESC
-      LIMIT 10000
     `;
-        const rows = await (0, postgres_1.queryPg)(sql, params);
-        // Resolve any 24-char user IDs stored in assignedTo / psm / assignedBy to readable names
-        const userIdsToResolve = new Set();
-        (rows || []).forEach((r) => {
-            const d = r.data || {};
-            [d.assignedTo, d.assignTo, d.psm, d.assignedBy].forEach((v) => {
-                if (v && typeof v === 'string' && /^[0-9a-fA-F]{24}$/.test(v.trim())) {
-                    userIdsToResolve.add(v.trim());
-                }
-            });
-        });
-        const userNameMap = new Map();
-        if (userIdsToResolve.size > 0) {
-            const users = await User_1.default.find({ _id: { $in: Array.from(userIdsToResolve) }, organizationId: orgId })
+        const [rows, orgUsers] = await Promise.all([
+            (0, postgres_1.queryPg)(sql, params),
+            User_1.default.find({ organizationId: orgId })
                 .select('_id firstName lastName name email')
-                .lean();
-            (users || []).forEach((u) => {
-                const full = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.name || u.email || '';
-                if (full)
-                    userNameMap.set(String(u._id || u.id), full);
-            });
-        }
-        const resolveName = (val) => {
-            if (!val)
-                return '';
-            const s = String(val).trim();
-            return userNameMap.get(s) || s;
-        };
-        const records = (rows || []).map((r) => {
-            const d = r.data || {};
-            const customerName = `${d.firstName || ''} ${d.lastName || ''}`.trim() ||
-                d.fullName ||
-                d.customerName ||
-                d.name ||
-                d.leadName ||
-                '';
-            const phone = String(d.phone || d.mobile || d.mobileNo || d.contactNumber || d.phoneNumber || '').trim();
-            const company = String(d.company || d.firmName || d.firm_name || d.companyName || '').trim();
-            const location = String(d.location || [d.city, d.state].filter(Boolean).join(', ') || d.city || d.presentAddress || d.address || '').trim();
-            const loanAmount = d.budget ?? d.loanAmount ?? d.amount ?? '';
-            const loanType = String(d.loanType || d.product || '').trim();
-            const bankPartner = String(d.bankNames || d.bankPartner || d.bank || d.businessPartner || '').trim();
-            const createdByName = `${r.cb_first_name || ''} ${r.cb_last_name || ''}`.trim() ||
-                r.cb_email ||
-                d.creatorName ||
-                d.createdByName ||
-                d.source ||
-                '';
-            const assignedTo = resolveName(d.assignedToName || d.assignedTo || d.assignTo || d.telecaller || '');
-            const psm = resolveName(d.psmName || d.psm || '');
-            const campaign = String(d.campaignName || d.campaign || d.campaign_name || '').trim();
-            const remarks = String(d.remarks || d.notes || '').trim();
-            return {
-                id: r.id,
-                leadNo: String(d.leadNo || d.leadNumber || '').trim(),
-                customerName,
-                phone,
-                email: String(d.email || '').trim(),
-                company,
-                location,
-                loanType,
-                loanAmount: loanAmount !== null && loanAmount !== undefined ? String(loanAmount).trim() : '',
-                bankPartner,
-                status: String(d.status || '').trim(),
-                followUpDate: String(d.followUpDate || '').trim(),
-                assignedTo,
-                psm,
-                createdBy: createdByName,
-                campaign,
-                caseDetails: String(d.caseDetails || '').trim(),
-                remarks,
-                createdAt: r.created_at,
-                updatedAt: r.updated_at
-            };
+                .lean()
+        ]);
+        // Canonical user lookup so IDs, emails, and casing variants merge into ONE user row
+        const canonicalUserMap = new Map();
+        (orgUsers || []).forEach((u) => {
+            const full = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.name || u.email || '';
+            if (!full)
+                return;
+            const uid = String(u._id || u.id || '').trim().toLowerCase();
+            if (uid)
+                canonicalUserMap.set(uid, full);
+            if (u.email)
+                canonicalUserMap.set(String(u.email).trim().toLowerCase(), full);
+            canonicalUserMap.set(full.toLowerCase(), full);
         });
+        const NOISE_VALUES = new Set(['', 'unassigned', 'n/a', 'null', 'undefined', '-', '—', 'system', 'excel import', 'csv import', 'bulk import']);
+        const resolveOwnerName = (r) => {
+            const cbFull = `${r.cb_first_name || ''} ${r.cb_last_name || ''}`.trim() || r.cb_email || '';
+            const candidates = [
+                r.assigned_to_name,
+                r.assigned_to,
+                r.assign_to,
+                r.pipeline_assigned_to,
+                r.telecaller,
+                r.dialed_by,
+                r.caller_name,
+                r.creator_name,
+                r.created_by_name,
+                r.source,
+                cbFull,
+                r.created_by
+            ];
+            // First pass: prefer exact canonical user match
+            for (const cand of candidates) {
+                if (!cand)
+                    continue;
+                const s = String(cand).trim();
+                const lower = s.toLowerCase();
+                if (NOISE_VALUES.has(lower))
+                    continue;
+                const canonical = canonicalUserMap.get(lower);
+                if (canonical)
+                    return canonical;
+            }
+            // Second pass: readable non-ID string fallback (e.g. legacy user name no longer in users table)
+            for (const cand of candidates) {
+                if (!cand)
+                    continue;
+                const s = String(cand).trim();
+                const lower = s.toLowerCase();
+                if (NOISE_VALUES.has(lower))
+                    continue;
+                if (/^[0-9a-fA-F]{24}$/.test(s) || /^[0-9a-fA-F-]{36}$/.test(s))
+                    continue;
+                return s;
+            }
+            return 'Unassigned';
+        };
+        const seenIds = new Set();
+        const countsByUser = new Map();
+        for (const r of rows || []) {
+            const rid = String(r.id || '').trim();
+            if (rid) {
+                if (seenIds.has(rid))
+                    continue;
+                seenIds.add(rid);
+            }
+            const owner = resolveOwnerName(r);
+            countsByUser.set(owner, (countsByUser.get(owner) || 0) + 1);
+        }
+        const userSummary = Array.from(countsByUser.entries())
+            .map(([userName, count]) => ({ userName, count }))
+            .sort((a, b) => {
+            if (a.userName === 'Unassigned' && b.userName !== 'Unassigned')
+                return 1;
+            if (b.userName === 'Unassigned' && a.userName !== 'Unassigned')
+                return -1;
+            return b.count - a.count || a.userName.localeCompare(b.userName);
+        });
+        const total = userSummary.reduce((sum, item) => sum + item.count, 0);
         res.status(200).json({
             date: istTodayStr,
-            total: records.length,
-            records
+            total,
+            userSummary
         });
     }
     catch (error) {

@@ -162,6 +162,7 @@ export default function CampaignReportPage({ initialPeriod = 'daily' }: Campaign
   const [selectedUser, setSelectedUser] = useState<string>('ALL');
   const [selectedRole, setSelectedRole] = useState<string>('ALL');
   const [searchCaller, setSearchCaller] = useState<string>('');
+  const [exporting, setExporting] = useState<boolean>(false);
   const forceRefreshRef = useRef<boolean>(false);
 
   const { data: usersList = [] } = useQuery<any[]>({
@@ -304,23 +305,122 @@ export default function CampaignReportPage({ initialPeriod = 'daily' }: Campaign
     return matrixData.rows.filter((r) => r.callerName.toLowerCase().includes(term));
   }, [matrixData.rows, searchCaller]);
 
-  // Handle Export Full Matrix
-  const handleExportFullMatrix = () => {
-    exportCampaignMatrixXLSX(
-      matrixData,
-      activeCardConfig.label,
-      period.toUpperCase(),
-      selectedCampaign
-    );
-    showToast('Exported Calling Matrix to Excel (.xlsx)', 'success');
+  // Build filtered matrix so table footer and Excel export ALWAYS match the visible rows 1:1
+  const buildFilteredMatrix = (sourceMatrix: CampaignMatrixData, isPct: boolean): CampaignMatrixData => {
+    const term = searchCaller.trim().toLowerCase();
+    const rows = term
+      ? sourceMatrix.rows.filter((r) => r.callerName.toLowerCase().includes(term))
+      : sourceMatrix.rows;
+    const totals: Record<string, number> = {};
+    let grandTotal = 0;
+    for (const col of sourceMatrix.columns) {
+      const sum = rows.reduce((acc, r) => acc + (Number(r.data?.[col]) || 0), 0);
+      if (isPct) {
+        totals[col] = rows.length > 0 ? Math.round(sum / rows.length) : 0;
+      } else {
+        totals[col] = sum;
+        grandTotal += sum;
+      }
+    }
+    return {
+      columns: sourceMatrix.columns,
+      rows,
+      totals,
+      grandTotal: isPct ? sourceMatrix.grandTotal : grandTotal
+    };
   };
 
-  // Handle Pill Download on any card
-  const handlePillDownload = (e: React.MouseEvent, card: KPICardConfig) => {
+  const displayedMatrix = useMemo(
+    () => buildFilteredMatrix(matrixData, selectedMetric === 'targetAchievement'),
+    [matrixData, searchCaller, selectedMetric]
+  );
+
+  const exportDateRangeLabel = useMemo(() => {
+    if (period === 'daily') {
+      return fromDate === toDate ? fromDate : `${fromDate} to ${toDate}`;
+    }
+    if (period === 'monthly') {
+      const mLabel = selectedMonth === 'ALL'
+        ? 'All Months'
+        : (months.find((m) => m.val === selectedMonth)?.label || selectedMonth);
+      return `${mLabel} ${selectedYear === 'ALL' ? 'All Years' : selectedYear}`;
+    }
+    return selectedYear === 'ALL' ? 'All Years' : selectedYear;
+  }, [period, fromDate, toDate, selectedMonth, selectedYear]);
+
+  const fetchExactMetricLeads = async (metricParam: string): Promise<any[]> => {
+    if (metricParam === 'targetAchievement' || metricParam === 'progressPct') return [];
+    try {
+      const res = await api.get('/reports/campaign-matrix/export-leads', {
+        params: {
+          period,
+          metric: metricParam,
+          campaignName: selectedCampaign,
+          date: fromDate,
+          fromDate,
+          toDate,
+          month: selectedMonth,
+          year: selectedYear,
+          userId: selectedUser,
+          roleId: selectedRole,
+          ...(searchCaller.trim() ? { searchCaller: searchCaller.trim() } : {})
+        }
+      });
+      return Array.isArray(res.data?.leads) ? res.data.leads : [];
+    } catch (err) {
+      console.error('Failed to fetch metric lead details:', err);
+      return [];
+    }
+  };
+
+  // Handle Export Full Matrix (exports exact active metric + exact 1:1 Lead Details sheet)
+  const handleExportFullMatrix = async () => {
+    if (exporting) return;
+    try {
+      setExporting(true);
+      const detailLeads = await fetchExactMetricLeads(activeCardConfig.metricParam);
+      exportCampaignMatrixXLSX(
+        displayedMatrix,
+        activeCardConfig.label,
+        period.toUpperCase(),
+        selectedCampaign,
+        { dateRange: exportDateRangeLabel, searchCaller: searchCaller.trim() || undefined },
+        detailLeads
+      );
+      const countNote = activeCardConfig.key === 'targetAchievement'
+        ? `${displayedMatrix.grandTotal}%`
+        : `${displayedMatrix.grandTotal.toLocaleString('en-IN')} records`;
+      showToast(`Exported ${activeCardConfig.label} (${countNote}) to Excel (.xlsx)`, 'success');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  // Handle Pill Download on any card (exports exact card metric + exact 1:1 Lead Details sheet)
+  const handlePillDownload = async (e: React.MouseEvent, card: KPICardConfig) => {
     e.stopPropagation(); // Don't trigger card selection change
-    const cardMatrix = matrixResponse?.matrices?.[card.metricParam] || matrixData;
-    exportCampaignKPIDataset(card.pillKey, summary, cardMatrix, selectedCampaign, period);
-    showToast(`Downloaded ${card.label} dataset.`, 'success');
+    if (exporting) return;
+    try {
+      setExporting(true);
+      const rawCardMatrix = matrixResponse?.matrices?.[card.metricParam] || matrixData;
+      const filteredCardMatrix = buildFilteredMatrix(rawCardMatrix, card.key === 'targetAchievement');
+      const detailLeads = await fetchExactMetricLeads(card.metricParam);
+      exportCampaignKPIDataset(
+        card.pillKey,
+        summary,
+        filteredCardMatrix,
+        selectedCampaign,
+        period,
+        { dateRange: exportDateRangeLabel, searchCaller: searchCaller.trim() || undefined },
+        detailLeads
+      );
+      const countNote = card.key === 'targetAchievement'
+        ? `${filteredCardMatrix.grandTotal}%`
+        : `${filteredCardMatrix.grandTotal.toLocaleString('en-IN')} records`;
+      showToast(`Downloaded ${card.label} (${countNote}) to Excel.`, 'success');
+    } finally {
+      setExporting(false);
+    }
   };
 
   // Format metric value for display
@@ -361,11 +461,16 @@ export default function CampaignReportPage({ initialPeriod = 'daily' }: Campaign
           <div className="flex items-center gap-2 flex-wrap">
             <button
               onClick={handleExportFullMatrix}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg text-white bg-emerald-600 hover:bg-emerald-700 active:scale-[0.98] transition-all shadow-xs cursor-pointer"
-              title="Download exact spreadsheet matching Image 4"
+              disabled={exporting}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 active:scale-[0.98] transition-all shadow-xs cursor-pointer"
+              title={`Download ${activeCardConfig.label} matrix & lead details (.xlsx)`}
             >
               <Icons.FileSpreadsheet className="w-3.5 h-3.5 text-emerald-100" />
-              <span>Export Matrix to Excel (.xlsx)</span>
+              <span>
+                {exporting
+                  ? 'Exporting...'
+                  : `Export ${activeCardConfig.label} (${formatCardValue(displayedMatrix.grandTotal, activeCardConfig.key)})`}
+              </span>
             </button>
 
             <button
@@ -992,7 +1097,7 @@ export default function CampaignReportPage({ initialPeriod = 'daily' }: Campaign
             <div className="flex items-center gap-2">
               <div className="w-3 h-3 rounded-full bg-emerald-500 animate-pulse" />
               <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">
-                {activeCardConfig.label} — {period.toUpperCase()} CALLING MATRIX{' '}
+                {activeCardConfig.label} — {period === 'annually' ? 'ANNUAL' : period.toUpperCase()} CALLING MATRIX{' '}
                 {period === 'daily'
                   ? (fromDate === toDate ? `(${fromDate})` : `(${fromDate} to ${toDate})`)
                   : period === 'monthly'
@@ -1117,8 +1222,8 @@ export default function CampaignReportPage({ initialPeriod = 'daily' }: Campaign
                     Total
                   </td>
 
-                  {matrixData.columns.map((col) => {
-                    const sum = matrixData.totals[col] ?? 0;
+                  {displayedMatrix.columns.map((col) => {
+                    const sum = displayedMatrix.totals[col] ?? 0;
                     return (
                       <td
                         key={col}
@@ -1130,7 +1235,7 @@ export default function CampaignReportPage({ initialPeriod = 'daily' }: Campaign
                   })}
 
                   <td className="px-4 py-2.5 text-right font-mono font-black text-sm text-purple-700 dark:text-purple-300 bg-purple-100/60 dark:bg-purple-950/60 tabular-nums whitespace-nowrap">
-                    {matrixData.grandTotal.toLocaleString('en-IN')}
+                    {formatCardValue(displayedMatrix.grandTotal, activeCardConfig.key)}
                   </td>
                 </tr>
               </tfoot>

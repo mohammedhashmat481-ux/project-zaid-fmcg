@@ -295,8 +295,12 @@ export default function FunnelAnalyticsDashboard({
     if (selectedMetric === 'targetAchievement') {
       return `${summary.targetAchievement ?? 0}%`;
     }
+    if (searchCaller.trim()) {
+      const filteredSum = activeRows.reduce((acc, r) => acc + (Number(r.total) || 0), 0);
+      return filteredSum.toLocaleString('en-IN');
+    }
     return ((summary as any)[selectedMetric] ?? 0).toLocaleString('en-IN');
-  }, [summary, selectedMetric]);
+  }, [summary, selectedMetric, searchCaller, activeRows]);
 
   const formattedPeriodSubtitle = useMemo(() => {
     const formatDisplayDate = (iso: string) => {

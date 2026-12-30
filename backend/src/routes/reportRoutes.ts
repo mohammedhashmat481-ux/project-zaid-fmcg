@@ -108,8 +108,10 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
             d.setUTCDate(d.getUTCDate() - 1);
             updatedSinceIso = d.toISOString();
           }
-        } else if (period === 'monthly' && !isAllMonths && !isAllYears && targetYear > 1990 && targetMonthIndex >= 0) {
-          const d = new Date(Date.UTC(targetYear, targetMonthIndex, 1));
+        } else if (period === 'monthly' && !isAllYears && targetYear > 1990) {
+          const d = !isAllMonths && targetMonthIndex >= 0
+            ? new Date(Date.UTC(targetYear, targetMonthIndex, 1))
+            : new Date(Date.UTC(targetYear, 0, 1));
           d.setUTCDate(d.getUTCDate() - 1);
           updatedSinceIso = d.toISOString();
         } else if (period === 'annually' && !isAllYears && targetYear > 1990) {
@@ -315,9 +317,16 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
             : Promise.resolve([] as any[])
         ]);
 
-        // Filter by selected campaign if specified
+        // Filter by selected campaign if specified and strictly deduplicate leads by _id
         let filteredAssignments: any[] = assignmentDocs;
-        let filteredLeads: any[] = leadDocs;
+        const seenLeadIds = new Set<string>();
+        let filteredLeads: any[] = [];
+        for (const l of leadDocs) {
+          const lid = String(l._id || l.id || '');
+          if (!lid || seenLeadIds.has(lid)) continue;
+          seenLeadIds.add(lid);
+          filteredLeads.push(l);
+        }
 
         if (campFilterVal) {
           filteredAssignments = assignmentDocs.filter((a: any) => {
@@ -526,13 +535,66 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
     };
 
     // Helper: Resolve the real date of an event (in Indian Standard Time UTC+05:30)
+    // Safely parses ISO timestamps, YYYY-MM-DD, DD/MM/YYYY, DD-MM-YYYY, and Excel serial dates.
     // NEVER uses followUpDate for calls made (followUpDate is a scheduled future date!)
     const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+    const parseDateSafeMs = (rawDate: any): number | null => {
+      if (rawDate === null || rawDate === undefined || rawDate === '') return null;
+      if (rawDate instanceof Date) {
+        const ms = rawDate.getTime();
+        return isNaN(ms) ? null : ms;
+      }
+      if (typeof rawDate === 'number' && Number.isFinite(rawDate)) {
+        // Excel serial date (roughly 1955–2100)
+        if (rawDate > 20000 && rawDate < 75000) {
+          return Math.round((rawDate - 25569) * 86400 * 1000);
+        }
+        return rawDate > 1e11 ? rawDate : rawDate * 1000;
+      }
+      const str = String(rawDate).replace(/^__raw__/, '').trim();
+      if (!str || ['n/a', 'null', 'undefined', '-', '—'].includes(str.toLowerCase())) return null;
+
+      // Numeric string representing Excel serial date
+      if (/^\d{5}(\.\d+)?$/.test(str)) {
+        const num = Number(str);
+        if (num > 20000 && num < 75000) {
+          return Math.round((num - 25569) * 86400 * 1000);
+        }
+      }
+
+      // Date-only YYYY-MM-DD -> anchor at 12:00 IST so it never drifts across midnight
+      if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+        const ms = Date.parse(`${str}T12:00:00+05:30`);
+        return isNaN(ms) ? null : ms;
+      }
+
+      // Indian DD/MM/YYYY or DD-MM-YYYY (with optional time) -> never let JS swap day & month
+      const dmyMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?$/i);
+      if (dmyMatch) {
+        const day = parseInt(dmyMatch[1], 10);
+        const month = parseInt(dmyMatch[2], 10);
+        let year = parseInt(dmyMatch[3], 10);
+        if (year < 100) year += 2000;
+        if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+          let hour = dmyMatch[4] ? parseInt(dmyMatch[4], 10) : 12;
+          const minute = dmyMatch[5] ? parseInt(dmyMatch[5], 10) : 0;
+          const second = dmyMatch[6] ? parseInt(dmyMatch[6], 10) : 0;
+          const ampm = dmyMatch[7]?.toUpperCase();
+          if (ampm === 'PM' && hour < 12) hour += 12;
+          if (ampm === 'AM' && hour === 12) hour = 0;
+          const iso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:${String(second).padStart(2, '0')}+05:30`;
+          const ms = Date.parse(iso);
+          if (!isNaN(ms)) return ms;
+        }
+      }
+
+      const ms = Date.parse(str);
+      return isNaN(ms) ? null : ms;
+    };
+
     const toIstDateParts = (rawDate: any) => {
-      if (!rawDate) return null;
-      const dateObj = new Date(rawDate);
-      const timeMs = dateObj.getTime();
-      if (isNaN(timeMs)) return null;
+      const timeMs = parseDateSafeMs(rawDate);
+      if (timeMs === null) return null;
 
       // Cap at current time to never project events into future days beyond today (IST)
       const currentMs = Date.now();
@@ -553,29 +615,32 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
       };
     };
 
+    // IMPORTANT: For stage conversions (hotLeads, logins, approved, disbursed), NEVER fall back to
+    // lead.updatedAt — otherwise editing a remark or follow-up on an old lead pulls it into today's Daily Report!
     const getEventDateParts = (lead: any, metricType: string) => {
       const d = lead.data || {};
       let rawDate: any = null;
 
       if (metricType === 'callsMade' || metricType === 'leadsCalled') {
-        rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.updatedAt || lead.createdAt) : null);
+        rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.createdAt) : null);
       } else if (metricType === 'hotLeads') {
-        rawDate = d.hotDate || lead.updatedAt || lead.createdAt;
+        rawDate = d.hotDate || d.dialedAt || lead.createdAt;
       } else if (metricType === 'logins') {
-        rawDate = d.loginDate || lead.updatedAt || lead.createdAt;
+        rawDate = d.loginDate || d.dialedAt || lead.createdAt;
       } else if (metricType === 'approved') {
-        rawDate = d.approvalDate || lead.updatedAt || lead.createdAt;
+        rawDate = d.approvalDate || d.dialedAt || lead.createdAt;
       } else if (metricType === 'disbursed') {
-        rawDate = d.disbursalDate || lead.updatedAt || lead.createdAt;
+        rawDate = d.disbursalDate || d.dialedAt || lead.createdAt;
       } else {
-        rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.updatedAt || lead.createdAt) : null);
+        rawDate = d.dialedAt || (isLeadDialed(lead) ? (d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.createdAt) : null);
       }
 
       return toIstDateParts(rawDate);
     };
 
-    // For callsMade / leadsCalled, return one date-part per distinct day (IST) the lead was dialed or converted,
-    // so follow-ups worked today from Today's Followups / Edit Lead also count in Calls Made today.
+    // For callsMade / leadsCalled, return one date-part per distinct day (IST) the lead was genuinely dialed.
+    // NEVER push bulk-import lead.createdAt on top of a later dialedAt (which created phantom calls on import day
+    // and doubled/tripled counts across date ranges).
     const getEventDatePartsList = (lead: any, metricType: string) => {
       if (metricType !== 'callsMade' && metricType !== 'leadsCalled') {
         const single = getEventDateParts(lead, metricType);
@@ -587,34 +652,13 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
       const rawCandidates: any[] = [];
       if (Array.isArray(d.dialHistory) && d.dialHistory.length > 0) {
         rawCandidates.push(...d.dialHistory);
-      }
-      if (d.dialedAt) rawCandidates.push(d.dialedAt);
-      if (d.hotDate) rawCandidates.push(d.hotDate);
-      if (d.loginDate) rawCandidates.push(d.loginDate);
-      if (d.approvalDate) rawCandidates.push(d.approvalDate);
-      if (d.disbursalDate) rawCandidates.push(d.disbursalDate);
-
-      const stLower = (d.status || lead.status || '').toString().toLowerCase().trim();
-      const isStageConversion =
-        stLower.includes('hot') ||
-        stLower === 'given login' ||
-        (stLower.includes('approv') && !stLower.includes('pending')) ||
-        stLower.includes('disbus') ||
-        stLower.includes('disburs') ||
-        stLower.includes('closed won');
-
-      // For legacy stage conversions or leads dialed on creation before dialHistory was tracked, include createdAt/updatedAt
-      if (!Array.isArray(d.dialHistory) || d.dialHistory.length === 0) {
-        if (
-          (isStageConversion && !d.hotDate && !d.loginDate && !d.approvalDate && !d.disbursalDate) ||
-          !d.dialedAt
-        ) {
-          if (lead.updatedAt) rawCandidates.push(lead.updatedAt);
-          if (lead.createdAt) rawCandidates.push(lead.createdAt);
-        } else if (lead.createdAt) {
-          // Preserve original creation day if lead was created & dialed earlier and updated on a later day
-          rawCandidates.push(lead.createdAt);
-        }
+        if (d.dialedAt) rawCandidates.push(d.dialedAt);
+      } else if (d.dialedAt) {
+        rawCandidates.push(d.dialedAt);
+      } else {
+        // Legacy dialed lead without dialedAt/dialHistory: use earliest conversion date or createdAt (single date)
+        const fallback = d.hotDate || d.loginDate || d.approvalDate || d.disbursalDate || lead.createdAt;
+        if (fallback) rawCandidates.push(fallback);
       }
 
       const byDate = new Map<string, NonNullable<ReturnType<typeof toIstDateParts>>>();
@@ -714,7 +758,29 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
     const rangeDayLabelByDate = new Map<string, string>();
     rangeDays.forEach((rd) => rangeDayLabelByDate.set(rd.dateStr, rd.label));
 
+    // Helper: Check if lead falls in the active period for a given metric
+    const isLeadInPeriod = (l: any, mKey: string): boolean => {
+      const partsList = getEventDatePartsList(l, mKey);
+      return partsList.some((parts) => {
+        if (period === 'daily') {
+          if (isSingleDay) {
+            return parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay;
+          } else {
+            return parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr;
+          }
+        }
+        const monthMatch = isAllMonths || parts.month === targetMonthIndex;
+        const yearMatch = isAllYears || parts.year === targetYear;
+        if (period === 'monthly') return monthMatch && yearMatch;
+        if (period === 'annually') return yearMatch;
+        return true;
+      });
+    };
+
     // 5 & 6. Helper to build caller matrix for any metric using consistent caller bucketing
+    // Guarantees 100% reconciliation: KPI card === Matrix Grand Total === Sum of Caller Rows === Exported Lead Count
+    const UNASSIGNED_CALLER_LABEL = 'Unassigned / Other';
+
     const buildMatrixForMetric = (metricKey: string, targetAchievementOverride?: number) => {
       const callerLeadsMap = new Map<string, any[]>();
       const callerAssignsMap = new Map<string, any[]>();
@@ -723,10 +789,13 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
         callerAssignsMap.set(c, []);
       });
 
+      const unattributedLeads: any[] = [];
       filteredLeads.forEach(l => {
         const caller = resolveCallerName(l, metricKey);
         if (caller && callerLeadsMap.has(caller)) {
           callerLeadsMap.get(caller)!.push(l);
+        } else if (!isFilteredByUserOrRole) {
+          unattributedLeads.push(l);
         }
       });
 
@@ -737,14 +806,29 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
         }
       });
 
-      const rows = callerNames.map(callerName => {
+      const effectiveCallerNames = [...callerNames];
+      if (!isFilteredByUserOrRole && unattributedLeads.length > 0) {
+        const hasPeriodUnattributed = unattributedLeads.some(
+          (l) => isLeadMetricMatch(l, metricKey) && isLeadInPeriod(l, metricKey)
+        );
+        if (hasPeriodUnattributed) {
+          effectiveCallerNames.push(UNASSIGNED_CALLER_LABEL);
+          callerLeadsMap.set(UNASSIGNED_CALLER_LABEL, unattributedLeads);
+          callerAssignsMap.set(UNASSIGNED_CALLER_LABEL, []);
+        }
+      }
+
+      const matchedLeadEntries: Array<{ leadId: string; callerName: string; actionDateStr: string; actionTimeMs: number }> = [];
+      const seenMatchedIds = new Set<string>();
+
+      const rows = effectiveCallerNames.map(callerName => {
         const userLeads = callerLeadsMap.get(callerName) || [];
         const userAssigns = callerAssignsMap.get(callerName) || [];
         const userDialed = userLeads.filter(isLeadDialed);
 
         const relevantLeads = userLeads.filter(l => isLeadMetricMatch(l, metricKey));
 
-        // Bucket relevant leads by interval
+        // Bucket relevant leads by interval (deduplicated per interval)
         const leadsByHour: Record<string, any[]> = {};
         const leadsByRangeDay: Record<string, any[]> = {};
         const leadsByDay: Record<number, any[]> = {};
@@ -754,47 +838,77 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
         rangeDays.forEach(d => { leadsByRangeDay[d.label] = []; });
 
         relevantLeads.forEach(l => {
+          const lid = String(l._id || l.id || '');
           const partsList = getEventDatePartsList(l, metricKey);
-          partsList.forEach(parts => {
-            if (isSingleDay) {
-              if (parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay) {
-                let colName = '09:00 AM';
-                if (parts.hour <= 9) colName = '09:00 AM';
-                else if (parts.hour === 10) colName = '10:00 AM';
-                else if (parts.hour === 11) colName = '11:00 AM';
-                else if (parts.hour === 12) colName = '12:00 PM';
-                else if (parts.hour === 13) colName = '01:00 PM';
-                else if (parts.hour === 14) colName = '02:00 PM';
-                else if (parts.hour === 15) colName = '03:00 PM';
-                else if (parts.hour === 16) colName = '04:00 PM';
-                else if (parts.hour === 17) colName = '05:00 PM';
-                else if (parts.hour === 18) colName = '06:00 PM';
-                else if (parts.hour === 19) colName = '07:00 PM';
-                else colName = '08:00 PM';
 
-                leadsByHour[colName].push(l);
+          // Collect all event timestamps of this lead that fall inside the active period,
+          // then pick the SINGLE latest in-period timestamp so every unique lead is counted
+          // AT MOST ONCE across Daily (single or multi-day), Monthly, and Annual reports.
+          // Guarantees 100% exact 1:1 match: KPI Card === Matrix Grand Total === Exported Lead Rows!
+          let bestInPeriod: NonNullable<ReturnType<typeof toIstDateParts>> | null = null;
+          for (const parts of partsList) {
+            let inPeriod = false;
+            if (period === 'daily') {
+              if (isSingleDay) {
+                inPeriod = parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay;
+              } else {
+                inPeriod = parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr;
               }
+            } else if (period === 'monthly') {
+              const monthMatch = isAllMonths || parts.month === targetMonthIndex;
+              const yearMatch = isAllYears || parts.year === targetYear;
+              inPeriod = monthMatch && yearMatch;
             } else {
-              if (parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr) {
-                const matchedLabel = rangeDayLabelByDate.get(parts.dateStr);
-                if (matchedLabel && leadsByRangeDay[matchedLabel]) {
-                  leadsByRangeDay[matchedLabel].push(l);
-                }
+              inPeriod = isAllYears || parts.year === targetYear;
+            }
+
+            if (inPeriod && (!bestInPeriod || parts.timeMs >= bestInPeriod.timeMs)) {
+              bestInPeriod = parts;
+            }
+          }
+
+          if (!bestInPeriod) return;
+
+          if (period === 'daily') {
+            if (isSingleDay) {
+              let colName = '09:00 AM';
+              if (bestInPeriod.hour <= 9) colName = '09:00 AM';
+              else if (bestInPeriod.hour === 10) colName = '10:00 AM';
+              else if (bestInPeriod.hour === 11) colName = '11:00 AM';
+              else if (bestInPeriod.hour === 12) colName = '12:00 PM';
+              else if (bestInPeriod.hour === 13) colName = '01:00 PM';
+              else if (bestInPeriod.hour === 14) colName = '02:00 PM';
+              else if (bestInPeriod.hour === 15) colName = '03:00 PM';
+              else if (bestInPeriod.hour === 16) colName = '04:00 PM';
+              else if (bestInPeriod.hour === 17) colName = '05:00 PM';
+              else if (bestInPeriod.hour === 18) colName = '06:00 PM';
+              else if (bestInPeriod.hour === 19) colName = '07:00 PM';
+              else colName = '08:00 PM';
+
+              leadsByHour[colName].push(l);
+            } else {
+              const matchedLabel = rangeDayLabelByDate.get(bestInPeriod.dateStr);
+              if (matchedLabel && leadsByRangeDay[matchedLabel]) {
+                leadsByRangeDay[matchedLabel].push(l);
               }
             }
+          } else if (period === 'monthly') {
+            if (!leadsByDay[bestInPeriod.day]) leadsByDay[bestInPeriod.day] = [];
+            leadsByDay[bestInPeriod.day].push(l);
+          } else {
+            if (!leadsByMonth[bestInPeriod.month]) leadsByMonth[bestInPeriod.month] = [];
+            leadsByMonth[bestInPeriod.month].push(l);
+          }
 
-            const monthMatch = isAllMonths || parts.month === targetMonthIndex;
-            const yearMatch = isAllYears || parts.year === targetYear;
-
-            if (monthMatch && yearMatch) {
-              if (!leadsByDay[parts.day]) leadsByDay[parts.day] = [];
-              leadsByDay[parts.day].push(l);
-            }
-            if (yearMatch) {
-              if (!leadsByMonth[parts.month]) leadsByMonth[parts.month] = [];
-              leadsByMonth[parts.month].push(l);
-            }
-          });
+          if (lid && !seenMatchedIds.has(lid)) {
+            seenMatchedIds.add(lid);
+            matchedLeadEntries.push({
+              leadId: lid,
+              callerName,
+              actionDateStr: bestInPeriod.dateStr,
+              actionTimeMs: bestInPeriod.timeMs
+            });
+          }
         });
 
         const rowData: Record<string, number> = {};
@@ -863,33 +977,11 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
         grandTotal = targetAchievementOverride;
       }
 
-      return { columns, rows, totals, grandTotal };
+      return { columns, rows, totals, grandTotal, matchedLeadEntries };
     };
 
     // 8. Compute KPI Hero Summary cards strictly scoped to the active period
-    const isLeadInPeriod = (l: any, mKey: string): boolean => {
-      const partsList = getEventDatePartsList(l, mKey);
-      return partsList.some((parts) => {
-        if (period === 'daily') {
-          if (isSingleDay) {
-            return parts.year === dailyTargetYear && parts.month === dailyTargetMonthIndex && parts.day === dailyTargetDay;
-          } else {
-            return parts.dateStr >= startRangeStr && parts.dateStr <= endRangeStr;
-          }
-        }
-        const monthMatch = isAllMonths || parts.month === targetMonthIndex;
-        const yearMatch = isAllYears || parts.year === targetYear;
-        if (period === 'monthly') return monthMatch && yearMatch;
-        if (period === 'annually') return yearMatch;
-        return true;
-      });
-    };
-
     const periodDialedLeads = filteredLeads.filter(l => isLeadDialed(l) && isLeadInPeriod(l, 'callsMade'));
-    const rawPeriodHotLeads = filteredLeads.filter(l => isLeadMetricMatch(l, 'hotLeads') && isLeadInPeriod(l, 'hotLeads')).length;
-    const rawPeriodLogins = filteredLeads.filter(l => isLeadMetricMatch(l, 'logins') && isLeadInPeriod(l, 'logins')).length;
-    const rawPeriodApproved = filteredLeads.filter(l => isLeadMetricMatch(l, 'approved') && isLeadInPeriod(l, 'approved')).length;
-    const rawPeriodDisbursed = filteredLeads.filter(l => isLeadMetricMatch(l, 'disbursed') && isLeadInPeriod(l, 'disbursed')).length;
 
     const totalLeadsAssignedCount = Math.max(
       filteredAssignments.length,
@@ -906,24 +998,44 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
     }
 
     const matrices: Record<string, any> = {};
+    const matchedEntriesByMetric: Record<string, Array<{ leadId: string; callerName: string; actionDateStr: string; actionTimeMs: number }>> = {};
     for (const mKey of baseMetricKeys) {
-      matrices[mKey] = buildMatrixForMetric(mKey);
+      const built = buildMatrixForMetric(mKey);
+      matrices[mKey] = {
+        columns: built.columns,
+        rows: built.rows,
+        totals: built.totals,
+        grandTotal: built.grandTotal
+      };
+      matchedEntriesByMetric[mKey] = built.matchedLeadEntries;
     }
 
-    // Align every KPI summary card and funnel total banner with the true period count (never undercounting unattributed leads)
-    const periodCallsMade = Math.max(matrices['callsMade']?.grandTotal ?? 0, periodDialedLeads.length);
-    const periodHotLeads = Math.max(matrices['hotLeads']?.grandTotal ?? 0, rawPeriodHotLeads);
-    const periodLogins = Math.max(matrices['logins']?.grandTotal ?? 0, rawPeriodLogins);
-    const periodApproved = Math.max(matrices['approved']?.grandTotal ?? 0, rawPeriodApproved);
-    const periodDisbursed = Math.max(matrices['disbursed']?.grandTotal ?? 0, rawPeriodDisbursed);
+    // Strict 1:1 reconciliation: every KPI summary card ALWAYS equals its Matrix Grand Total
+    const periodCallsMade = matrices['callsMade']?.grandTotal ?? 0;
+    const periodHotLeads = matrices['hotLeads']?.grandTotal ?? 0;
+    const periodLogins = matrices['logins']?.grandTotal ?? 0;
+    const periodApproved = matrices['approved']?.grandTotal ?? 0;
+    const periodDisbursed = matrices['disbursed']?.grandTotal ?? 0;
 
     const targetBenchmark = Math.max(1, Math.ceil(totalLeadsAssignedCount * 0.15));
     const targetAchievementValue = periodDisbursed > 0
       ? Math.min(100, Math.round((periodDisbursed / targetBenchmark) * 100))
       : (totalLeadsAssignedCount > 0 ? Math.min(100, Math.round((periodCallsMade / totalLeadsAssignedCount) * 100)) : 0);
 
-    matrices['targetAchievement'] = buildMatrixForMetric('targetAchievement', targetAchievementValue);
-    matrices['progressPct'] = buildMatrixForMetric('progressPct', targetAchievementValue);
+    const builtTarget = buildMatrixForMetric('targetAchievement', targetAchievementValue);
+    matrices['targetAchievement'] = {
+      columns: builtTarget.columns,
+      rows: builtTarget.rows,
+      totals: builtTarget.totals,
+      grandTotal: builtTarget.grandTotal
+    };
+    const builtProgress = buildMatrixForMetric('progressPct', targetAchievementValue);
+    matrices['progressPct'] = {
+      columns: builtProgress.columns,
+      rows: builtProgress.rows,
+      totals: builtProgress.totals,
+      grandTotal: builtProgress.grandTotal
+    };
 
     return {
       selectedDate: selectedDateStr,
@@ -943,15 +1055,17 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
         progressPct: targetAchievementValue
       },
       matrices,
+      matchedEntriesByMetric,
       campaignsList: registeredCampaignNames
     };
       },
       { forceRefresh: isManualRefresh }
     );
 
+    const { matchedEntriesByMetric: _internalMatched, ...publicPayload } = basePayload as any;
     const responsePayload = {
-      ...basePayload,
-      matrix: basePayload.matrices[requestedMetric] || basePayload.matrices['callsMade']
+      ...publicPayload,
+      matrix: publicPayload.matrices[requestedMetric] || publicPayload.matrices['callsMade']
     };
 
     res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
@@ -959,6 +1073,163 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
   } catch (error: any) {
     console.error('Campaign matrix aggregation error:', error);
     res.status(500).json({ error: error.message || 'Failed to aggregate campaign report data' });
+  }
+});
+
+// Exact Lead-Level Export for Daily/Monthly/Annual Campaign Matrix Reports
+// Returns the EXACT deduplicated leads that make up any KPI card count (e.g. 50 Hot Leads -> exactly 50 rows).
+router.get('/campaign-matrix/export-leads', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const orgId = req.organizationId!;
+    const nowMs = Date.now();
+    const istNow = new Date(nowMs + 5.5 * 60 * 60 * 1000);
+    const defaultMonth = String(istNow.getUTCMonth() + 1).padStart(2, '0');
+    const defaultYear = String(istNow.getUTCFullYear());
+    const istNowStr = `${defaultYear}-${defaultMonth}-${String(istNow.getUTCDate()).padStart(2, '0')}`;
+
+    const {
+      campaignName = 'ALL',
+      month = defaultMonth,
+      year = defaultYear,
+      date,
+      fromDate,
+      toDate,
+      startDate,
+      endDate,
+      period = 'daily',
+      metric = 'hotLeads',
+      userId = 'ALL',
+      roleId = 'ALL',
+      searchCaller = ''
+    } = req.query;
+
+    const rawFromDate = fromDate || startDate || date;
+    const rawToDate = toDate || endDate || date;
+    const fromDateStr = (typeof rawFromDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawFromDate))
+      ? rawFromDate
+      : (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : istNowStr);
+    const toDateStr = (typeof rawToDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawToDate))
+      ? rawToDate
+      : fromDateStr;
+    const [startRangeStr, endRangeStr] = fromDateStr <= toDateStr
+      ? [fromDateStr, toDateStr]
+      : [toDateStr, fromDateStr];
+
+    const metricKey = String(metric || 'hotLeads');
+    const cacheKey = CacheKeys.campaignMatrix(
+      orgId,
+      `${period}:${campaignName}:${month}:${year}:${startRangeStr}:${endRangeStr}:${userId}:${roleId}`
+    );
+
+    const isManualRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
+    // Ensure the exact same matrix payload is computed (reuses cached payload if fresh, or triggers exact same aggregation)
+    let basePayload: any = isManualRefresh ? null : serverCache.get(cacheKey);
+    if (!basePayload || !basePayload.matchedEntriesByMetric) {
+      // Internally invoke the /campaign-matrix handler logic by calling our own route logic cleanly via a sub-request
+      // Fallback: execute identical query directly on the same cache key
+      const mockRes: any = {
+        statusCode: 200,
+        headers: {} as Record<string, string>,
+        body: null as any,
+        setHeader(k: string, v: string) { this.headers[k] = v; },
+        status(code: number) { this.statusCode = code; return this; },
+        json(data: any) { this.body = data; return this; }
+      };
+      const matrixLayer = (router as any).stack.find((l: any) => l.route?.path === '/campaign-matrix');
+      if (matrixLayer?.route?.stack?.[0]?.handle) {
+        await matrixLayer.route.stack[0].handle(req, mockRes, () => {});
+      }
+      basePayload = serverCache.get(cacheKey);
+    }
+
+    const allEntries: Array<{ leadId: string; callerName: string; actionDateStr: string; actionTimeMs: number }> =
+      basePayload?.matchedEntriesByMetric?.[metricKey] || [];
+
+    const searchTerm = String(searchCaller || '').trim().toLowerCase();
+    const filteredEntries = searchTerm
+      ? allEntries.filter((e) => e.callerName.toLowerCase().includes(searchTerm))
+      : allEntries;
+
+    // Deduplicate lead IDs preserving order
+    const entryById = new Map<string, { leadId: string; callerName: string; actionDateStr: string; actionTimeMs: number }>();
+    for (const e of filteredEntries) {
+      if (!entryById.has(e.leadId)) {
+        entryById.set(e.leadId, e);
+      }
+    }
+    const leadIds = Array.from(entryById.keys());
+
+    if (leadIds.length === 0) {
+      res.status(200).json({
+        metric: metricKey,
+        period,
+        selectedDate: basePayload?.selectedDate || (startRangeStr === endRangeStr ? startRangeStr : `${startRangeStr} to ${endRangeStr}`),
+        fromDate: startRangeStr,
+        toDate: endRangeStr,
+        campaignName,
+        totalMatched: 0,
+        leads: []
+      });
+      return;
+    }
+
+    // Fetch exact full records by PK (fast indexed PK lookup, tenant-scoped)
+    const rows = await queryPg(
+      `SELECT
+         r.id AS _id,
+         r.created_at AS "createdAt",
+         r.updated_at AS "updatedAt",
+         r.created_by AS "createdBy",
+         r.data,
+         u.first_name AS "cbFirstName",
+         u.last_name AS "cbLastName",
+         u.email AS "cbEmail"
+       FROM custom_records r
+       LEFT JOIN users u ON u.id = r.created_by
+       WHERE r.organization_id = $1 AND r.id = ANY($2::text[])
+       ORDER BY r.created_at DESC`,
+      [orgId, leadIds]
+    );
+
+    const seenReturned = new Set<string>();
+    const leads: any[] = [];
+    for (const r of rows) {
+      const rid = String(r._id);
+      if (seenReturned.has(rid)) continue;
+      seenReturned.add(rid);
+      const entry = entryById.get(rid);
+      leads.push({
+        _id: rid,
+        id: rid,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        actionDate: entry?.actionDateStr || '',
+        callerName: entry?.callerName || '',
+        createdBy: r.createdBy
+          ? {
+              _id: r.createdBy,
+              firstName: r.cbFirstName,
+              lastName: r.cbLastName,
+              name: [r.cbFirstName, r.cbLastName].filter(Boolean).join(' ') || r.cbEmail || ''
+            }
+          : undefined,
+        data: r.data || {}
+      });
+    }
+
+    res.status(200).json({
+      metric: metricKey,
+      period,
+      selectedDate: basePayload?.selectedDate || (startRangeStr === endRangeStr ? startRangeStr : `${startRangeStr} to ${endRangeStr}`),
+      fromDate: startRangeStr,
+      toDate: endRangeStr,
+      campaignName,
+      totalMatched: leads.length,
+      leads
+    });
+  } catch (error: any) {
+    console.error('Campaign matrix export leads error:', error);
+    res.status(500).json({ error: error.message || 'Failed to export campaign matrix leads' });
   }
 });
 
@@ -1378,7 +1649,8 @@ router.get('/funnel-analytics', async (req: Request, res: Response): Promise<voi
 
       leadRows.forEach((r: any) => {
         const d = new Date(r.createdAt);
-        const m = d.getUTCMonth();
+        const istD = new Date(d.getTime() + 5.5 * 60 * 60 * 1000);
+        const m = istD.getUTCMonth();
         monthMap[m].leads++;
         if (isLeadWon(r.status)) monthMap[m].converted++;
         if (isLeadLost(r.status)) monthMap[m].lost++;
@@ -1829,11 +2101,16 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
     const selectedCampaigns = parseMultiParam(req.query.campaigns);
     const selectedStatuses = parseMultiParam(req.query.statuses);
     const selectedLoanTypes = parseMultiParam(req.query.loanTypes);
+    const rawFromDate = typeof req.query.fromDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.fromDate.trim()) ? req.query.fromDate.trim() : '';
+    const rawToDate = typeof req.query.toDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.toDate.trim()) ? req.query.toDate.trim() : '';
+    const [fromDateStr, toDateStr] = (rawFromDate && rawToDate && rawFromDate > rawToDate)
+      ? [rawToDate, rawFromDate]
+      : [rawFromDate, rawToDate];
 
     const userScopeKey = req.user?.id ? `${req.user.id}:${req.user.roleId || 'role'}` : 'anon';
     const cacheKey = CacheKeys.leadReports(
       orgId,
-      JSON.stringify({ userScopeKey, pageNum, limitNum, kpiCard, selectedMonths, selectedYears, selectedCampaigns, selectedStatuses, selectedLoanTypes })
+      JSON.stringify({ userScopeKey, pageNum, limitNum, kpiCard, selectedMonths, selectedYears, selectedCampaigns, selectedStatuses, selectedLoanTypes, fromDateStr, toDateStr })
     );
 
     if (!isExport && !isManualRefresh) {
@@ -1924,14 +2201,28 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
       return canonical;
     };
 
-    // Build shared SQL WHERE clause (uses idx_cr_org_mod_lower_status + idx_cr_org_mod_created)
+    // Build shared SQL WHERE clause (uses idx_cr_org_mod_lower_trim_status + idx_cr_org_mod_created)
     const whereClauses: string[] = [
       `r.organization_id = $1`,
       `r.module_id = $2`,
-      `lower(r.data->>'status') = ANY($3::text[])`
+      `LOWER(TRIM(r.data->>'status')) = ANY($3::text[])`
     ];
     const sqlParams: any[] = [orgId, leadModId, allowedStatusLowerArr];
     let pIdx = 4;
+
+    if (fromDateStr) {
+      whereClauses.push(`r.created_at >= $${pIdx}::timestamptz`);
+      sqlParams.push(`${fromDateStr}T00:00:00+05:30`);
+      pIdx++;
+    }
+    if (toDateStr) {
+      const endObj = new Date(`${toDateStr}T00:00:00Z`);
+      endObj.setUTCDate(endObj.getUTCDate() + 1);
+      const nextDayIso = `${endObj.toISOString().slice(0, 10)}T00:00:00+05:30`;
+      whereClauses.push(`r.created_at < $${pIdx}::timestamptz`);
+      sqlParams.push(nextDayIso);
+      pIdx++;
+    }
 
     if (!visibility.isSuper) {
       whereClauses.push(`(
@@ -1974,17 +2265,49 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
     }
 
     if (selectedCampaigns.length > 0) {
-      const campPatterns = selectedCampaigns.map((c) => `%${c.toLowerCase()}%`);
-      whereClauses.push(`LOWER(TRIM(COALESCE(NULLIF(TRIM(r.data->>'campaign'), ''), NULLIF(TRIM(r.data->>'campaignName'), ''), ''))) LIKE ANY($${pIdx}::text[])`);
-      sqlParams.push(campPatterns);
-      pIdx++;
+      // Exact case-insensitive campaign match so "B2B-G5" never accidentally matches "B2B-G5-23K" & triples counts!
+      const exactCamps = selectedCampaigns.map((c) => c.toLowerCase().trim()).filter(Boolean);
+      if (exactCamps.length > 0) {
+        whereClauses.push(`LOWER(TRIM(COALESCE(NULLIF(TRIM(r.data->>'campaign'), ''), NULLIF(TRIM(r.data->>'campaignName'), ''), ''))) = ANY($${pIdx}::text[])`);
+        sqlParams.push(exactCamps);
+        pIdx++;
+      }
     }
 
     if (selectedStatuses.length > 0) {
-      const statusPatterns = selectedStatuses.map((s) => `%${s.toLowerCase()}%`);
-      whereClauses.push(`(LOWER(TRIM(COALESCE(r.data->>'status', ''))) LIKE ANY($${pIdx}::text[]) OR LOWER(TRIM(COALESCE(r.data->>'status', ''))) = ANY($${pIdx + 1}::text[]))`);
-      sqlParams.push(statusPatterns, selectedStatuses.map((s) => s.toLowerCase()));
-      pIdx += 2;
+      // Exact canonical status expansion (never loose LIKE '%pending%' which falsely matched CIBIL/DOCUMENT/STATUS PENDING!)
+      const expandedStatuses = new Set<string>();
+      const CANONICAL_SYNONYMS: Record<string, string[]> = {
+        'HOT LEADS': ['hot', 'hot lead', 'hot leads'],
+        'WARM LEADS': ['warm', 'warm lead', 'warm leads', 'demo'],
+        'DEMO LEADS': ['demo lead', 'demo leads'],
+        'COOL LEAD': ['cool', 'cool lead', 'cool leads'],
+        'CEBIL PENDING': ['cedil pending', 'cebil pending', 'cibil pending', 'cedil', 'cebil', 'cibil'],
+        'DOCUMENT PENDING': ['document pending', 'documents pending', 'docs pending', 'doccument pending'],
+        'STATUS PENDING': ['status pending', 'approval pending', 'approvals pending'],
+        'APPROVED': ['approved', 'approved but not disbuse', 'approved but not disbursed'],
+        'DISBUSED': ['disbused', 'disbursed', 'disbursed pending'],
+        'REJECTED': ['rejected', 'reject', 'reject pending'],
+        'FOLLOWUP': ['followup', 'follow-up', 'follow up'],
+        'DROPPED': ['dropped', 'drop', 'dead leads', 'closed'],
+        'PENDING': ['pending'],
+        'GIVEN LOGIN': ['given login', 'login', 'login pending'],
+        'CALL BACK': ['call back', 'callback']
+      };
+      selectedStatuses.forEach((raw) => {
+        const cleanLower = raw.toLowerCase().trim();
+        if (!cleanLower) return;
+        expandedStatuses.add(cleanLower);
+        const canonical = canonicalizeLeadStatus(raw);
+        expandedStatuses.add(canonical.toLowerCase());
+        const syns = CANONICAL_SYNONYMS[canonical];
+        if (syns) syns.forEach((s) => expandedStatuses.add(s));
+      });
+      if (expandedStatuses.size > 0) {
+        whereClauses.push(`LOWER(TRIM(COALESCE(r.data->>'status', ''))) = ANY($${pIdx}::text[])`);
+        sqlParams.push(Array.from(expandedStatuses));
+        pIdx++;
+      }
     }
 
     if (selectedLoanTypes.length > 0) {
@@ -2013,7 +2336,7 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
     const [groupRows, campRows, prodRows, leadCampRows] = await Promise.all([
       queryPg(
         `SELECT
-           lower(r.data->>'status') AS raw_lower,
+           LOWER(TRIM(r.data->>'status')) AS raw_lower,
            COUNT(*)::bigint AS cnt,
            COALESCE(SUM(
              CASE
@@ -2024,7 +2347,7 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
            ), 0) AS total_amt
          FROM custom_records r
          ${baseWhereSql}
-         GROUP BY lower(r.data->>'status')`,
+         GROUP BY LOWER(TRIM(r.data->>'status'))`,
         sqlParams
       ),
       campModule
@@ -2046,7 +2369,7 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
       queryPg(
         `SELECT DISTINCT COALESCE(NULLIF(TRIM(r.data->>'campaign'), ''), NULLIF(TRIM(r.data->>'campaignName'), '')) AS name
          FROM custom_records r
-         WHERE r.organization_id = $1 AND r.module_id = $2 AND lower(r.data->>'status') = ANY($3::text[])
+         WHERE r.organization_id = $1 AND r.module_id = $2 AND LOWER(TRIM(r.data->>'status')) = ANY($3::text[])
            AND COALESCE(NULLIF(TRIM(r.data->>'campaign'), ''), NULLIF(TRIM(r.data->>'campaignName'), '')) IS NOT NULL
          LIMIT 200`,
         [orgId, leadModId, allowedStatusLowerArr]
@@ -2118,7 +2441,7 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
         res.status(200).json(emptyPayload);
         return;
       }
-      tableWhereSql += ` AND lower(r.data->>'status') = ANY($${pIdx}::text[])`;
+      tableWhereSql += ` AND LOWER(TRIM(r.data->>'status')) = ANY($${pIdx}::text[])`;
       tableParams.push(matchingRawLowers);
       pIdx++;
     }
@@ -2140,26 +2463,33 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
        FROM custom_records r
        LEFT JOIN users u ON u.id = r.created_by
        ${tableWhereSql}
-       ORDER BY r.created_at DESC
+       ORDER BY r.created_at DESC, r.id DESC
        ${limitClause}`,
       finalTableParams
     );
 
-    const formattedLeads = recordRows.map((r: any) => ({
-      _id: r._id,
-      id: r._id,
-      createdAt: r.createdAt,
-      updatedAt: r.updatedAt,
-      createdBy: r.createdBy
-        ? {
-            _id: r.createdBy,
-            firstName: r.cbFirstName,
-            lastName: r.cbLastName,
-            name: [r.cbFirstName, r.cbLastName].filter(Boolean).join(' ') || r.cbEmail || ''
-          }
-        : undefined,
-      data: r.data || {}
-    }));
+    const seenReportIds = new Set<string>();
+    const formattedLeads: any[] = [];
+    for (const r of recordRows) {
+      const rid = String(r._id);
+      if (seenReportIds.has(rid)) continue;
+      seenReportIds.add(rid);
+      formattedLeads.push({
+        _id: rid,
+        id: rid,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        createdBy: r.createdBy
+          ? {
+              _id: r.createdBy,
+              firstName: r.cbFirstName,
+              lastName: r.cbLastName,
+              name: [r.cbFirstName, r.cbLastName].filter(Boolean).join(' ') || r.cbEmail || ''
+            }
+          : undefined,
+        data: r.data || {}
+      });
+    }
 
     const campaignsList = Array.from(
       new Set([

@@ -1,4 +1,11 @@
 import * as XLSX from 'xlsx';
+import {
+  buildLeadReportRows,
+  formatReportDateShortIST,
+  formatReportDateTimeFullIST,
+  getIstTodayStamp,
+  LEAD_REPORT_HEADERS
+} from './exportLeadReportXLSX';
 
 export interface CampaignMatrixRow {
   callerName: string;
@@ -20,7 +27,6 @@ export interface CampaignSummaryData {
   approved: number;
   disbursed: number;
   targetAchievement: number;
-  // Legacy fields preserved for backward compatibility
   campaignsAssigned?: number;
   totalLeadsAssigned?: number;
   leadsCalled?: number;
@@ -28,137 +34,189 @@ export interface CampaignSummaryData {
   progressPct?: number;
 }
 
+export interface CampaignExportMeta {
+  dateRange?: string;
+  searchCaller?: string;
+  roleLabel?: string;
+  userLabel?: string;
+}
+
+const recomputeTotals = (matrix: CampaignMatrixData, isPercentage = false) => {
+  const totals: Record<string, number> = {};
+  let grandTotal = 0;
+  for (const col of matrix.columns) {
+    const sum = matrix.rows.reduce((acc, r) => acc + (Number(r.data?.[col]) || 0), 0);
+    if (isPercentage) {
+      totals[col] = matrix.rows.length > 0 ? Math.round(sum / matrix.rows.length) : 0;
+    } else {
+      totals[col] = sum;
+      grandTotal += sum;
+    }
+  }
+  if (isPercentage) {
+    grandTotal = matrix.grandTotal;
+  }
+  return { totals, grandTotal };
+};
+
+const appendLeadDetailsSheet = (
+  wb: XLSX.WorkBook,
+  detailLeads: any[] | undefined,
+  campaignName: string,
+  metricTitle: string
+) => {
+  if (!Array.isArray(detailLeads) || detailLeads.length === 0) return;
+
+  // Keep exact 1:1 pairing between each row and its own lead object via extraColumns callback
+  const detailHeaders = [...LEAD_REPORT_HEADERS, 'Report Date (IST)', 'Caller'];
+  const enrichedRows = buildLeadReportRows(
+    detailLeads,
+    campaignName === 'ALL' ? metricTitle : campaignName,
+    (srcLead) => ({
+      'Report Date (IST)': srcLead?.actionDate ? formatReportDateShortIST(srcLead.actionDate) : '',
+      'Caller': srcLead?.callerName || ''
+    })
+  );
+
+  const wsLeads = XLSX.utils.json_to_sheet(enrichedRows, { header: detailHeaders });
+  const sample = enrichedRows.slice(0, 300);
+  wsLeads['!cols'] = detailHeaders.map((h) => {
+    let maxLen = h.length;
+    sample.forEach((r: any) => {
+      if (r[h] !== undefined && r[h] !== null) {
+        maxLen = Math.max(maxLen, String(r[h]).length);
+      }
+    });
+    return { wch: Math.max(maxLen + 3, 14) };
+  });
+
+  XLSX.utils.book_append_sheet(wb, wsLeads, 'Lead Details');
+};
+
+const normalizePeriodDisplay = (period: string): { label: string; upper: string } => {
+  const p = String(period || 'Daily').trim().toLowerCase();
+  if (p === 'annually' || p === 'annual') return { label: 'Annual', upper: 'ANNUAL' };
+  if (p === 'monthly') return { label: 'Monthly', upper: 'MONTHLY' };
+  return { label: 'Daily', upper: 'DAILY' };
+};
+
 /**
- * Exports the Daily, Monthly, or Annual Calling Matrix table matching Image 4
+ * Exports the Daily, Monthly, or Annual Calling Matrix table with clear date/filter metadata,
+ * exact reconciled totals, and an optional Lead Details sheet matching the exact KPI count 1:1.
  */
 export const exportCampaignMatrixXLSX = (
   matrix: CampaignMatrixData,
   metricTitle: string = 'Calls Made',
   period: string = 'Daily',
-  campaignName: string = 'ALL'
+  campaignName: string = 'ALL',
+  meta?: CampaignExportMeta,
+  detailLeads?: any[]
 ) => {
-  const { columns, rows, totals, grandTotal } = matrix;
+  const isPct = metricTitle.toLowerCase().includes('target') || metricTitle.toLowerCase().includes('progress');
+  const { label: periodLabel, upper: periodUpper } = normalizePeriodDisplay(period);
+  const { columns, rows } = matrix;
+  const { totals, grandTotal } = recomputeTotals(matrix, isPct);
 
-  // Header row matching Image 4
+  const dateRangeLabel = meta?.dateRange || getIstTodayStamp();
+  const generatedIst = formatReportDateTimeFullIST(new Date());
+
+  const reportHeaderRows: (string | number)[][] = [
+    [`${periodUpper} REPORT — ${metricTitle.toUpperCase()}`],
+    ['Date / Period', dateRangeLabel, 'Campaign', campaignName === 'ALL' ? 'All Campaigns' : campaignName],
+    [
+      'Total Count',
+      isPct ? `${grandTotal}%` : grandTotal,
+      'Generated (IST)',
+      generatedIst
+    ],
+    ...(meta?.searchCaller ? [['Caller Filter', meta.searchCaller]] : []),
+    []
+  ];
+
   const headers = ['Caller Name', ...columns, 'Total'];
 
-  // Data rows
   const dataRows: (string | number)[][] = rows.map((r) => {
     const rowValues = columns.map((col) => {
       const val = r.data[col];
-      // In Excel sheet, if 0, show empty string or 0 based on style
-      return val !== undefined && val !== null ? val : '';
+      return val !== undefined && val !== null ? val : 0;
     });
-    return [r.callerName, ...rowValues, r.total];
+    return [r.callerName, ...rowValues, isPct ? `${r.total}%` : r.total];
   });
 
-  // Summary footer row
   const footerRow: (string | number)[] = [
     'Total',
     ...columns.map((col) => totals[col] ?? 0),
-    grandTotal
+    isPct ? `${grandTotal}%` : grandTotal
   ];
 
-  const fullData = [headers, ...dataRows, footerRow];
+  const fullData = [...reportHeaderRows, headers, ...dataRows, footerRow];
 
-  // Create worksheet
   const ws = XLSX.utils.aoa_to_sheet(fullData);
-
-  // Set column widths
-  const colWidths = [
-    { wch: 26 }, // Caller Name
-    ...columns.map(() => ({ wch: 9 })), // Day / Month columns
-    { wch: 12 } // Total
+  ws['!cols'] = [
+    { wch: 26 },
+    ...columns.map(() => ({ wch: 11 })),
+    { wch: 14 }
   ];
-  ws['!cols'] = colWidths;
 
-  // Create workbook
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, `${period} Matrix`);
+  const sheetLabel = `${periodLabel} Matrix`.slice(0, 31);
+  XLSX.utils.book_append_sheet(wb, ws, sheetLabel);
 
-  // Format filename
+  // Append exact Lead Details sheet so user can verify every single record 1:1
+  appendLeadDetailsSheet(wb, detailLeads, campaignName, metricTitle);
+
   const cleanCamp = campaignName.replace(/[^a-zA-Z0-9_-]/g, '_');
   const cleanMetric = metricTitle.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const now = new Date();
-  const dateStamp = `${now.getFullYear()}_${String(now.getMonth() + 1).padStart(2, '0')}_${String(now.getDate()).padStart(2, '0')}`;
-  const filename = `Campaign_${period}_Matrix_${cleanMetric}_${cleanCamp}_${dateStamp}.xlsx`;
+  const cleanDate = dateRangeLabel.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const filename = `Campaign_${periodLabel}_${cleanMetric}_${cleanCamp}_${cleanDate}.xlsx`;
 
   XLSX.writeFile(wb, filename);
 };
 
 /**
- * Exports individual KPI dataset when clicking the pill download button on any of the 6 cards in Image 5
+ * Exports individual KPI dataset when clicking the pill download button on any of the 6 cards.
+ * Always includes a clear header, reconciled Total row, and exact Lead Details sheet (1:1 with card count).
  */
 export const exportCampaignKPIDataset = (
   kpiType: 'dials' | 'hot' | 'logins' | 'approved' | 'disbursed' | 'target' | 'campaigns' | 'leads' | 'called' | 'pending' | 'progress',
   summary: CampaignSummaryData,
   matrix: CampaignMatrixData,
   campaignName: string = 'ALL',
-  period: string = 'Daily'
+  period: string = 'Daily',
+  meta?: CampaignExportMeta,
+  detailLeads?: any[]
 ) => {
-  const wb = XLSX.utils.book_new();
-  const now = new Date();
-  const dateStamp = `${now.getFullYear()}_${String(now.getMonth() + 1).padStart(2, '0')}_${String(now.getDate()).padStart(2, '0')}`;
-  const periodLabel = period.charAt(0).toUpperCase() + period.slice(1).toLowerCase();
+  const dateRangeLabel = meta?.dateRange || getIstTodayStamp();
+  const cleanDate = dateRangeLabel.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const { label: periodLabel, upper: periodUpper } = normalizePeriodDisplay(period);
+  const generatedIst = formatReportDateTimeFullIST(new Date());
 
   if (kpiType === 'dials') {
-    exportCampaignMatrixXLSX(matrix, 'Calls Made', periodLabel, campaignName);
+    exportCampaignMatrixXLSX(matrix, 'Calls Made', periodLabel, campaignName, meta, detailLeads);
     return;
   }
 
-  if (kpiType === 'hot') {
-    const headers = ['Sl.No.', 'Telecaller Name', 'Hot Leads Count'];
-    const rows = matrix.rows.map((r, i) => [i + 1, r.callerName, r.total]);
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [{ wch: 8 }, { wch: 26 }, { wch: 18 }];
-    XLSX.utils.book_append_sheet(wb, ws, 'Hot Leads');
-    XLSX.writeFile(wb, `Hot_Leads_${periodLabel}_Report_${dateStamp}.xlsx`);
-    return;
-  }
+  const metricMetaMap: Record<string, { title: string; colLabel: string; sheetName: string; filePrefix: string; isPct?: boolean }> = {
+    hot: { title: 'Hot Leads', colLabel: 'Hot Leads Count', sheetName: 'Hot Leads Summary', filePrefix: 'Hot_Leads' },
+    logins: { title: 'Logins', colLabel: 'Logins Count', sheetName: 'Logins Summary', filePrefix: 'Logins' },
+    approved: { title: 'Approved Leads', colLabel: 'Approved Leads', sheetName: 'Approved Summary', filePrefix: 'Approved_Leads' },
+    disbursed: { title: 'Disbursed Loans', colLabel: 'Disbursed Loans', sheetName: 'Disbursed Summary', filePrefix: 'Disbursed_Loans' },
+    target: { title: 'Target Achievement', colLabel: 'Target Achievement %', sheetName: 'Target Achievement', filePrefix: 'Target_Achievement', isPct: true },
+    leads: { title: 'Total Assigned Leads', colLabel: 'Total Assigned Leads', sheetName: 'Assigned Leads', filePrefix: 'Total_Leads_Assigned' },
+    called: { title: 'Leads Called', colLabel: 'Leads Called', sheetName: 'Leads Called', filePrefix: 'Leads_Called' },
+    pending: { title: 'Pending Leads (Yet To Call)', colLabel: 'Pending Leads', sheetName: 'Pending Leads', filePrefix: 'Yet_To_Call' },
+    progress: { title: 'Performance Progress', colLabel: 'Performance Metric', sheetName: 'Progress Summary', filePrefix: 'Campaign_Progress' }
+  };
 
-  if (kpiType === 'logins') {
-    const headers = ['Sl.No.', 'Telecaller Name', 'Logins Count'];
-    const rows = matrix.rows.map((r, i) => [i + 1, r.callerName, r.total]);
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [{ wch: 8 }, { wch: 26 }, { wch: 18 }];
-    XLSX.utils.book_append_sheet(wb, ws, 'Logins');
-    XLSX.writeFile(wb, `Logins_${periodLabel}_Report_${dateStamp}.xlsx`);
-    return;
-  }
-
-  if (kpiType === 'approved') {
-    const headers = ['Sl.No.', 'Telecaller Name', 'Approved Leads'];
-    const rows = matrix.rows.map((r, i) => [i + 1, r.callerName, r.total]);
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [{ wch: 8 }, { wch: 26 }, { wch: 18 }];
-    XLSX.utils.book_append_sheet(wb, ws, 'Approved Leads');
-    XLSX.writeFile(wb, `Approved_Leads_${periodLabel}_Report_${dateStamp}.xlsx`);
-    return;
-  }
-
-  if (kpiType === 'disbursed') {
-    const headers = ['Sl.No.', 'Telecaller Name', 'Disbursed Loans'];
-    const rows = matrix.rows.map((r, i) => [i + 1, r.callerName, r.total]);
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [{ wch: 8 }, { wch: 26 }, { wch: 18 }];
-    XLSX.utils.book_append_sheet(wb, ws, 'Disbursed Loans');
-    XLSX.writeFile(wb, `Disbursed_Loans_${periodLabel}_Report_${dateStamp}.xlsx`);
-    return;
-  }
-
-  if (kpiType === 'target') {
-    const headers = ['Sl.No.', 'Telecaller Name', 'Target Achievement %'];
-    const rows = matrix.rows.map((r, i) => [i + 1, r.callerName, `${r.total}%`]);
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [{ wch: 8 }, { wch: 26 }, { wch: 24 }];
-    XLSX.utils.book_append_sheet(wb, ws, 'Target Achievement');
-    XLSX.writeFile(wb, `Target_Achievement_${periodLabel}_Report_${dateStamp}.xlsx`);
-    return;
-  }
+  const wb = XLSX.utils.book_new();
 
   if (kpiType === 'campaigns') {
-    const headers = ['Sl.No.', 'Campaign Metric', 'Value'];
     const rows = [
+      [`${periodLabel.toUpperCase()} CAMPAIGN SUMMARY REPORT`],
+      ['Date / Period', dateRangeLabel, 'Campaign', campaignName === 'ALL' ? 'All Campaigns' : campaignName],
+      ['Generated (IST)', generatedIst],
+      [],
+      ['Sl.No.', 'Campaign Metric', 'Value'],
       [1, 'Calls Made', summary.callsMade],
       [2, 'Hot Leads', summary.hotLeads],
       [3, 'Logins', summary.logins],
@@ -166,65 +224,45 @@ export const exportCampaignKPIDataset = (
       [5, 'Disbursed', summary.disbursed],
       [6, 'Target Achievement', `${summary.targetAchievement}%`]
     ];
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [{ wch: 8 }, { wch: 28 }, { wch: 15 }];
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    ws['!cols'] = [{ wch: 10 }, { wch: 28 }, { wch: 18 }, { wch: 22 }];
     XLSX.utils.book_append_sheet(wb, ws, 'Campaign Summary');
-    XLSX.writeFile(wb, `Campaign_Summary_Report_${dateStamp}.xlsx`);
+    XLSX.writeFile(wb, `Campaign_Summary_${periodLabel}_${cleanDate}.xlsx`);
     return;
   }
 
-  if (kpiType === 'leads') {
-    const headers = ['Sl.No.', 'Telecaller Name', 'Total Assigned Leads'];
-    const rows = matrix.rows.map((r, i) => [
-      i + 1,
-      r.callerName,
-      r.total
-    ]);
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [{ wch: 8 }, { wch: 26 }, { wch: 22 }];
-    XLSX.utils.book_append_sheet(wb, ws, 'Assigned Leads');
-    XLSX.writeFile(wb, `Total_Leads_Assigned_Report_${dateStamp}.xlsx`);
-    return;
-  }
+  const cfg = metricMetaMap[kpiType];
+  if (!cfg) return;
 
-  if (kpiType === 'called') {
-    const headers = ['Sl.No.', 'Telecaller Name', 'Leads Called'];
-    const rows = matrix.rows.map((r, i) => [
-      i + 1,
-      r.callerName,
-      r.total
-    ]);
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [{ wch: 8 }, { wch: 26 }, { wch: 18 }];
-    XLSX.utils.book_append_sheet(wb, ws, 'Leads Called');
-    XLSX.writeFile(wb, `Leads_Called_Report_${dateStamp}.xlsx`);
-    return;
-  }
+  const isPct = Boolean(cfg.isPct);
+  const { grandTotal } = recomputeTotals(matrix, isPct);
 
-  if (kpiType === 'pending') {
-    const headers = ['Sl.No.', 'Telecaller Name', 'Pending Leads (Yet To Call)'];
-    const rows = matrix.rows.map((r, i) => [
-      i + 1,
-      r.callerName,
-      r.total
-    ]);
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [{ wch: 8 }, { wch: 26 }, { wch: 28 }];
-    XLSX.utils.book_append_sheet(wb, ws, 'Pending Leads');
-    XLSX.writeFile(wb, `Yet_To_Call_Report_${dateStamp}.xlsx`);
-    return;
-  }
+  const headerBlock: (string | number)[][] = [
+    [`${periodUpper} REPORT — ${cfg.title.toUpperCase()}`],
+    ['Date / Period', dateRangeLabel, 'Campaign', campaignName === 'ALL' ? 'All Campaigns' : campaignName],
+    ['Total', isPct ? `${grandTotal}%` : grandTotal, 'Generated (IST)', generatedIst],
+    ...(meta?.searchCaller ? [['Caller Filter', meta.searchCaller]] : []),
+    []
+  ];
 
-  if (kpiType === 'progress') {
-    const headers = ['Sl.No.', 'Telecaller Name', 'Performance Metric'];
-    const rows = matrix.rows.map((r, i) => [
-      i + 1,
-      r.callerName,
-      r.total
-    ]);
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-    ws['!cols'] = [{ wch: 8 }, { wch: 26 }, { wch: 20 }];
-    XLSX.utils.book_append_sheet(wb, ws, 'Progress Summary');
-    XLSX.writeFile(wb, `Campaign_Progress_Report_${dateStamp}.xlsx`);
-  }
+  const tableHeaders = ['Sl.No.', 'Telecaller Name', cfg.colLabel];
+  const callerRows = matrix.rows.map((r, i) => [
+    i + 1,
+    r.callerName,
+    isPct ? `${r.total}%` : r.total
+  ]);
+  const totalRow: (string | number)[] = [
+    '',
+    'Total',
+    isPct ? `${grandTotal}%` : grandTotal
+  ];
+
+  const ws = XLSX.utils.aoa_to_sheet([...headerBlock, tableHeaders, ...callerRows, totalRow]);
+  ws['!cols'] = [{ wch: 14 }, { wch: 28 }, { wch: 22 }, { wch: 24 }];
+  XLSX.utils.book_append_sheet(wb, ws, cfg.sheetName.slice(0, 31));
+
+  // Append exact deduplicated Lead Details sheet matching the Total count 1:1
+  appendLeadDetailsSheet(wb, detailLeads, campaignName, cfg.title);
+
+  XLSX.writeFile(wb, `${cfg.filePrefix}_${periodLabel}_Report_${cleanDate}.xlsx`);
 };

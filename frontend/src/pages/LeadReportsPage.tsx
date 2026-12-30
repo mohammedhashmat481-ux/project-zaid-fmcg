@@ -6,7 +6,11 @@ import api from '../services/api';
 import { useToastStore } from '../store/toastStore';
 import MultiSelectDropdown from '../components/MultiSelectDropdown';
 
-import { exportLeadReportXLSX } from '../utils/exportLeadReportXLSX';
+import {
+  exportLeadReportXLSX,
+  formatReportDateShortIST,
+  formatReportDateTimeFullIST
+} from '../utils/exportLeadReportXLSX';
 
 export default function LeadReportsPage() {
   const [searchParams] = useSearchParams();
@@ -20,6 +24,8 @@ export default function LeadReportsPage() {
   const [selectedLoanTypes, setSelectedLoanTypes] = useState<string[]>([]);
   const [selectedKpiCard, setSelectedKpiCard] = useState<string>('ALL LEADS');
   const [selectedCampaigns, setSelectedCampaigns] = useState<string[]>(initialCamp ? [initialCamp] : []);
+  const [fromDate, setFromDate] = useState<string>('');
+  const [toDate, setToDate] = useState<string>('');
   const [page, setPage] = useState<number>(1);
   const [exporting, setExporting] = useState<boolean>(false);
   const forceRefreshRef = useRef<boolean>(false);
@@ -77,7 +83,9 @@ export default function LeadReportsPage() {
       selectedYears,
       selectedCampaigns,
       selectedStatuses,
-      selectedLoanTypes
+      selectedLoanTypes,
+      fromDate,
+      toDate
     ],
     queryFn: async () => {
       const shouldRefresh = forceRefreshRef.current;
@@ -92,6 +100,8 @@ export default function LeadReportsPage() {
           ...(selectedCampaigns.length > 0 ? { campaigns: selectedCampaigns.join(',') } : {}),
           ...(selectedStatuses.length > 0 ? { statuses: selectedStatuses.join(',') } : {}),
           ...(selectedLoanTypes.length > 0 ? { loanTypes: selectedLoanTypes.join(',') } : {}),
+          ...(fromDate ? { fromDate } : {}),
+          ...(toDate ? { toDate } : {}),
           ...(shouldRefresh ? { refresh: 'true' } : {})
         }
       });
@@ -135,7 +145,8 @@ export default function LeadReportsPage() {
     }
     try {
       setExporting(true);
-      showToast(`Preparing Excel export for ${pagination.total.toLocaleString('en-IN')} leads...`, 'info');
+      const activeScopeLabel = selectedKpiCard === 'PIPELINE VALUE' ? 'ALL LEADS' : selectedKpiCard;
+      showToast(`Preparing Excel export for ${activeScopeLabel} (${pagination.total.toLocaleString('en-IN')} leads)...`, 'info');
       const res = await api.get('/reports/lead-reports', {
         params: {
           export: 'true',
@@ -144,7 +155,9 @@ export default function LeadReportsPage() {
           ...(selectedYears.length > 0 ? { years: selectedYears.join(',') } : {}),
           ...(selectedCampaigns.length > 0 ? { campaigns: selectedCampaigns.join(',') } : {}),
           ...(selectedStatuses.length > 0 ? { statuses: selectedStatuses.join(',') } : {}),
-          ...(selectedLoanTypes.length > 0 ? { loanTypes: selectedLoanTypes.join(',') } : {})
+          ...(selectedLoanTypes.length > 0 ? { loanTypes: selectedLoanTypes.join(',') } : {}),
+          ...(fromDate ? { fromDate } : {}),
+          ...(toDate ? { toDate } : {})
         }
       });
       const allExportLeads: any[] = res.data?.leads || [];
@@ -152,8 +165,9 @@ export default function LeadReportsPage() {
         showToast('No lead data available for export.', 'warning');
         return;
       }
-      exportLeadReportXLSX(allExportLeads, 'Lead_Report');
-      showToast(`Exported ${allExportLeads.length.toLocaleString('en-IN')} lead records to Excel!`, 'success');
+      const cleanScope = activeScopeLabel.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '');
+      exportLeadReportXLSX(allExportLeads, `Lead_Report_${cleanScope}`);
+      showToast(`Exported ${allExportLeads.length.toLocaleString('en-IN')} ${activeScopeLabel} records to Excel!`, 'success');
     } catch (err: any) {
       console.error('Export failed:', err);
       showToast(err.response?.data?.error || 'Failed to export lead report.', 'error');
@@ -162,26 +176,9 @@ export default function LeadReportsPage() {
     }
   };
 
-  // Helper date formatters matching spreadsheet
-  const formatDateShort = (dateStr?: any) => {
-    if (!dateStr) return 'N/A';
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return String(dateStr);
-    const m = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    return `${String(d.getDate()).padStart(2, '0')}-${m[d.getMonth()]}-${String(d.getFullYear()).slice(-2)}`;
-  };
-
-  const formatDateTimeFull = (dateStr?: any) => {
-    if (!dateStr) return 'N/A';
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return String(dateStr);
-    const m = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    let hours = d.getHours();
-    const minutes = String(d.getMinutes()).padStart(2, '0');
-    const ampm = hours >= 12 ? 'PM' : 'AM';
-    hours = hours % 12 || 12;
-    return `${m[d.getMonth()]} ${d.getDate()} ${d.getFullYear()}, ${hours}:${minutes} ${ampm}`;
-  };
+  // Helper date formatters in strict IST (Asia/Kolkata), matching exported Excel 1:1
+  const formatDateShort = (dateStr?: any) => formatReportDateShortIST(dateStr) || 'N/A';
+  const formatDateTimeFull = (dateStr?: any) => formatReportDateTimeFullIST(dateStr) || 'N/A';
 
   // SQL-aggregated summary stats across ALL matching leads (supports 500k+ records)
   const totalAmount = reportData?.summary?.pipelineValue ?? 0;
@@ -254,10 +251,14 @@ export default function LeadReportsPage() {
             onClick={exportCSV}
             disabled={exporting}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg text-white bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-50 active:scale-[0.98] transition-all shadow-2xs cursor-pointer"
-            title="Export official 19-column Lead Report spreadsheet"
+            title={`Export ${selectedKpiCard} (${(pagination.total || 0).toLocaleString('en-IN')} leads) to Excel`}
           >
             <Icons.Download className="w-3.5 h-3.5 text-sky-100" />
-            <span>{exporting ? 'Exporting...' : 'Export Excel'}</span>
+            <span>
+              {exporting
+                ? 'Exporting...'
+                : `Export Excel — ${selectedKpiCard === 'PIPELINE VALUE' ? 'ALL LEADS' : selectedKpiCard} (${(pagination.total || 0).toLocaleString('en-IN')})`}
+            </span>
           </button>
         </div>
       </div>
@@ -348,14 +349,49 @@ export default function LeadReportsPage() {
           </div>
           <button
             onClick={exportCSV}
-            className="h-9 px-4 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:hover:bg-indigo-900 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800 text-xs font-bold uppercase tracking-wider rounded-xl shadow-3xs transition-all flex items-center justify-center gap-2 cursor-pointer"
+            disabled={exporting}
+            className="h-9 px-4 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 dark:bg-indigo-950/60 dark:hover:bg-indigo-900 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800 text-xs font-bold uppercase tracking-wider rounded-xl shadow-3xs transition-all flex items-center justify-center gap-2 cursor-pointer"
           >
             <Icons.Download className="w-3.5 h-3.5" />
-            Export Excel (19 Columns)
+            {exporting
+              ? 'Exporting...'
+              : `Export ${selectedKpiCard === 'PIPELINE VALUE' ? 'ALL LEADS' : selectedKpiCard} (${(pagination.total || 0).toLocaleString('en-IN')})`}
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-4">
+          <div>
+            <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+              From Date
+            </label>
+            <input
+              type="date"
+              value={fromDate}
+              onChange={(e) => {
+                const v = e.target.value;
+                setFromDate(v);
+                if (v && toDate && v > toDate) setToDate(v);
+                setPage(1);
+              }}
+              className="w-full h-10 px-3 text-xs font-semibold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider mb-1.5">
+              To Date
+            </label>
+            <input
+              type="date"
+              value={toDate}
+              onChange={(e) => {
+                const v = e.target.value;
+                setToDate(v);
+                if (v && fromDate && v < fromDate) setFromDate(v);
+                setPage(1);
+              }}
+              className="w-full h-10 px-3 text-xs font-semibold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+            />
+          </div>
           <MultiSelectDropdown
             label="Select Month"
             options={months}
@@ -425,7 +461,9 @@ export default function LeadReportsPage() {
             className="h-8 px-3 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-700 dark:bg-emerald-950/60 dark:hover:bg-emerald-900 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold uppercase rounded-lg transition-all flex items-center gap-1.5 cursor-pointer"
           >
             <Icons.FileSpreadsheet className="w-3.5 h-3.5" />
-            {exporting ? 'Exporting...' : 'Download XLSX'}
+            {exporting
+              ? 'Exporting...'
+              : `Download ${selectedKpiCard === 'PIPELINE VALUE' ? 'ALL LEADS' : selectedKpiCard} (${(pagination.total || 0).toLocaleString('en-IN')})`}
           </button>
         </div>
 

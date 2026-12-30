@@ -68,7 +68,6 @@ export default function TelecallerMonthlyPage() {
       const perfAgents: any[] = perfRes.data?.agents || [];
       const callsRows: any[] = matrixRes.data?.matrices?.callsMade?.rows || [];
       const disbursedRows: any[] = matrixRes.data?.matrices?.disbursed?.rows || [];
-      const approvedRows: any[] = matrixRes.data?.matrices?.approved?.rows || [];
       const campList: string[] = Array.from(
         new Set([...(matrixRes.data?.campaignsList || []), ...(perfRes.data?.campaignsList || [])].filter(Boolean))
       );
@@ -76,12 +75,12 @@ export default function TelecallerMonthlyPage() {
 
       const callsMap = new Map<string, number>(callsRows.map((r: any) => [String(r.callerName).toLowerCase(), Number(r.total || 0)]));
       const disbursedMap = new Map<string, number>(disbursedRows.map((r: any) => [String(r.callerName).toLowerCase(), Number(r.total || 0)]));
-      const approvedMap = new Map<string, number>(approvedRows.map((r: any) => [String(r.callerName).toLowerCase(), Number(r.total || 0)]));
 
       const merged = perfAgents.map((ag: any) => {
         const key = String(ag.name || '').toLowerCase();
         const calls = callsMap.has(key) ? callsMap.get(key)! : Number(ag.connected || 0);
-        const converted = (disbursedMap.get(key) || 0) || (approvedMap.get(key) || 0);
+        // Strictly count actual Disbursed Deals (never mix Approved into Disbursed)
+        const converted = disbursedMap.get(key) || 0;
         return {
           name: ag.name,
           assigned: Number(ag.assigned || 0),
@@ -108,19 +107,30 @@ export default function TelecallerMonthlyPage() {
   const liveMonthlyAgents = monthlyAgents;
 
   const exportCSV = () => {
+    const csvEscape = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const periodTag = `${selectedMonths.length > 0 ? selectedMonths.join('-') : 'All_Months'}_${selectedYears.length > 0 ? selectedYears.join('-') : 'All_Years'}`;
     const headers = ['Rank', 'Telecaller Name', 'Assigned Leads', 'Calls Made', 'Disbursed Deals'];
     const rows = liveMonthlyAgents.map((ag, idx) => [
       idx + 1,
-      ag.name,
+      csvEscape(ag.name),
       ag.assigned,
       ag.calls,
-      `${ag.converted} / ${ag.target}`
+      ag.converted
     ]);
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map(e => e.join(','))].join('\n');
+    const totalRow = [
+      '',
+      csvEscape('Total'),
+      totalAssigned,
+      totalCalls,
+      totalConverted
+    ];
+    const csvContent =
+      'data:text/csv;charset=utf-8,' +
+      [headers.join(','), ...rows.map((e) => e.join(',')), totalRow.join(',')].join('\n');
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Monthly_Telecaller_Summary.csv`);
+    link.setAttribute('download', `Monthly_Telecaller_Summary_${periodTag}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);

@@ -129,6 +129,7 @@ export default function Layout({ children }: LayoutProps) {
                   status,
                   company,
                   phone: maskedPhone,
+                  rawPhone: phone ? String(phone).trim() : '',
                   city,
                   rawRecord: rec
                 });
@@ -1113,15 +1114,17 @@ export default function Layout({ children }: LayoutProps) {
                     if (e.key === 'Enter' && searchQuery.trim()) {
                       e.preventDefault();
                       const firstMatch = searchResults[0];
+                      const typed = searchQuery.trim();
                       setCommandPaletteOpen(false);
                       setSearchQuery('');
                       setSearchResults([]);
-                      if (firstMatch && firstMatch._id) {
-                        navigate(`/modules/${firstMatch.modulePath || 'leads'}/${firstMatch._id}`, {
-                          state: { preloadedRecord: firstMatch.rawRecord }
+                      if (firstMatch) {
+                        const q = firstMatch.leadNo || firstMatch.rawPhone || firstMatch.leadName || typed;
+                        navigate(`/modules/${firstMatch.modulePath || 'leads'}?search=${encodeURIComponent(q)}`, {
+                          state: firstMatch._id ? { focusLeadId: firstMatch._id } : undefined
                         });
                       } else {
-                        navigate(`/modules/leads?search=${encodeURIComponent(searchQuery.trim())}`);
+                        navigate(`/modules/leads?search=${encodeURIComponent(typed)}`);
                       }
                     }
                   }}
@@ -1162,17 +1165,14 @@ export default function Layout({ children }: LayoutProps) {
                       key={idx}
                       type="button"
                       onClick={() => {
+                        const typed = searchQuery.trim();
                         setCommandPaletteOpen(false);
                         setSearchQuery('');
                         setSearchResults([]);
-                        if (res._id) {
-                          navigate(`/modules/${res.modulePath || 'leads'}/${res._id}`, {
-                            state: { preloadedRecord: res.rawRecord }
-                          });
-                        } else {
-                          const q = res.leadNo || res.leadName || searchQuery.trim();
-                          navigate(`/modules/${res.modulePath || 'leads'}?search=${encodeURIComponent(q)}`);
-                        }
+                        const q = res.leadNo || res.rawPhone || res.leadName || typed;
+                        navigate(`/modules/${res.modulePath || 'leads'}?search=${encodeURIComponent(q)}`, {
+                          state: res._id ? { focusLeadId: res._id } : undefined
+                        });
                       }}
                       className="w-full px-3 py-2 rounded-control text-xs flex items-center justify-between hover:bg-slate-100 dark:hover:bg-slate-800 text-left transition-colors cursor-pointer border border-transparent hover:border-slate-200 dark:hover:border-slate-700 group"
                     >

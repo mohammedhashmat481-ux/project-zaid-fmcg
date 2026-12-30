@@ -6,8 +6,6 @@ import { useToastStore } from '../store/toastStore';
 import { useAuthStore } from '../store/authStore';
 import { queryClient } from '../services/queryClient';
 import * as Icons from 'lucide-react';
-import { exportCampaignCSV } from '../utils/exportCampaignCSV';
-import { exportLeadReportXLSX } from '../utils/exportLeadReportXLSX';
 import { formatDate } from '../utils/dateFormatter';
 import { getStatusTokens } from '../utils/statusTokenMapper';
 
@@ -845,30 +843,6 @@ export default function MyCampaign() {
     }
   };
 
-  const handleDownloadCampaign = async (campaignName: string) => {
-    try {
-      showToast(`Exporting report for "${campaignName}"...`, 'info');
-      const res = await api.get(`/records/campaigns/my-campaigns/details/${encodeURIComponent(campaignName)}`, {
-        params: {
-          all: 'true',
-          ownerScope: ownerFilter
-        }
-      });
-      const targetLeads: LeadRecord[] = res.data.leads || [];
-
-      if (!targetLeads || targetLeads.length === 0) {
-        showToast('No leads available to export.', 'warning');
-        return;
-      }
-
-      exportLeadReportXLSX(targetLeads, campaignName);
-      showToast(`Exported all ${targetLeads.length.toLocaleString()} leads successfully!`, 'success');
-    } catch (err) {
-      console.error(err);
-      showToast('Failed to export campaign report.', 'error');
-    }
-  };
-
   const handleFieldChange = (leadId: string, field: keyof LeadState, value: string) => {
     setLeadStates(prev => ({
       ...prev,
@@ -1651,14 +1625,6 @@ export default function MyCampaign() {
                             <Icons.Eye className="w-4 h-4" />
                             <span>View Details</span>
                           </button>
-                          <button 
-                            onClick={() => handleDownloadCampaign(campaign.campaignName)}
-                            className="h-9 px-3.5 bg-white hover:bg-slate-50 active:bg-slate-100 text-slate-700 border border-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700 text-xs font-semibold rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-3xs"
-                            title="Download Campaign Excel/CSV"
-                          >
-                            <Icons.Download className="w-3.5 h-3.5 text-slate-500" />
-                            <span>Export</span>
-                          </button>
                         </div>
                       </div>
                     );
@@ -1797,13 +1763,6 @@ export default function MyCampaign() {
                 </button>
               </div>
 
-              <button
-                onClick={() => handleDownloadCampaign(activeCampaign.campaignName)}
-                className="h-7.5 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg shadow-3xs transition-all flex items-center gap-1.5 cursor-pointer uppercase tracking-wider active:scale-95"
-              >
-                <Icons.Download className="w-3.5 h-3.5" />
-                Export CSV
-              </button>
               {(() => {
                 const pct = totalAllocatedCount > 0
                   ? Math.round((dialedCount / totalAllocatedCount) * 100)

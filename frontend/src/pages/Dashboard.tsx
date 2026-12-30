@@ -79,7 +79,7 @@ export default function Dashboard() {
     setRevealedPhones(prev => ({ ...prev, [id]: !prev[id] }));
   };
 
-  // Download Today's Follow-ups ONLY (Excel .xlsx with full lead details)
+  // Download Today's Follow-ups User-Wise Count Report (Excel .xlsx)
   const [downloadingFollowups, setDownloadingFollowups] = useState(false);
   const handleDownloadTodayFollowups = async (e?: React.MouseEvent) => {
     if (e) {
@@ -90,63 +90,39 @@ export default function Dashboard() {
     try {
       setDownloadingFollowups(true);
       const res = await api.get('/dashboard/today-followups/export');
-      const rows: any[] = res.data?.records || [];
-      const exportDate = res.data?.date || new Date().toISOString().slice(0, 10);
+      const userSummary: Array<{ userName: string; count: number }> = res.data?.userSummary || [];
+      const totalCount: number = Number(res.data?.total ?? userSummary.reduce((s, u) => s + (Number(u.count) || 0), 0));
+      const exportDate = res.data?.date || new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-      if (rows.length === 0) {
+      if (userSummary.length === 0 || totalCount === 0) {
         showToast("No today's follow-ups available to download.", 'info');
         return;
       }
 
       const XLSX = await import('xlsx');
-      const sheetRows = rows.map((item, index) => ({
-        'S.No': index + 1,
-        'Lead No': item.leadNo || '',
-        'Customer Name': item.customerName || '',
-        'Phone': item.phone || '',
-        'Email': item.email || '',
-        'Company / Firm': item.company || '',
-        'Location': item.location || '',
-        'Status': item.status || '',
-        'Follow-up Date': item.followUpDate || '',
-        'Loan Type': item.loanType || '',
-        'Loan Amount': item.loanAmount || '',
-        'Bank Partner': item.bankPartner || '',
-        'Assigned To': item.assignedTo || '',
-        'PSM': item.psm || '',
-        'Created By': item.createdBy || '',
-        'Campaign': item.campaign || '',
-        'Case Details': item.caseDetails || '',
-        'Remarks / Notes': item.remarks || '',
-        'Created Date': item.createdAt ? formatDate(item.createdAt) : ''
-      }));
+      const aoa: (string | number)[][] = [
+        ["TODAY'S FOLLOW-UPS USER-WISE REPORT"],
+        ['Date (IST)', formatDate(exportDate)],
+        ["Total Today's Follow-ups", totalCount],
+        [],
+        ['Sl.No.', 'User Name', "Today's Follow-ups Count"],
+        ...userSummary.map((item, idx) => [idx + 1, item.userName, item.count]),
+        ['', 'Total', totalCount]
+      ];
 
-      const worksheet = XLSX.utils.json_to_sheet(sheetRows);
+      const worksheet = XLSX.utils.aoa_to_sheet(aoa);
       worksheet['!cols'] = [
-        { wch: 6 },
         { wch: 10 },
-        { wch: 24 },
-        { wch: 15 },
-        { wch: 24 },
-        { wch: 22 },
-        { wch: 18 },
-        { wch: 18 },
-        { wch: 15 },
-        { wch: 18 },
-        { wch: 14 },
-        { wch: 18 },
-        { wch: 20 },
-        { wch: 18 },
-        { wch: 20 },
-        { wch: 24 },
-        { wch: 26 },
-        { wch: 30 },
-        { wch: 14 }
+        { wch: 28 },
+        { wch: 26 }
       ];
       const workbook = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(workbook, worksheet, "Today's Followups");
-      XLSX.writeFile(workbook, `Todays_Followups_${exportDate}.xlsx`);
-      showToast(`Downloaded ${rows.length.toLocaleString('en-IN')} today's follow-ups.`, 'success');
+      XLSX.utils.book_append_sheet(workbook, worksheet, "Today's Followups Report");
+      XLSX.writeFile(workbook, `Todays_Followups_Report_${exportDate}.xlsx`);
+      showToast(
+        `Downloaded Today's Follow-ups report (${totalCount.toLocaleString('en-IN')} across ${userSummary.length} users).`,
+        'success'
+      );
     } catch (err) {
       console.error('Failed to download today followups:', err);
       showToast("Failed to download today's follow-ups.", 'error');
