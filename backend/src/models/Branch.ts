@@ -6,6 +6,7 @@ export interface IBranch {
   organizationId: string;
   name: string;
   code: string;
+  subdomain?: string | null;
   isMainBranch: boolean;
   isActive: boolean;
   branchAdminId?: string | null;
@@ -28,6 +29,7 @@ const mappings: FieldMapping[] = [
   { dbColumn: 'organization_id', jsField: 'organizationId' },
   { dbColumn: 'name', jsField: 'name' },
   { dbColumn: 'code', jsField: 'code' },
+  { dbColumn: 'subdomain', jsField: 'subdomain' },
   { dbColumn: 'is_main_branch', jsField: 'isMainBranch' },
   { dbColumn: 'is_active', jsField: 'isActive' },
   { dbColumn: 'branch_admin_id', jsField: 'branchAdminId' },

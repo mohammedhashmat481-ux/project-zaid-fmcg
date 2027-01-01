@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import Organization from '../models/Organization';
 import { PgObjectId } from '../models/PgModel';
 import { serverCache, CacheKeys } from '../utils/cache';
+import { resolveRequestBranchHost } from '../utils/branchHost';
 
 const TENANT_CACHE_TTL = 600; // 10 minutes in-memory cache
 
@@ -32,23 +33,26 @@ export const resolveTenant = async (
       }
     }
 
-    // 2. Try to resolve by subdomain from Host header if not resolved
+    // 2. Try to resolve by validated branch subdomain or organization subdomain from trusted Host header
     if (!organizationId) {
-      const host = req.headers.host || '';
-      // sales.localhost:5000 -> ["sales", "localhost:5000"]
-      const parts = host.split('.');
-      if (parts.length > 1 && parts[0] !== 'www' && parts[0] !== 'localhost') {
-        const subdomain = parts[0].toLowerCase();
-        const cacheKey = CacheKeys.tenantBySubdomain(subdomain);
-        const cachedId = serverCache.get<string>(cacheKey);
-        if (cachedId) {
-          organizationId = cachedId;
-        } else {
-          const org = await Organization.findOne({ subdomain }).select('_id subdomain').lean();
-          if (org) {
-            organizationId = String(org._id || org.id);
-            serverCache.set(cacheKey, organizationId, TENANT_CACHE_TTL);
-            serverCache.set(CacheKeys.tenantById(organizationId), organizationId, TENANT_CACHE_TTL);
+      const hostRes = await resolveRequestBranchHost(req);
+      if (hostRes.status === 'active_branch' && hostRes.branch?.organizationId) {
+        organizationId = hostRes.branch.organizationId;
+      } else if (hostRes.status === 'main_domain' && hostRes.hostname) {
+        const parts = hostRes.hostname.split('.');
+        if (parts.length > 1 && parts[0] !== 'www' && parts[0] !== 'localhost') {
+          const subdomain = parts[0].toLowerCase();
+          const cacheKey = CacheKeys.tenantBySubdomain(subdomain);
+          const cachedId = serverCache.get<string>(cacheKey);
+          if (cachedId) {
+            organizationId = cachedId;
+          } else {
+            const org = await Organization.findOne({ subdomain }).select('_id subdomain').lean();
+            if (org) {
+              organizationId = String(org._id || org.id);
+              serverCache.set(cacheKey, organizationId, TENANT_CACHE_TTL);
+              serverCache.set(CacheKeys.tenantById(organizationId), organizationId, TENANT_CACHE_TTL);
+            }
           }
         }
       }

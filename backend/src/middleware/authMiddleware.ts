@@ -2,6 +2,8 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import User from '../models/User';
 import { serverCache } from '../utils/cache';
+import { resolveRequestBranchHost, enforceHostBranchAccess } from '../utils/branchHost';
+import { getBranchContext } from './branchScope';
 
 interface DecodedToken {
   id: string;
@@ -79,6 +81,42 @@ export const authenticate = async (req: Request, res: Response, next: NextFuncti
     // Automatically bind organizationId from user if not resolved yet
     if (!req.organizationId) {
       req.organizationId = decoded.organizationId;
+    }
+
+    // Enforce trusted hostname-to-branch authorization on EVERY protected API request
+    const hostRes = await resolveRequestBranchHost(req);
+    if (hostRes.status === 'invalid_host') {
+      res.status(400).json({ error: 'Invalid or untrusted request hostname.', code: 'INVALID_HOSTNAME' });
+      return;
+    }
+    if (hostRes.status === 'unknown_subdomain') {
+      res.status(404).json({ error: 'This branch portal does not exist or is not configured.', code: 'UNKNOWN_BRANCH_SUBDOMAIN' });
+      return;
+    }
+    if (hostRes.status === 'disabled_branch') {
+      res.status(403).json({ error: 'This branch portal is currently disabled. Contact your Organization Main Admin.', code: 'BRANCH_PORTAL_DISABLED' });
+      return;
+    }
+    if (hostRes.status === 'active_branch' || (hostRes.status === 'main_domain' && !hostRes.isLoopback)) {
+      const branchCtx = await getBranchContext(req);
+      if (!branchCtx) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const hostAccess = await enforceHostBranchAccess(hostRes, {
+        organizationId: branchCtx.organizationId,
+        branchId: branchCtx.branchId,
+        isMainAdmin: branchCtx.isMainAdmin,
+        canAccessAllBranches: branchCtx.canAccessAllBranches
+      });
+      if (!hostAccess.allowed) {
+        res.status(hostAccess.status).json({
+          error: hostAccess.error,
+          code: hostAccess.code,
+          ...(hostAccess.expectedUrl ? { expectedUrl: hostAccess.expectedUrl } : {})
+        });
+        return;
+      }
     }
 
     next();

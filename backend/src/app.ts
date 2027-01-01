@@ -32,6 +32,9 @@ import branchRoutes from './routes/branchRoutes';
 
 const app = express();
 
+// Trust only loopback reverse proxy (local Nginx on 127.0.0.1 / ::1) — never arbitrary external clients
+app.set('trust proxy', 'loopback');
+
 // Enable HTTP ETag for conditional 304 caching
 app.set('etag', 'strong');
 
@@ -54,6 +57,7 @@ app.use(helmet({
         "'self'",
         "https://www.novaleadnexa.in",
         "https://novaleadnexa.in",
+        "https://*.novaleadnexa.in",
         "http://localhost:5000",
         "http://localhost:5173",
         "ws:",
@@ -107,7 +111,7 @@ const corsOptions: cors.CorsOptions = {
       origin.includes('127.0.0.1') ||
       origin.includes('192.168.') ||
       origin.includes('10.') ||
-      origin.includes('novaleadnexa.in') ||
+      /^https?:\/\/([a-z0-9-]+\.)?novaleadnexa\.in(:\d+)?$/i.test(origin) ||
       allAllowedOrigins.includes(origin) ||
       allAllowedOrigins.includes('*')
     ) {

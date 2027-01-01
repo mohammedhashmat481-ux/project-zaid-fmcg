@@ -15,6 +15,13 @@ import {
   invalidateBranchContextCache
 } from '../middleware/branchScope';
 import { CacheInvalidators } from '../utils/cache';
+import {
+  PRIMARY_APP_DOMAIN,
+  normalizeAndValidateBranchSubdomain,
+  buildBranchPortalUrl,
+  resolveRequestBranchHost,
+  invalidateBranchHostCache
+} from '../utils/branchHost';
 
 class HttpRouteError extends Error {
   status: number;
@@ -28,8 +35,118 @@ class HttpRouteError extends Error {
 
 const router = Router();
 
+// 0. PUBLIC safe hostname-to-branch resolver (called on Login page — exposes ONLY safe public metadata, never internal IDs/PII)
+router.get('/resolve-host', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const hostRes = await resolveRequestBranchHost(req);
+    if (hostRes.status === 'invalid_host') {
+      res.status(400).json({
+        resolved: false,
+        mode: 'invalid_host',
+        status: 'invalid_host',
+        primaryDomain: PRIMARY_APP_DOMAIN,
+        error: 'Invalid or untrusted request hostname.'
+      });
+      return;
+    }
+    if (hostRes.status === 'unknown_subdomain') {
+      res.status(404).json({
+        resolved: false,
+        mode: 'branch_subdomain',
+        status: 'unknown_subdomain',
+        subdomain: hostRes.subdomain,
+        primaryDomain: PRIMARY_APP_DOMAIN,
+        error: 'This branch portal does not exist or is not configured.'
+      });
+      return;
+    }
+    if (hostRes.status === 'disabled_branch') {
+      res.status(403).json({
+        resolved: false,
+        mode: 'branch_subdomain',
+        status: 'disabled_branch',
+        subdomain: hostRes.subdomain,
+        primaryDomain: PRIMARY_APP_DOMAIN,
+        error: 'This branch portal is currently disabled. Contact your Organization Main Admin.'
+      });
+      return;
+    }
+    if (hostRes.status === 'active_branch' && hostRes.branch) {
+      res.status(200).json({
+        resolved: true,
+        mode: 'branch_subdomain',
+        status: 'active_branch',
+        subdomain: hostRes.branch.subdomain,
+        branchName: hostRes.branch.name,
+        isMainBranch: hostRes.branch.isMainBranch,
+        organizationName: hostRes.branch.organizationName || null,
+        branchUrl: buildBranchPortalUrl(hostRes.branch.subdomain, hostRes.branch.isMainBranch),
+        primaryDomain: PRIMARY_APP_DOMAIN
+      });
+      return;
+    }
+    res.status(200).json({
+      resolved: true,
+      mode: 'main_domain',
+      status: 'main_domain',
+      subdomain: null,
+      branchName: null,
+      primaryDomain: PRIMARY_APP_DOMAIN
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to resolve portal hostname.' });
+  }
+});
+
 router.use(authenticate);
 router.use(requireTenant);
+
+// 0b. Authenticated subdomain format & availability check for Main Admin Branch Management UI
+router.get('/check-subdomain', requireMainAdmin(), async (req: Request, res: Response): Promise<void> => {
+  try {
+    const raw = req.query.subdomain;
+    const excludeBranchId = req.query.excludeBranchId ? String(req.query.excludeBranchId).trim() : '';
+    const check = normalizeAndValidateBranchSubdomain(raw);
+    if (!check.valid) {
+      res.status(200).json({
+        valid: false,
+        available: false,
+        subdomain: null,
+        primaryDomain: PRIMARY_APP_DOMAIN,
+        error: check.error
+      });
+      return;
+    }
+    if (!check.value) {
+      res.status(200).json({
+        valid: true,
+        available: true,
+        subdomain: null,
+        branchUrl: `https://${PRIMARY_APP_DOMAIN}`,
+        primaryDomain: PRIMARY_APP_DOMAIN
+      });
+      return;
+    }
+
+    const dup = await queryPg(
+      excludeBranchId
+        ? `SELECT id FROM branches WHERE LOWER(TRIM(subdomain)) = LOWER($1) AND id <> $2 LIMIT 1`
+        : `SELECT id FROM branches WHERE LOWER(TRIM(subdomain)) = LOWER($1) LIMIT 1`,
+      excludeBranchId ? [check.value, excludeBranchId] : [check.value]
+    );
+    const available = dup.length === 0;
+    res.status(200).json({
+      valid: true,
+      available,
+      subdomain: check.value,
+      branchUrl: buildBranchPortalUrl(check.value, false),
+      primaryDomain: PRIMARY_APP_DOMAIN,
+      ...(available ? {} : { error: `Subdomain '${check.value}.${PRIMARY_APP_DOMAIN}' is already in use.` })
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to check subdomain availability.' });
+  }
+});
 
 const getAuditMeta = (req: Request) => ({
   ipAddress: (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1',
@@ -45,12 +162,13 @@ router.get('/context', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const [ownBranch, activeBranchCount, totalBranchCount] = await Promise.all([
+    const [ownBranch, activeBranchCount, totalBranchCount, hostRes] = await Promise.all([
       ctx.branchId
         ? Branch.findOne({ _id: ctx.branchId, organizationId: ctx.organizationId }).lean()
         : Promise.resolve(null),
       Branch.countDocuments({ organizationId: ctx.organizationId, isActive: true }),
-      Branch.countDocuments({ organizationId: ctx.organizationId })
+      Branch.countDocuments({ organizationId: ctx.organizationId }),
+      resolveRequestBranchHost(req)
     ]);
 
     res.status(200).json({
@@ -65,7 +183,17 @@ router.get('/context', async (req: Request, res: Response): Promise<void> => {
       maxBranches: ctx.maxBranches,
       activeBranchCount,
       totalBranchCount,
-      branch: ownBranch || null
+      primaryDomain: PRIMARY_APP_DOMAIN,
+      hostMode: hostRes.status,
+      hostBranchId: hostRes.status === 'active_branch' && hostRes.branch ? hostRes.branch.id : null,
+      hostBranchSubdomain: hostRes.status === 'active_branch' && hostRes.branch ? hostRes.branch.subdomain : null,
+      hostBranchName: hostRes.status === 'active_branch' && hostRes.branch ? hostRes.branch.name : null,
+      branch: ownBranch
+        ? {
+            ...ownBranch,
+            branchUrl: buildBranchPortalUrl(ownBranch.subdomain, ownBranch.isMainBranch)
+          }
+        : null
     });
   } catch (error) {
     res.status(500).json({ error: 'Failed to resolve branch context.' });
@@ -314,15 +442,29 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
 
     const enriched = branches.map((b: any) => {
       const bid = String(b._id || b.id);
+      const count = userCountMap.get(bid) || 0;
+      const baPop = b.branchAdminId && typeof b.branchAdminId === 'object' ? b.branchAdminId : null;
+      const branchAdmin = baPop
+        ? {
+            id: String(baPop._id || baPop.id),
+            name: `${baPop.firstName || ''} ${baPop.lastName || ''}`.trim() || baPop.email || 'Branch Admin',
+            email: baPop.email || ''
+          }
+        : null;
       return {
         ...b,
-        userCount: userCountMap.get(bid) || 0,
+        subdomain: b.subdomain || null,
+        branchUrl: buildBranchPortalUrl(b.subdomain, b.isMainBranch),
+        userCount: count,
+        employeeCount: count,
+        branchAdmin,
         recordCount: recordCountMap.get(bid) || 0
       };
     });
 
     res.status(200).json({
       branches: enriched,
+      primaryDomain: PRIMARY_APP_DOMAIN,
       maxBranches: ctx.maxBranches,
       totalBranches: ctx.canAccessAllBranches ? enriched.length : undefined,
       mainAdminUserId: ctx.mainAdminUserId,
@@ -363,7 +505,10 @@ router.get('/:id', async (req: Request, res: Response): Promise<void> => {
 
     res.status(200).json({
       ...branch,
+      subdomain: branch.subdomain || null,
+      branchUrl: buildBranchPortalUrl(branch.subdomain, branch.isMainBranch),
       userCount,
+      employeeCount: userCount,
       recordCount
     });
   } catch (error) {
@@ -378,6 +523,7 @@ router.post('/', requireMainAdmin(), async (req: Request, res: Response): Promis
     const {
       name,
       code,
+      subdomain,
       isMainBranch,
       address,
       city,
@@ -395,6 +541,13 @@ router.post('/', requireMainAdmin(), async (req: Request, res: Response): Promis
       res.status(400).json({ error: 'Branch name and code are required.' });
       return;
     }
+
+    const subCheck = normalizeAndValidateBranchSubdomain(subdomain);
+    if (!subCheck.valid) {
+      res.status(400).json({ error: subCheck.error });
+      return;
+    }
+    const cleanSubdomain = subCheck.value;
 
     const shouldBeMain = Boolean(isMainBranch);
     const newBranchId = crypto.randomBytes(12).toString('hex');
@@ -440,6 +593,18 @@ router.post('/', requireMainAdmin(), async (req: Request, res: Response): Promis
         });
       }
 
+      if (cleanSubdomain) {
+        const subDup = await tx.query(
+          `SELECT id FROM branches WHERE LOWER(TRIM(subdomain)) = LOWER($1) LIMIT 1`,
+          [cleanSubdomain]
+        );
+        if (subDup.length > 0) {
+          throw new HttpRouteError(409, {
+            error: `Subdomain '${cleanSubdomain}.${PRIMARY_APP_DOMAIN}' is already assigned to another branch.`
+          });
+        }
+      }
+
       if (shouldBeMain) {
         const mainCheck = await tx.query(
           `SELECT id FROM branches WHERE organization_id = $1 AND is_main_branch = TRUE LIMIT 1`,
@@ -454,19 +619,20 @@ router.post('/', requireMainAdmin(), async (req: Request, res: Response): Promis
 
       await tx.query(
         `INSERT INTO branches (
-           id, organization_id, name, code, is_main_branch, is_active,
+           id, organization_id, name, code, subdomain, is_main_branch, is_active,
            address, city, state, country, postal_code, phone, email,
            created_by, updated_by, created_at, updated_at
          ) VALUES (
-           $1, $2, $3, $4, $5, TRUE,
-           $6, $7, $8, $9, $10, $11, $12,
-           $13, $13, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+           $1, $2, $3, $4, $5, $6, TRUE,
+           $7, $8, $9, $10, $11, $12, $13,
+           $14, $14, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
          )`,
         [
           newBranchId,
           orgId,
           cleanName,
           cleanCode,
+          cleanSubdomain,
           shouldBeMain,
           address || '',
           city || '',
@@ -490,13 +656,18 @@ router.post('/', requireMainAdmin(), async (req: Request, res: Response): Promis
       action: 'branch.create',
       resource: 'Branch',
       resourceId: newBranchId,
-      newValue: { name: cleanName, code: cleanCode, isMainBranch: shouldBeMain },
+      newValue: { name: cleanName, code: cleanCode, subdomain: cleanSubdomain, isMainBranch: shouldBeMain },
       ipAddress,
       userAgent
     });
 
     invalidateBranchContextCache(orgId);
-    res.status(201).json(branch);
+    invalidateBranchHostCache(cleanSubdomain);
+    res.status(201).json({
+      ...branch,
+      subdomain: branch?.subdomain || null,
+      branchUrl: buildBranchPortalUrl(branch?.subdomain, branch?.isMainBranch)
+    });
   } catch (error: any) {
     if (error instanceof HttpRouteError) {
       res.status(error.status).json(error.payload);
@@ -525,6 +696,7 @@ router.put('/:id', requireMainAdmin(), async (req: Request, res: Response): Prom
     const oldSnapshot = {
       name: branch.name,
       code: branch.code,
+      subdomain: branch.subdomain || null,
       isMainBranch: branch.isMainBranch,
       isActive: branch.isActive
     };
@@ -532,6 +704,7 @@ router.put('/:id', requireMainAdmin(), async (req: Request, res: Response): Prom
     const {
       name,
       code,
+      subdomain,
       isMainBranch,
       isActive,
       address,
@@ -546,8 +719,18 @@ router.put('/:id', requireMainAdmin(), async (req: Request, res: Response): Prom
     const actorId = String(req.user?.id || '');
     let nextName = branch.name;
     let nextCode = branch.code;
+    let nextSubdomain: string | null = branch.subdomain ? String(branch.subdomain).trim().toLowerCase() : null;
     let nextIsMain = Boolean(branch.isMainBranch);
     let nextIsActive = branch.isActive !== false;
+
+    if (subdomain !== undefined) {
+      const subCheck = normalizeAndValidateBranchSubdomain(subdomain);
+      if (!subCheck.valid) {
+        res.status(400).json({ error: subCheck.error });
+        return;
+      }
+      nextSubdomain = subCheck.value;
+    }
 
     if (isMainBranch === false && branch.isMainBranch) {
       res.status(400).json({ error: 'Cannot unset Main Branch directly. Designate another branch as Main Branch instead.' });
@@ -655,6 +838,18 @@ router.put('/:id', requireMainAdmin(), async (req: Request, res: Response): Prom
         }
       }
 
+      if (nextSubdomain) {
+        const subDup = await tx.query(
+          `SELECT id FROM branches WHERE LOWER(TRIM(subdomain)) = LOWER($1) AND id <> $2 LIMIT 1`,
+          [nextSubdomain, branchId]
+        );
+        if (subDup.length > 0) {
+          throw new HttpRouteError(409, {
+            error: `Subdomain '${nextSubdomain}.${PRIMARY_APP_DOMAIN}' is already assigned to another branch.`
+          });
+        }
+      }
+
       if (nextIsMain && !currentlyMain) {
         await tx.query(
           `UPDATE branches SET is_main_branch = FALSE, updated_at = CURRENT_TIMESTAMP WHERE organization_id = $1 AND is_main_branch = TRUE`,
@@ -666,21 +861,23 @@ router.put('/:id', requireMainAdmin(), async (req: Request, res: Response): Prom
         `UPDATE branches
          SET name = $1,
              code = $2,
-             is_main_branch = $3,
-             is_active = $4,
-             address = $5,
-             city = $6,
-             state = $7,
-             country = $8,
-             postal_code = $9,
-             phone = $10,
-             email = $11,
-             updated_by = $12,
+             subdomain = $3,
+             is_main_branch = $4,
+             is_active = $5,
+             address = $6,
+             city = $7,
+             state = $8,
+             country = $9,
+             postal_code = $10,
+             phone = $11,
+             email = $12,
+             updated_by = $13,
              updated_at = CURRENT_TIMESTAMP
-         WHERE organization_id = $13 AND id = $14`,
+         WHERE organization_id = $14 AND id = $15`,
         [
           nextName,
           nextCode,
+          nextSubdomain,
           nextIsMain,
           nextIsActive,
           address !== undefined ? address : (branch.address || ''),
@@ -711,6 +908,7 @@ router.put('/:id', requireMainAdmin(), async (req: Request, res: Response): Prom
       newValue: {
         name: updatedBranch?.name,
         code: updatedBranch?.code,
+        subdomain: updatedBranch?.subdomain || null,
         isMainBranch: updatedBranch?.isMainBranch,
         isActive: updatedBranch?.isActive
       },
@@ -719,7 +917,13 @@ router.put('/:id', requireMainAdmin(), async (req: Request, res: Response): Prom
     });
 
     invalidateBranchContextCache(orgId);
-    res.status(200).json(updatedBranch);
+    invalidateBranchHostCache(oldSnapshot.subdomain);
+    invalidateBranchHostCache(nextSubdomain);
+    res.status(200).json({
+      ...updatedBranch,
+      subdomain: updatedBranch?.subdomain || null,
+      branchUrl: buildBranchPortalUrl(updatedBranch?.subdomain, updatedBranch?.isMainBranch)
+    });
   } catch (error: any) {
     if (error instanceof HttpRouteError) {
       res.status(error.status).json(error.payload);

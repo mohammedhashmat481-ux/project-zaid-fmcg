@@ -531,6 +531,7 @@ export const initPostgresSchema = async (): Promise<void> => {
       organization_id VARCHAR(64) NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
       name VARCHAR(255) NOT NULL,
       code VARCHAR(64) NOT NULL,
+      subdomain VARCHAR(63),
       is_main_branch BOOLEAN NOT NULL DEFAULT FALSE,
       is_active BOOLEAN NOT NULL DEFAULT TRUE,
       branch_admin_id VARCHAR(64),
@@ -552,6 +553,9 @@ export const initPostgresSchema = async (): Promise<void> => {
     CREATE UNIQUE INDEX IF NOT EXISTS uq_branches_org_name ON branches (organization_id, LOWER(TRIM(name)));
     CREATE UNIQUE INDEX IF NOT EXISTS uq_branches_one_main_per_org ON branches (organization_id) WHERE is_main_branch = TRUE;
     CREATE INDEX IF NOT EXISTS idx_branches_org_active ON branches (organization_id, is_active);
+    ALTER TABLE branches ADD COLUMN IF NOT EXISTS subdomain VARCHAR(63);
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_branches_subdomain ON branches (LOWER(TRIM(subdomain))) WHERE subdomain IS NOT NULL AND TRIM(subdomain) <> '';
+    CREATE INDEX IF NOT EXISTS idx_branches_org_subdomain ON branches (organization_id, LOWER(TRIM(subdomain))) WHERE subdomain IS NOT NULL AND TRIM(subdomain) <> '';
 
     ALTER TABLE organizations ADD COLUMN IF NOT EXISTS max_branches INT NOT NULL DEFAULT 10;
     ALTER TABLE organizations ADD COLUMN IF NOT EXISTS main_admin_user_id VARCHAR(64);

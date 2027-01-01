@@ -10,6 +10,8 @@ interface BranchItem {
   id?: string;
   name: string;
   code: string;
+  subdomain?: string | null;
+  branchUrl?: string;
   isMainBranch: boolean;
   isActive: boolean;
   address?: string;
@@ -20,6 +22,7 @@ interface BranchItem {
   branchAdminId?: string | { _id: string; firstName?: string; lastName?: string; email?: string } | null;
   branchAdmin?: { id: string; name: string; email: string } | null;
   employeeCount?: number;
+  userCount?: number;
   recordCount?: number;
 }
 
@@ -34,6 +37,7 @@ interface BranchContextPayload {
   canAccessAllBranches: boolean;
   branchId: string | null;
   branchRole: 'MAIN_ADMIN' | 'BRANCH_ADMIN' | 'EMPLOYEE';
+  primaryDomain?: string;
 }
 
 interface OrgUserOption {
@@ -63,6 +67,7 @@ export default function BranchManagement() {
   const [branchForm, setBranchForm] = useState({
     name: '',
     code: '',
+    subdomain: '',
     address: '',
     city: '',
     state: '',
@@ -70,6 +75,13 @@ export default function BranchManagement() {
     email: '',
     isMainBranch: false
   });
+  const [subdomainStatus, setSubdomainStatus] = useState<{
+    checking: boolean;
+    valid: boolean;
+    available: boolean;
+    error?: string;
+    branchUrl?: string;
+  }>({ checking: false, valid: true, available: true });
   const [savingBranch, setSavingBranch] = useState(false);
 
   const [showLimitModal, setShowLimitModal] = useState(false);
@@ -125,14 +137,51 @@ export default function BranchManagement() {
   }, [loadData]);
 
   const canManageOrg = Boolean(context?.canAccessAllBranches);
+  const primaryDomain = context?.primaryDomain || 'novaleadnexa.in';
   const hasMainBranch = branches.some((b) => b.isMainBranch);
   const designatedMainAdminUser = users.find((u) => String(u._id) === String(context?.mainAdminUserId || ''));
+
+  useEffect(() => {
+    if (!showBranchModal || !canManageOrg) return;
+    const raw = branchForm.subdomain.trim().toLowerCase();
+    if (!raw) {
+      setSubdomainStatus({ checking: false, valid: true, available: true, branchUrl: `https://${primaryDomain}` });
+      return;
+    }
+    let cancelled = false;
+    setSubdomainStatus((prev) => ({ ...prev, checking: true, error: undefined }));
+    const timer = setTimeout(async () => {
+      try {
+        const res = await api.get('/branches/check-subdomain', {
+          params: { subdomain: raw, ...(editingBranch ? { excludeBranchId: editingBranch._id } : {}) }
+        });
+        if (!cancelled) {
+          setSubdomainStatus({
+            checking: false,
+            valid: Boolean(res.data?.valid),
+            available: Boolean(res.data?.available),
+            error: res.data?.error,
+            branchUrl: res.data?.branchUrl
+          });
+        }
+      } catch {
+        if (!cancelled) {
+          setSubdomainStatus({ checking: false, valid: false, available: false, error: 'Could not verify subdomain availability.' });
+        }
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [branchForm.subdomain, showBranchModal, editingBranch, canManageOrg, primaryDomain]);
 
   const openCreateBranch = () => {
     setEditingBranch(null);
     setBranchForm({
       name: '',
       code: '',
+      subdomain: '',
       address: '',
       city: '',
       state: '',
@@ -140,6 +189,7 @@ export default function BranchManagement() {
       email: '',
       isMainBranch: !hasMainBranch
     });
+    setSubdomainStatus({ checking: false, valid: true, available: true, branchUrl: `https://${primaryDomain}` });
     setShowBranchModal(true);
   };
 
@@ -148,12 +198,19 @@ export default function BranchManagement() {
     setBranchForm({
       name: branch.name || '',
       code: branch.code || '',
+      subdomain: branch.subdomain || '',
       address: branch.address || '',
       city: branch.city || '',
       state: branch.state || '',
       phone: branch.phone || '',
       email: branch.email || '',
       isMainBranch: Boolean(branch.isMainBranch)
+    });
+    setSubdomainStatus({
+      checking: false,
+      valid: true,
+      available: true,
+      branchUrl: branch.branchUrl || (branch.subdomain ? `https://${branch.subdomain}.${primaryDomain}` : `https://${primaryDomain}`)
     });
     setShowBranchModal(true);
   };
@@ -164,12 +221,17 @@ export default function BranchManagement() {
       showToast('Branch name is required.', 'warning');
       return;
     }
+    if (branchForm.subdomain.trim() && (!subdomainStatus.valid || !subdomainStatus.available)) {
+      showToast(subdomainStatus.error || 'Please enter a valid, available subdomain.', 'warning');
+      return;
+    }
     setSavingBranch(true);
     try {
       if (editingBranch) {
         await api.put(`/branches/${editingBranch._id}`, {
           name: branchForm.name.trim(),
           code: branchForm.code.trim(),
+          subdomain: branchForm.subdomain.trim().toLowerCase() || null,
           address: branchForm.address.trim(),
           city: branchForm.city.trim(),
           state: branchForm.state.trim(),
@@ -181,6 +243,7 @@ export default function BranchManagement() {
         await api.post('/branches', {
           name: branchForm.name.trim(),
           code: branchForm.code.trim() || undefined,
+          subdomain: branchForm.subdomain.trim().toLowerCase() || null,
           address: branchForm.address.trim(),
           city: branchForm.city.trim(),
           state: branchForm.state.trim(),
@@ -450,6 +513,7 @@ export default function BranchManagement() {
                 <tr className="bg-surface-page border-b border-border-subtle text-[11px] font-bold uppercase tracking-wider text-content-muted">
                   <th className="px-4 py-2.5">Branch</th>
                   <th className="px-4 py-2.5">Code</th>
+                  <th className="px-4 py-2.5">Portal URL</th>
                   <th className="px-4 py-2.5">Branch Admin</th>
                   <th className="px-4 py-2.5">Location</th>
                   <th className="px-4 py-2.5 text-right">Employees</th>
@@ -472,6 +536,23 @@ export default function BranchManagement() {
                       </div>
                     </td>
                     <td className="px-4 py-3 font-mono text-[11px] text-content-secondary">{b.code}</td>
+                    <td className="px-4 py-3 text-[11px]">
+                      {b.subdomain ? (
+                        <a
+                          href={b.branchUrl || `https://${b.subdomain}.${primaryDomain}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-brand hover:underline font-medium"
+                        >
+                          <span>{b.subdomain}.{primaryDomain}</span>
+                          <Icons.ExternalLink className="w-3 h-3" />
+                        </a>
+                      ) : (
+                        <span className="text-content-muted">
+                          {b.isMainBranch ? `${primaryDomain} (Main)` : 'Not assigned'}
+                        </span>
+                      )}
+                    </td>
                     <td className="px-4 py-3 text-content-secondary">
                       {b.branchAdmin?.name || <span className="text-content-muted italic">Unassigned</span>}
                     </td>
@@ -479,7 +560,7 @@ export default function BranchManagement() {
                       {[b.city, b.state].filter(Boolean).join(', ') || '—'}
                     </td>
                     <td className="px-4 py-3 text-right font-semibold tabular-nums text-content-primary">
-                      {b.employeeCount ?? 0}
+                      {b.employeeCount ?? b.userCount ?? 0}
                     </td>
                     <td className="px-4 py-3 text-right font-semibold tabular-nums text-content-primary">
                       {b.recordCount ?? 0}
@@ -639,6 +720,47 @@ export default function BranchManagement() {
                   placeholder="e.g., Main Branch or Bengaluru South"
                   className="w-full px-3 py-2 rounded-control border border-border-subtle bg-surface-page text-content-primary"
                 />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-semibold text-content-secondary mb-1">
+                  Branch Subdomain <span className="font-normal text-content-muted">(optional)</span>
+                </label>
+                <div className="flex items-center rounded-control border border-border-subtle bg-surface-page overflow-hidden focus-within:border-brand">
+                  <input
+                    type="text"
+                    value={branchForm.subdomain}
+                    onChange={(e) =>
+                      setBranchForm({
+                        ...branchForm,
+                        subdomain: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '')
+                      })
+                    }
+                    placeholder="e.g., bellary or bangalore"
+                    className="flex-1 px-3 py-2 bg-transparent text-content-primary outline-none text-xs"
+                  />
+                  <span className="px-2.5 py-2 text-[11px] font-mono text-content-muted bg-surface-card border-l border-border-subtle">
+                    .{primaryDomain}
+                  </span>
+                </div>
+                <div className="mt-1 text-[11px] flex items-center justify-between gap-2">
+                  {subdomainStatus.checking ? (
+                    <span className="text-content-muted">Checking availability...</span>
+                  ) : branchForm.subdomain.trim() ? (
+                    subdomainStatus.valid && subdomainStatus.available ? (
+                      <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                        Available: https://{branchForm.subdomain.trim()}.{primaryDomain}
+                      </span>
+                    ) : (
+                      <span className="text-rose-600 dark:text-rose-400 font-medium">
+                        {subdomainStatus.error || 'Subdomain unavailable'}
+                      </span>
+                    )
+                  ) : (
+                    <span className="text-content-muted">
+                      Portal URL: https://{primaryDomain}
+                    </span>
+                  )}
+                </div>
               </div>
               <div>
                 <label className="block font-semibold text-content-secondary mb-1">Branch Code</label>

@@ -17,6 +17,7 @@ import {
   invalidateAuthRoleCache
 } from '../middleware/authorization';
 import { getBranchContext, invalidateBranchContextCache } from '../middleware/branchScope';
+import { resolveRequestBranchHost, enforceHostBranchAccess } from '../utils/branchHost';
 import { encrypt, decrypt, euclideanDistance } from '../utils/encryption';
 import { haversineDistance } from '../utils/geoUtils';
 import { seedNewTenantData } from '../utils/seeder';
@@ -255,9 +256,23 @@ router.post('/register', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 2. Login User — Sequential: Password → Location → Face MFA
+// 2. Login User — Sequential: Host Validation → Password → Branch-Host Policy → Location → Face MFA
 router.post('/login', async (req: Request, res: Response): Promise<void> => {
   try {
+    const hostRes = await resolveRequestBranchHost(req);
+    if (hostRes.status === 'invalid_host') {
+      res.status(400).json({ error: 'Invalid or untrusted request hostname.', code: 'INVALID_HOSTNAME' });
+      return;
+    }
+    if (hostRes.status === 'unknown_subdomain') {
+      res.status(404).json({ error: 'This branch portal does not exist or is not configured.', code: 'UNKNOWN_BRANCH_SUBDOMAIN' });
+      return;
+    }
+    if (hostRes.status === 'disabled_branch') {
+      res.status(403).json({ error: 'This branch portal is currently disabled. Contact your Organization Main Admin.', code: 'BRANCH_PORTAL_DISABLED' });
+      return;
+    }
+
     const { email, password, latitude, longitude, rememberMe } = req.body;
     // ── Step 0: Basic field validation ───────────────────────────────────────
     if (!email || !password) {
@@ -316,6 +331,31 @@ router.post('/login', async (req: Request, res: Response): Promise<void> => {
     if (user.failedLoginAttempts > 0) {
       user.failedLoginAttempts = 0;
       user.lastFailedLoginAt = undefined;
+    }
+
+    // ── Step 1b: Enforce hostname-to-branch authorization policy before issuing any session/temp tokens ──
+    const userOrg = await Organization.findById(user.organizationId).select('_id mainAdminUserId').lean();
+    const userOrgId = String(user.organizationId);
+    const userIdStr = String(user._id || user.id);
+    const orgMainAdminId = userOrg?.mainAdminUserId ? String(userOrg.mainAdminUserId) : null;
+    const userBranchRole = String(user.branchRole || 'EMPLOYEE').toUpperCase();
+    const isExplicitMainAdmin = Boolean(orgMainAdminId && orgMainAdminId === userIdStr && userBranchRole === 'MAIN_ADMIN');
+    const orgBranchCount = await Branch.countDocuments({ organizationId: userOrgId });
+    const isLegacySingleBranchAdmin = !isExplicitMainAdmin && !orgMainAdminId && orgBranchCount === 0 && !user.branchId && isAdminRoleName(userRole?.name);
+
+    const loginHostAccess = await enforceHostBranchAccess(hostRes, {
+      organizationId: userOrgId,
+      branchId: user.branchId ? String(user.branchId) : null,
+      isMainAdmin: isExplicitMainAdmin,
+      canAccessAllBranches: isExplicitMainAdmin || isLegacySingleBranchAdmin
+    });
+    if (!loginHostAccess.allowed) {
+      res.status(loginHostAccess.status).json({
+        error: loginHostAccess.error,
+        code: loginHostAccess.code,
+        ...(loginHostAccess.expectedUrl ? { expectedUrl: loginHostAccess.expectedUrl } : {})
+      });
+      return;
     }
 
     // ── Check if first-time onboarding is required ─────────────────────────────

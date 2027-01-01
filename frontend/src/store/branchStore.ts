@@ -6,12 +6,15 @@ export interface BranchSummaryItem {
   id?: string;
   name: string;
   code: string;
+  subdomain?: string | null;
+  branchUrl?: string;
   isMainBranch: boolean;
   isActive: boolean;
   city?: string;
   state?: string;
   branchAdmin?: { id: string; name: string; email: string } | null;
   employeeCount?: number;
+  userCount?: number;
   recordCount?: number;
 }
 
@@ -26,6 +29,11 @@ export interface AuthoritativeBranchContext {
   canAccessAllBranches: boolean;
   branchId: string | null;
   branchRole: 'MAIN_ADMIN' | 'BRANCH_ADMIN' | 'EMPLOYEE';
+  primaryDomain?: string;
+  hostMode?: string;
+  hostBranchId?: string | null;
+  hostBranchSubdomain?: string | null;
+  hostBranchName?: string | null;
 }
 
 interface BranchState {
@@ -84,13 +92,16 @@ export const useBranchStore = create<BranchState>((set, get) => ({
         let nextSelected = 'ALL';
 
         if (ctx.canAccessAllBranches) {
-          // Restore Main Admin's previously selected branch ONLY if it still exists and is active
+          // Restore Main Admin's previously selected branch ONLY if it still exists and is active.
+          // If no selection is saved yet and Main Admin opened a specific branch subdomain, default to that host branch.
           const saved =
             typeof sessionStorage !== 'undefined'
               ? sessionStorage.getItem(storageKeyForOrg(ctx.organizationId))
               : null;
           if (saved && saved !== 'ALL' && activeBranches.some((b) => String(b._id) === saved)) {
             nextSelected = saved;
+          } else if (!saved && ctx.hostBranchId && activeBranches.some((b) => String(b._id) === String(ctx.hostBranchId))) {
+            nextSelected = String(ctx.hostBranchId);
           } else {
             nextSelected = 'ALL';
             if (typeof sessionStorage !== 'undefined') {

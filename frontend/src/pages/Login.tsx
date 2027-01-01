@@ -109,6 +109,44 @@ export default function Login() {
   const [success, setSuccess] = useState('');
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [hostPortal, setHostPortal] = useState<{
+    status: 'main_domain' | 'active_branch' | 'disabled_branch' | 'unknown_subdomain' | 'invalid_host';
+    branchName?: string | null;
+    subdomain?: string | null;
+    primaryDomain?: string;
+    error?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .get('/branches/resolve-host')
+      .then((res) => {
+        if (!active) return;
+        setHostPortal({
+          status: res.data?.status || 'main_domain',
+          branchName: res.data?.branchName || null,
+          subdomain: res.data?.subdomain || null,
+          primaryDomain: res.data?.primaryDomain || 'novaleadnexa.in'
+        });
+      })
+      .catch((err) => {
+        if (!active) return;
+        const d = err?.response?.data;
+        if (d?.status === 'unknown_subdomain' || d?.status === 'disabled_branch' || d?.status === 'invalid_host') {
+          setHostPortal({
+            status: d.status,
+            subdomain: d.subdomain || null,
+            primaryDomain: d.primaryDomain || 'novaleadnexa.in',
+            error: d.error || 'This branch portal is unavailable.'
+          });
+          setError(d.error || 'This branch portal is unavailable.');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     // Ensure clean, light background on login screen
@@ -434,7 +472,7 @@ export default function Login() {
       <div className="w-full max-w-md bg-white border border-slate-200/80 p-8 rounded-2xl shadow-xl shadow-slate-200/50 relative z-10 text-slate-800 transition-all duration-300">
 
         {/* Logo */}
-        <div className="flex items-center justify-center mb-8">
+        <div className="flex flex-col items-center justify-center mb-8 gap-2.5">
           <img 
             src={resolveFileUrl(branding?.logoUrl) || loginLogo} 
             alt={branding?.name || "novaleadnexa"} 
@@ -443,6 +481,12 @@ export default function Login() {
               e.currentTarget.src = loginLogo;
             }}
           />
+          {hostPortal?.status === 'active_branch' && hostPortal.branchName && (
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 border border-indigo-200/80 text-indigo-700 text-xs font-semibold">
+              <Icons.GitBranch className="w-3.5 h-3.5 text-indigo-600" />
+              <span>{hostPortal.branchName} Portal</span>
+            </div>
+          )}
         </div>
 
         {/* Alert banners */}

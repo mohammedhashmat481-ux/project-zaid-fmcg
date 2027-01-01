@@ -4,6 +4,7 @@ import Organization from '../models/Organization';
 import Branch from '../models/Branch';
 import { serverCache } from '../utils/cache';
 import { isRequesterAdmin } from './authorization';
+import { invalidateBranchHostCache } from '../utils/branchHost';
 
 export type BranchRoleTier = 'MAIN_ADMIN' | 'BRANCH_ADMIN' | 'EMPLOYEE';
 
@@ -27,6 +28,7 @@ export const invalidateBranchContextCache = (orgId: string, userId?: string): vo
   serverCache.invalidatePattern(`branch:ctx:${orgId}:`);
   serverCache.invalidatePattern(`branch:list:${orgId}:`);
   serverCache.invalidatePattern(`meta:hierarchy:${orgId}:`);
+  invalidateBranchHostCache();
   if (userId) {
     serverCache.delete(`auth:user-meta:${orgId}:${userId}`);
     serverCache.delete(`auth:active:${orgId}:${userId}`);
