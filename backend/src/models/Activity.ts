@@ -4,6 +4,7 @@ export interface IActivity {
   _id?: string;
   id?: string;
   organizationId: any;
+  branchId?: any;
   recordId: any;
   userId: any;
   type: 'create' | 'edit' | 'delete' | 'comment' | 'mention' | 'attachment' | 'status_change' | 'assignment';
@@ -21,6 +22,7 @@ export interface IActivity {
 const mappings: FieldMapping[] = [
   { dbColumn: 'id', jsField: 'id' },
   { dbColumn: 'organization_id', jsField: 'organizationId' },
+  { dbColumn: 'branch_id', jsField: 'branchId' },
   { dbColumn: 'record_id', jsField: 'recordId' },
   { dbColumn: 'user_id', jsField: 'userId' },
   { dbColumn: 'type', jsField: 'type' },

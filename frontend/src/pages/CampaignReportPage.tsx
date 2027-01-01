@@ -4,6 +4,7 @@ import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import * as Icons from 'lucide-react';
 import api from '../services/api';
 import { useToastStore } from '../store/toastStore';
+import { useBranchStore } from '../store/branchStore';
 import {
   exportCampaignMatrixXLSX,
   exportCampaignKPIDataset,
@@ -123,6 +124,7 @@ interface CampaignReportPageProps {
 export default function CampaignReportPage({ initialPeriod = 'daily' }: CampaignReportPageProps) {
   const navigate = useNavigate();
   const { showToast } = useToastStore();
+  const selectedBranchId = useBranchStore((s) => s.selectedBranchId);
 
   const [period, setPeriod] = useState<PeriodType>(initialPeriod);
   const [selectedMetric, setSelectedMetric] = useState<MetricKey>('callsMade'); // Card 5 default active like Image 5!
@@ -166,7 +168,7 @@ export default function CampaignReportPage({ initialPeriod = 'daily' }: Campaign
   const forceRefreshRef = useRef<boolean>(false);
 
   const { data: usersList = [] } = useQuery<any[]>({
-    queryKey: ['users-dropdown'],
+    queryKey: ['users-dropdown', selectedBranchId],
     queryFn: async () => (await api.get('/auth/users?purpose=dropdown').catch(() => ({ data: [] }))).data || [],
     staleTime: 5 * 60 * 1000,
     placeholderData: keepPreviousData
@@ -243,7 +245,7 @@ export default function CampaignReportPage({ initialPeriod = 'daily' }: Campaign
 
   // Fast React Query with client & server cache (60s staleTime)
   const { data: matrixResponse, isLoading: loading, refetch: refetchMatrixReport } = useQuery({
-    queryKey: ['campaign-matrix-report', period, selectedCampaign, fromDate, toDate, selectedMonth, selectedYear, selectedUser, selectedRole],
+    queryKey: ['campaign-matrix-report', selectedBranchId, period, selectedCampaign, fromDate, toDate, selectedMonth, selectedYear, selectedUser, selectedRole],
     queryFn: async () => {
       const shouldRefresh = forceRefreshRef.current;
       forceRefreshRef.current = false;

@@ -4,6 +4,7 @@ import ModuleDefinition from '../models/ModuleDefinition';
 import CustomRecord from '../models/CustomRecord';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
+import { resolveAuthorizedBranchFilter } from '../middleware/branchScope';
 import { HierarchyService } from '../utils/hierarchy';
 import { serverCache } from '../utils/cache';
 
@@ -30,7 +31,17 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const searchCacheKey = `gsearch:${orgId}:${req.user?.id || 'anon'}:${cleanQ.toLowerCase()}`;
+    // Validate optional ?branchId= and enforce branch isolation on global search
+    const branchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.query.branchId ? String(req.query.branchId) : undefined
+    );
+    if (!branchFilter.allowed) {
+      res.status(branchFilter.status || 403).json({ error: branchFilter.error || 'Access denied: Cross-branch search is forbidden.' });
+      return;
+    }
+
+    const searchCacheKey = `gsearch:${orgId}:${req.user?.id || 'anon'}:b:${branchFilter.branchId || 'all'}:${cleanQ.toLowerCase()}`;
     const cachedSearch = serverCache.get(searchCacheKey);
     if (cachedSearch) {
       res.setHeader('X-Cache', 'HIT');
@@ -58,6 +69,7 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
         const exactQuery: Record<string, any> = {
           organizationId: orgId,
           moduleId: leadMod._id || leadMod.id,
+          ...(branchFilter.branchId ? { branchId: branchFilter.branchId } : {}),
           $or: isNumericOnly
             ? [{ 'data.leadNo': cleanQ }, { 'data.leadNumber': cleanQ }]
             : [{ 'lower(data.dataCode)': cleanQ.toLowerCase() }, { 'data.dataCode': cleanQ }, { 'data.leadNo': cleanQ }]
@@ -135,6 +147,7 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
       const searchQuery: Record<string, any> = {
         organizationId: orgId,
         moduleId: moduleDef._id || moduleDef.id,
+        ...(branchFilter.branchId ? { branchId: branchFilter.branchId } : {}),
         $or: matchConditions
       };
       if (String(moduleDef.apiPath || '').toLowerCase() === 'leads') {

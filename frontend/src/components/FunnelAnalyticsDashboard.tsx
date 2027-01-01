@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import * as Icons from 'lucide-react';
 import api from '../services/api';
+import { useBranchStore } from '../store/branchStore';
 
 type PeriodType = 'daily' | 'monthly' | 'annually';
 type MetricKey = 'callsMade' | 'hotLeads' | 'logins' | 'approved' | 'disbursed' | 'targetAchievement';
@@ -135,6 +136,7 @@ export default function FunnelAnalyticsDashboard({
   defaultPeriod = 'daily'
 }: FunnelAnalyticsDashboardProps) {
   const navigate = useNavigate();
+  const selectedBranchId = useBranchStore((s) => s.selectedBranchId);
 
   const normalizePeriod = (p: string): PeriodType => (p === 'annual' ? 'annually' : (p as PeriodType));
   const [period, setPeriod] = useState<PeriodType>(() => normalizePeriod(defaultPeriod));
@@ -178,7 +180,7 @@ export default function FunnelAnalyticsDashboard({
   const forceRefreshRef = useRef<boolean>(false);
 
   const { data: usersList = [] } = useQuery<any[]>({
-    queryKey: ['users-dropdown'],
+    queryKey: ['users-dropdown', selectedBranchId],
     queryFn: async () => (await api.get('/auth/users?purpose=dropdown').catch(() => ({ data: [] }))).data || [],
     staleTime: 5 * 60 * 1000,
     placeholderData: keepPreviousData
@@ -224,7 +226,7 @@ export default function FunnelAnalyticsDashboard({
 
   // Same exact endpoint & data source as Daily/Monthly/Annual Report
   const { data: matrixResponse, isLoading: loading, refetch } = useQuery({
-    queryKey: ['campaign-matrix-report', period, selectedCampaign, fromDate, toDate, selectedMonth, selectedYear, selectedUser, selectedRole],
+    queryKey: ['campaign-matrix-report', selectedBranchId, period, selectedCampaign, fromDate, toDate, selectedMonth, selectedYear, selectedUser, selectedRole],
     queryFn: async () => {
       const shouldRefresh = forceRefreshRef.current;
       forceRefreshRef.current = false;

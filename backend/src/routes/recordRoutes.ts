@@ -1,9 +1,11 @@
 import { Router, Request, Response } from 'express';
+import crypto from 'crypto';
 import ModuleDefinition from '../models/ModuleDefinition';
 import CustomRecord from '../models/CustomRecord';
 import Role from '../models/Role';
 import User from '../models/User';
 import Organization from '../models/Organization';
+import Branch from '../models/Branch';
 import Activity from '../models/Activity';
 import AuditLog from '../models/AuditLog';
 import Status from '../models/Status';
@@ -14,9 +16,10 @@ import { createNotification } from '../utils/notificationHelper';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
 import { requireAdmin, getRequesterRole, isAdminRoleName, isRequesterAdmin, hasMenuPermissionOrAdmin } from '../middleware/authorization';
+import { getBranchContext, resolveAuthorizedBranchFilter } from '../middleware/branchScope';
 import { HierarchyService } from '../utils/hierarchy';
 import { serverCache, CacheKeys, CacheInvalidators } from '../utils/cache';
-import { queryPg } from '../config/postgres';
+import { queryPg, withTransaction } from '../config/postgres';
 
 const router = Router();
 
@@ -44,7 +47,7 @@ const getCachedModuleDef = async (orgId: string, apiPath: string): Promise<any |
   return value;
 };
 
-// Cached helper for registered campaigns in an organization
+// Cached helper for registered campaigns in an organization (includes branchId for branch-aware filtering)
 const getCachedRegisteredCampaigns = async (orgId: string): Promise<any[]> => {
   const cacheKey = `campaigns:registered:${orgId}`;
   const { value } = await serverCache.getOrSet(cacheKey, 60, async () => {
@@ -53,7 +56,7 @@ const getCachedRegisteredCampaigns = async (orgId: string): Promise<any[]> => {
     return CustomRecord.find({
       organizationId: orgId,
       moduleId: campaignModule._id
-    }).select('_id data.campaignName data.name data.source createdAt').lean();
+    }).select('_id branchId data.campaignName data.name data.source createdAt').lean();
   });
   return value || [];
 };
@@ -167,8 +170,19 @@ router.get('/campaigns/allocation-stats', async (req: Request, res: Response): P
       return;
     }
 
+    const allocBranchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.query.branchId ? String(req.query.branchId) : undefined
+    );
+    if (!allocBranchFilter.allowed) {
+      res.status(allocBranchFilter.status || 403).json({
+        error: allocBranchFilter.error || 'Access denied: Cross-branch campaign stats are forbidden.'
+      });
+      return;
+    }
+
     const visibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
-    const scopeKey = visibility.isSuper ? 'all' : `u:${req.user?.id}:${visibility.allowedUserIds.length}`;
+    const scopeKey = `${visibility.isSuper ? 'all' : `u:${req.user?.id}:${visibility.allowedUserIds.length}`}:b:${allocBranchFilter.branchId || visibility.branchId || 'all'}`;
     const targetCampaign = (req.query.campaign || req.query.campaignName || '').toString().trim().toLowerCase();
     
     const cacheKey = `campaigns:alloc-stats:${orgId}:${scopeKey}:${targetCampaign || '__all__'}`;
@@ -193,6 +207,10 @@ router.get('/campaigns/allocation-stats', async (req: Request, res: Response): P
     try {
       const sqlParams: any[] = [orgId, moduleId];
       let whereSql = `WHERE organization_id = $1 AND module_id = $2`;
+      if (allocBranchFilter.branchId) {
+        sqlParams.push(allocBranchFilter.branchId);
+        whereSql += ` AND branch_id = $${sqlParams.length}`;
+      }
       const hierSql = HierarchyService.buildSqlFilter(visibility, sqlParams);
       if (hierSql) {
         whereSql += ` AND ${hierSql}`;
@@ -495,12 +513,28 @@ router.post('/leads/recover-deleted', requireAdmin, async (req: Request, res: Re
   }
 });
 
-// ── Lead Bulk Import Endpoint (Organization Admin Only) ───────────────────────
-router.post('/leads/bulk-import', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+// ── Lead Bulk Import Endpoint (Organization Main Admin OR Branch Admin strictly within own branch) ──
+router.post('/leads/bulk-import', async (req: Request, res: Response): Promise<void> => {
   try {
+    const importCtx = await getBranchContext(req);
+    const importIsOrgAdmin = Boolean(importCtx?.canAccessAllBranches && (await isRequesterAdmin(req)));
+    const importIsBranchAdmin = Boolean(importCtx?.isBranchAdmin && importCtx.branchId);
+    if (!importIsOrgAdmin && !importIsBranchAdmin) {
+      res.status(403).json({ error: 'Access denied: Administrator privileges are required for bulk import.' });
+      return;
+    }
+
     const orgId = req.organizationId;
     const userId = req.user?.id;
     const { leads, campaignName, defaultStatus, assignedTo, columnMapping } = req.body;
+
+    // Resolve authorized branch ownership for bulk import (never trust client-supplied cross-branch ID)
+    const importBranch = await resolveAuthorizedBranchFilter(req, req.body.branchId ? String(req.body.branchId) : undefined);
+    if (!importBranch.allowed) {
+      res.status(403).json({ error: importBranch.error || 'Access denied: Invalid branch for bulk import.' });
+      return;
+    }
+    const importBranchId = importBranch.branchId;
 
     if (!Array.isArray(leads) || leads.length === 0) {
       res.status(400).json({ error: 'Leads array is required and cannot be empty.' });
@@ -557,6 +591,7 @@ router.post('/leads/bulk-import', requireAdmin, async (req: Request, res: Respon
       recordsToCreate.push({
         organizationId: orgId,
         moduleId: leadModule._id,
+        branchId: importBranchId,
         createdBy: userId,
         updatedBy: userId,
         data: {
@@ -593,11 +628,12 @@ router.post('/leads/bulk-import', requireAdmin, async (req: Request, res: Respon
 
     await AuditLog.create({
       organizationId: orgId,
+      branchId: importBranchId,
       userId: String(userId),
       action: 'lead.bulk_import',
       resource: 'Leads',
       resourceId: String(leadModule._id),
-      newValue: { count: inserted.length, campaignName }
+      newValue: { count: inserted.length, campaignName, branchId: importBranchId }
     });
 
     CacheInvalidators.invalidateDashboard(orgId!);
@@ -614,9 +650,25 @@ router.post('/leads/bulk-import', requireAdmin, async (req: Request, res: Respon
   }
 });
 
-// ── Lead Delete Preview Endpoint (Organization Admin Only) ────────────────────
-router.get('/leads/delete-preview', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+// ── Lead Delete Preview Endpoint (Organization Main Admin OR Branch Admin strictly within own branch) ──
+router.get('/leads/delete-preview', async (req: Request, res: Response): Promise<void> => {
   try {
+    const prevCtx = await getBranchContext(req);
+    const prevIsOrgAdmin = Boolean(prevCtx?.canAccessAllBranches && (await isRequesterAdmin(req)));
+    const prevIsBranchAdmin = Boolean(prevCtx?.isBranchAdmin && prevCtx.branchId);
+    if (!prevIsOrgAdmin && !prevIsBranchAdmin) {
+      res.status(403).json({ error: 'Access denied: Administrator privileges are required.' });
+      return;
+    }
+    const prevBranchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.query.branchId ? String(req.query.branchId) : undefined
+    );
+    if (!prevBranchFilter.allowed) {
+      res.status(prevBranchFilter.status || 403).json({ error: prevBranchFilter.error || 'Access denied.' });
+      return;
+    }
+
     const orgId = req.organizationId;
     const leadModule = await ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' });
     if (!leadModule) {
@@ -672,8 +724,10 @@ router.get('/leads/delete-preview', requireAdmin, async (req: Request, res: Resp
 
     const query: Record<string, any> = {
       organizationId: orgId,
-      moduleId: leadModule._id
+      moduleId: leadModule._id,
+      ...(prevBranchFilter.branchId ? { branchId: prevBranchFilter.branchId } : {})
     };
+    await HierarchyService.modifyRecordQuery(query, req.user as any, orgId!);
 
     const conditions: any[] = [actualLeadFilter];
     if (campaignName) {
@@ -793,9 +847,25 @@ router.get('/leads/delete-preview', requireAdmin, async (req: Request, res: Resp
   }
 });
 
-// ── Lead Bulk Delete Endpoint (Organization Admin Only) ───────────────────────
-router.post('/leads/bulk-delete', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+// ── Lead Bulk Delete Endpoint (Organization Main Admin OR Branch Admin strictly within own branch) ──
+router.post('/leads/bulk-delete', async (req: Request, res: Response): Promise<void> => {
   try {
+    const delCtx = await getBranchContext(req);
+    const delIsOrgAdmin = Boolean(delCtx?.canAccessAllBranches && (await isRequesterAdmin(req)));
+    const delIsBranchAdmin = Boolean(delCtx?.isBranchAdmin && delCtx.branchId);
+    if (!delIsOrgAdmin && !delIsBranchAdmin) {
+      res.status(403).json({ error: 'Access denied: Administrator privileges are required.' });
+      return;
+    }
+    const delBranchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.body.branchId ? String(req.body.branchId) : undefined
+    );
+    if (!delBranchFilter.allowed) {
+      res.status(delBranchFilter.status || 403).json({ error: delBranchFilter.error || 'Access denied.' });
+      return;
+    }
+
     const orgId = req.organizationId;
     const userId = req.user?.id;
     const { leadIds, filters, deleteAllMatching } = req.body;
@@ -814,8 +884,10 @@ router.post('/leads/bulk-delete', requireAdmin, async (req: Request, res: Respon
 
     const query: Record<string, any> = {
       organizationId: orgId,
-      moduleId: leadModule._id
+      moduleId: leadModule._id,
+      ...(delBranchFilter.branchId ? { branchId: delBranchFilter.branchId } : {})
     };
+    await HierarchyService.modifyRecordQuery(query, req.user as any, orgId!);
 
     if (Array.isArray(leadIds) && leadIds.length > 0) {
       query._id = { $in: leadIds };
@@ -959,6 +1031,17 @@ router.post('/leads/bulk-delete', requireAdmin, async (req: Request, res: Respon
 router.get('/leads/filters-meta', async (req: Request, res: Response): Promise<void> => {
   try {
     const orgId = req.organizationId;
+    const metaBranchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.query.branchId ? String(req.query.branchId) : undefined
+    );
+    if (!metaBranchFilter.allowed) {
+      res.status(metaBranchFilter.status || 403).json({
+        error: metaBranchFilter.error || 'Access denied: Cross-branch filter metadata is forbidden.'
+      });
+      return;
+    }
+
     const leadModule = await ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' });
     if (!leadModule) {
       res.status(200).json({ campaigns: [], statuses: [], sources: [], totalLeads: 0 });
@@ -1099,28 +1182,36 @@ router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promi
     }
 
     // Validate EVERY target agent belongs to req.organizationId and is active
-    // (blocks nonexistent agents and cross-organization user assignments)
+    // (blocks nonexistent agents, cross-organization assignments, and cross-branch assignments)
+    const assignBranchCtx = await getBranchContext(req);
+    const assignBranchFilter = await resolveAuthorizedBranchFilter(req, req.body.branchId ? String(req.body.branchId) : undefined);
+    if (!assignBranchFilter.allowed) {
+      res.status(403).json({ error: assignBranchFilter.error || 'Access denied: Invalid target branch.' });
+      return;
+    }
+
     const orgUsers = await User.find({ organizationId: orgId, isActive: { $ne: false } })
-      .select('_id firstName lastName email userCode')
+      .select('_id firstName lastName email userCode branchId')
       .lean();
 
-    const userLookup = new Map<string, { id: string; canonicalName: string }>();
+    const userLookup = new Map<string, { id: string; canonicalName: string; branchId: string | null }>();
     orgUsers.forEach((u: any) => {
       const uid = String(u._id || u.id);
       const canonicalName = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email;
-      const entry = { id: uid, canonicalName };
+      const entry = { id: uid, canonicalName, branchId: u.branchId ? String(u.branchId) : null };
       userLookup.set(uid.toLowerCase(), entry);
       if (canonicalName) userLookup.set(canonicalName.toLowerCase(), entry);
       if (u.email) userLookup.set(String(u.email).trim().toLowerCase(), entry);
       if (u.userCode) userLookup.set(String(u.userCode).trim().toLowerCase(), entry);
     });
 
-    const visibility = requesterIsAdmin
-      ? { isSuper: true, allowedUserIds: [] as string[], tokenArray: [] as string[] }
+    const visibility = requesterIsAdmin && assignBranchCtx?.canAccessAllBranches
+      ? { isSuper: true, isOrgWide: true, branchId: null, branchRole: assignBranchCtx.branchRole, allowedUserIds: [] as string[], tokenArray: [] as string[] }
       : await HierarchyService.getVisibilityScope(req.user as any, orgId);
     const allowedTeamSet = new Set(visibility.allowedUserIds.map((id) => String(id)));
 
     const cleanAgents: string[] = [];
+    const agentBranchMap = new Map<string, string | null>();
     for (const rawAgent of rawAgents) {
       const matched = userLookup.get(rawAgent.toLowerCase());
       if (!matched) {
@@ -1128,6 +1219,15 @@ router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promi
           error: `Invalid or unauthorized target employee '${rawAgent}': employee does not belong to your organization or is inactive.`
         });
         return;
+      }
+      // Strict branch containment: non-Main-Admin callers can ONLY assign to employees within their own branch
+      if (assignBranchCtx && !assignBranchCtx.canAccessAllBranches && assignBranchCtx.branchId) {
+        if (String(matched.branchId || '') !== String(assignBranchCtx.branchId)) {
+          res.status(403).json({
+            error: `Access denied: Cannot bulk-assign campaign leads to '${matched.canonicalName}' in another branch.`
+          });
+          return;
+        }
       }
       // Non-admin authorized Team Leads / Managers may ONLY assign to themselves or their reporting subordinates
       if (!requesterIsAdmin && !visibility.isSuper && !allowedTeamSet.has(matched.id)) {
@@ -1137,6 +1237,7 @@ router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promi
         return;
       }
       cleanAgents.push(matched.canonicalName);
+      agentBranchMap.set(matched.canonicalName, matched.branchId || assignBranchFilter.branchId || null);
     }
 
     const leadModule = await ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' });
@@ -1470,6 +1571,7 @@ router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promi
       recordsToCreate.push({
         organizationId: orgId,
         moduleId: leadModule._id,
+        branchId: agentBranchMap.get(assignedAgent) || assignBranchFilter.branchId || null,
         createdBy: userId,
         updatedBy: userId,
         data: {
@@ -1551,11 +1653,12 @@ router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promi
       userAgent
     });
 
-    // Generate notifications for assigned agents
+    // Generate branch-aware notifications for assigned agents
     for (const [agentName, count] of Object.entries(agentCounts)) {
       if (count > 0) {
         await createNotification({
           organizationId: orgId,
+          branchId: agentBranchMap.get(agentName) || assignBranchFilter.branchId || null,
           recipient: agentName,
           title: 'Campaign Leads Allocated',
           message: `${count} lead(s) from campaign '${campaignName}' were allocated to you.`,
@@ -1791,7 +1894,18 @@ router.get('/campaigns/my-campaigns', async (req: Request, res: Response): Promi
       return;
     }
 
-    const userScopeKey = `${userId}:${req.user?.roleId || 'role'}`;
+    const myCampBranchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.query.branchId ? String(req.query.branchId) : undefined
+    );
+    if (!myCampBranchFilter.allowed) {
+      res.status(myCampBranchFilter.status || 403).json({
+        error: myCampBranchFilter.error || 'Access denied: Cross-branch campaign access is forbidden.'
+      });
+      return;
+    }
+
+    const userScopeKey = `${userId}:${req.user?.roleId || 'role'}:b:${myCampBranchFilter.branchId || 'all'}`;
     const cacheKey = CacheKeys.campaigns(orgId, userScopeKey);
     const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
 
@@ -1800,10 +1914,15 @@ router.get('/campaigns/my-campaigns', async (req: Request, res: Response): Promi
       45,
       async () => {
         // 1. Get registered campaigns (cached) & leads module in parallel
-        const [campaignRecords, leadModule] = await Promise.all([
+        const [allCampaignRecords, leadModule] = await Promise.all([
           getCachedRegisteredCampaigns(orgId),
           getCachedModuleDef(orgId, 'leads')
         ]);
+
+        // Filter registered campaigns to the caller's branch (plus org-wide branchId=null shared campaigns)
+        const campaignRecords = myCampBranchFilter.branchId
+          ? allCampaignRecords.filter((c: any) => !c.branchId || String(c.branchId) === myCampBranchFilter.branchId)
+          : allCampaignRecords;
 
         const registeredCampaignNames = new Set(
           campaignRecords.map((c: any) => {
@@ -1816,8 +1935,8 @@ router.get('/campaigns/my-campaigns', async (req: Request, res: Response): Promi
           return [];
         }
 
-        // Hierarchy-aware scoping:
-        const subIds = await HierarchyService.getSubordinateUserIds(String(userId), String(orgId));
+        // Hierarchy-aware scoping (strictly within branch when assigned):
+        const subIds = await HierarchyService.getSubordinateUserIds(String(userId), String(orgId), myCampBranchFilter.branchId);
         const scopeUserIds = Array.from(new Set([String(userId), ...subIds]));
         const scopeUsers = await User.find({ _id: { $in: scopeUserIds }, organizationId: orgId }).select('_id firstName lastName email userCode');
 
@@ -1851,6 +1970,13 @@ router.get('/campaigns/my-campaigns', async (req: Request, res: Response): Promi
           return [];
         }
 
+        const myCampParams: any[] = [orgId, leadModule._id || leadModule.id, tokenArray];
+        let myCampBranchClause = '';
+        if (myCampBranchFilter.branchId) {
+          myCampParams.push(myCampBranchFilter.branchId);
+          myCampBranchClause = ` AND branch_id = $${myCampParams.length}`;
+        }
+
         // Direct Index-Only Scan via covering index idx_cr_org_mod_mycamp_cover
         // (Zero heap fetches / zero JSONB parsing: 1,065ms-1,811ms -> <30ms)
         const aggSql = `
@@ -1869,10 +1995,11 @@ router.get('/campaigns/my-campaigns', async (req: Request, res: Response): Promi
           WHERE organization_id = $1
             AND module_id = $2
             AND lower(trim(COALESCE(NULLIF(data->>'assignedTo', ''), NULLIF(data->>'telecaller', ''), ''))) = ANY($3::text[])
+            ${myCampBranchClause}
           GROUP BY 1, 2
         `;
 
-        const rows = await queryPg(aggSql, [orgId, leadModule._id || leadModule.id, tokenArray]);
+        const rows = await queryPg(aggSql, myCampParams);
 
         const canonicalCampByLower = new Map<string, any>();
         campaignRecords.forEach((c: any) => {
@@ -2007,13 +2134,27 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
     const ownerScope: 'all' | 'mine' | 'team' =
       rawOwnerScope === 'mine' ? 'mine' : (rawOwnerScope === 'team' ? 'team' : 'all');
 
-    const detailsCacheKey = CacheKeys.campaignDetails(orgId!, `${userId}:${ownerScope}:${decodedCampaignName}:${page}:${limit}:${tabLower}:${search}:${isAll}`);
+    const detailsBranchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.query.branchId ? String(req.query.branchId) : undefined
+    );
+    if (!detailsBranchFilter.allowed) {
+      res.status(detailsBranchFilter.status || 403).json({
+        error: detailsBranchFilter.error || 'Access denied: Cross-branch campaign detail access is forbidden.'
+      });
+      return;
+    }
+
+    const detailsCacheKey = CacheKeys.campaignDetails(orgId!, `${userId}:${ownerScope}:b:${detailsBranchFilter.branchId || 'all'}:${decodedCampaignName}:${page}:${limit}:${tabLower}:${search}:${isAll}`);
 
     // Cached lookups for leads module & registered campaigns (avoids repeated regex scans)
-    const [leadModule, registeredCampaignRecords] = await Promise.all([
+    const [leadModule, allRegisteredCampaignRecords] = await Promise.all([
       getCachedModuleDef(orgId!, 'leads'),
       getCachedRegisteredCampaigns(orgId!)
     ]);
+    const registeredCampaignRecords = detailsBranchFilter.branchId
+      ? allRegisteredCampaignRecords.filter((c: any) => !c.branchId || String(c.branchId) === detailsBranchFilter.branchId)
+      : allRegisteredCampaignRecords;
     const moduleId = leadModule?._id || leadModule?.id;
 
     const escName = decodedCampaignName.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
@@ -2051,6 +2192,12 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
       if (moduleId) {
         baseParams.push(moduleId);
         baseConds.push(`module_id = $${baseParams.length}`);
+      }
+
+      // Enforce branch isolation on campaign details
+      if (detailsBranchFilter.branchId) {
+        baseParams.push(detailsBranchFilter.branchId);
+        baseConds.push(`branch_id = $${baseParams.length}`);
       }
 
       // Apply owner scoping whenever not doing an unscoped full export (?all=true without mine/team filter)
@@ -2809,9 +2956,26 @@ export function getStatusSynonyms(statusVal: string): string[] {
 // Regex matching official Lead Pipeline Stages (strictly excludes Campaign telecalling contacts)
 export const PIPELINE_LEAD_STATUS_REGEX = '^(HOT(\\s+LEADS?)?|WARM(\\s+LEADS?)?|COOL(\\s+LEADS?)?|GIVEN\\s+LOGIN|LOGIN|CE[BD]IL(\\s+PENDING)?|DOC(UMENT)?S?(\\s+PENDING)?|PROPOSAL|APPROVALS?(\\s+PENDING)?|NEGOTIATION|APPROVED(\\s+BUT\\s+NOT\\s+DISBU(RS|S)E?D?)?|DISBU(RS|S)E?D?|REJECT(ED)?|FOLLOW[- ]?UP|DROP(PED)?|PENDING|INK\\s*WORLDWIDE)$';
 
-// Get accurate per-agent lead counts across all leads (Organization Admin Only — must be registered before /:apiPath/:id)
-router.get('/transfer/lead-counts', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+// Get accurate per-agent lead counts across all leads (Main Admin org-wide or filtered; Branch Admin strictly own branch)
+router.get('/transfer/lead-counts', async (req: Request, res: Response): Promise<void> => {
   try {
+    const cntCtx = await getBranchContext(req);
+    const cntIsOrgAdmin = Boolean(cntCtx?.canAccessAllBranches && (await isRequesterAdmin(req)));
+    const cntIsBranchAdmin = Boolean(cntCtx?.isBranchAdmin && cntCtx.branchId);
+    if (!cntIsOrgAdmin && !cntIsBranchAdmin) {
+      res.status(403).json({ error: 'Access denied: Administrator privileges are required.' });
+      return;
+    }
+
+    const cntBranchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.query.branchId ? String(req.query.branchId) : undefined
+    );
+    if (!cntBranchFilter.allowed) {
+      res.status(cntBranchFilter.status || 403).json({ error: cntBranchFilter.error || 'Access denied.' });
+      return;
+    }
+
     const moduleDef = await ModuleDefinition.findOne({
       organizationId: req.organizationId,
       apiPath: 'leads'
@@ -2823,9 +2987,18 @@ router.get('/transfer/lead-counts', requireAdmin, async (req: Request, res: Resp
     }
 
     const allowedStatusesLower = await getRealLeadStatusesLower(req.organizationId);
+    const countParams: any[] = [req.organizationId, moduleDef._id, allowedStatusesLower];
+    let countBranchSql = '';
+    if (cntBranchFilter.branchId) {
+      countParams.push(cntBranchFilter.branchId);
+      countBranchSql = ` AND branch_id = $${countParams.length}`;
+    }
 
     const [users, rows] = await Promise.all([
-      User.find({ organizationId: req.organizationId })
+      User.find({
+        organizationId: req.organizationId,
+        ...(cntBranchFilter.branchId ? { branchId: cntBranchFilter.branchId } : {})
+      })
         .select('_id firstName lastName name email')
         .lean(),
       queryPg(
@@ -2836,12 +3009,13 @@ router.get('/transfer/lead-counts', requireAdmin, async (req: Request, res: Resp
          FROM custom_records
          WHERE organization_id = $1
            AND module_id = $2
+           ${countBranchSql}
            AND (
              LOWER(TRIM(data->>'status')) = ANY($3::text[])
              OR ((data->>'leadStatus') IS NOT NULL AND (data->>'leadStatus') <> '' AND LOWER(TRIM(data->>'leadStatus')) = ANY($3::text[]))
            )
          GROUP BY 1, 2`,
-        [req.organizationId, moduleDef._id, allowedStatusesLower]
+        countParams
       )
     ]);
 
@@ -2877,9 +3051,18 @@ router.get('/transfer/lead-counts', requireAdmin, async (req: Request, res: Resp
   }
 });
 
-// Transfer leads between agents (Organization Admin Only — strictly same-organization validated & audited)
-router.post('/transfer/leads', requireAdmin, async (req: Request, res: Response): Promise<void> => {
+// Transfer leads between agents (Organization Main Admin OR Branch Admin strictly within own branch; cross-branch requires Main Admin)
+router.post('/transfer/leads', async (req: Request, res: Response): Promise<void> => {
   try {
+    const branchCtx = await getBranchContext(req);
+    const requesterIsAdmin = await isRequesterAdmin(req);
+    const isOrgWideAdmin = Boolean(branchCtx?.canAccessAllBranches && requesterIsAdmin);
+    const isBranchAdmin = Boolean(branchCtx?.isBranchAdmin && branchCtx.branchId);
+    if (!isOrgWideAdmin && !isBranchAdmin) {
+      res.status(403).json({ error: 'Access denied: Administrator privileges are required to transfer leads.' });
+      return;
+    }
+
     const { fromAgentId, fromAgentName, fromAgentEmail, toAgentId, toAgentName } = req.body;
 
     if (!fromAgentId || !toAgentId || !fromAgentName || !toAgentName) {
@@ -2895,9 +3078,10 @@ router.post('/transfer/leads', requireAdmin, async (req: Request, res: Response)
     // Validate source agent belongs to caller's organization (prevents cross-organization transfer)
     let resolvedFromName = String(fromAgentName).trim();
     let resolvedFromEmail = fromAgentEmail ? String(fromAgentEmail).trim() : '';
+    let fromBranchId: string | null = null;
     if (String(fromAgentId).toLowerCase() !== 'unassigned') {
       const fromUser = await User.findOne({ _id: fromAgentId, organizationId: req.organizationId })
-        .select('_id firstName lastName email')
+        .select('_id firstName lastName email branchId')
         .lean();
       if (!fromUser) {
         res.status(403).json({ error: 'Source agent does not belong to your organization.' });
@@ -2905,13 +3089,15 @@ router.post('/transfer/leads', requireAdmin, async (req: Request, res: Response)
       }
       resolvedFromName = `${fromUser.firstName || ''} ${fromUser.lastName || ''}`.trim() || resolvedFromName;
       resolvedFromEmail = fromUser.email || resolvedFromEmail;
+      fromBranchId = fromUser.branchId ? String(fromUser.branchId) : null;
     }
 
     // Validate destination agent belongs to caller's organization (prevents cross-organization transfer)
     let resolvedToName = String(toAgentName).trim();
+    let toBranchId: string | null = null;
     if (String(toAgentId).toLowerCase() !== 'unassigned') {
       const toUser = await User.findOne({ _id: toAgentId, organizationId: req.organizationId })
-        .select('_id firstName lastName email isActive')
+        .select('_id firstName lastName email isActive branchId')
         .lean();
       if (!toUser) {
         res.status(403).json({ error: 'Destination agent does not belong to your organization.' });
@@ -2922,6 +3108,27 @@ router.post('/transfer/leads', requireAdmin, async (req: Request, res: Response)
         return;
       }
       resolvedToName = `${toUser.firstName || ''} ${toUser.lastName || ''}`.trim() || resolvedToName;
+      toBranchId = toUser.branchId ? String(toUser.branchId) : null;
+    }
+
+    // Validate destination branch is active when transferring into a branch
+    if (toBranchId) {
+      const destBranch = await Branch.findOne({ _id: toBranchId, organizationId: req.organizationId, isActive: true })
+        .select('_id')
+        .lean();
+      if (!destBranch) {
+        res.status(400).json({ error: 'Cannot transfer leads into an inactive or invalid destination branch.' });
+        return;
+      }
+    }
+
+    // Enforce cross-branch transfer authorization: ONLY Organization Main Admin can transfer across branches
+    const isCrossBranch = Boolean(fromBranchId !== toBranchId && (fromBranchId || toBranchId));
+    if (isBranchAdmin) {
+      if (isCrossBranch || String(fromBranchId || '') !== String(branchCtx?.branchId || '') || String(toBranchId || '') !== String(branchCtx?.branchId || '')) {
+        res.status(403).json({ error: 'Access denied: Cross-branch lead transfers require Organization Main Admin authorization.' });
+        return;
+      }
     }
 
     const moduleDef = await ModuleDefinition.findOne({
@@ -2950,50 +3157,105 @@ router.post('/transfer/leads', requireAdmin, async (req: Request, res: Response)
       assignedToName: resolvedToName
     });
 
-    const updatedRows = await queryPg(
-      `UPDATE custom_records
-       SET data = data || $1::jsonb,
-           updated_by = $6,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE organization_id = $2
-         AND module_id = $3
-         AND (
-           LOWER(TRIM(COALESCE(data->>'assignedTo', ''))) = ANY($4::text[])
-           OR LOWER(TRIM(COALESCE(data->>'assignedToName', ''))) = ANY($4::text[])
-         )
-         AND (
-           LOWER(TRIM(data->>'status')) = ANY($5::text[])
-           OR ((data->>'leadStatus') IS NOT NULL AND (data->>'leadStatus') <> '' AND LOWER(TRIM(data->>'leadStatus')) = ANY($5::text[]))
-         )
-       RETURNING id`,
-      [patchJson, req.organizationId, moduleDef._id, sourceKeys, allowedStatusesLower, String(req.user?.id || '')]
-    );
-    const modifiedCount = updatedRows ? updatedRows.length : 0;
+    const transferParams: any[] = [
+      patchJson,
+      req.organizationId,
+      moduleDef._id,
+      sourceKeys,
+      allowedStatusesLower,
+      String(req.user?.id || ''),
+      toBranchId
+    ];
+    let branchGuardSql = '';
+    if (isBranchAdmin && branchCtx?.branchId) {
+      transferParams.push(branchCtx.branchId);
+      branchGuardSql = ` AND branch_id = $${transferParams.length}`;
+    } else if (fromBranchId) {
+      // Prevent same-name agent collisions across branches during Main Admin transfers
+      transferParams.push(fromBranchId);
+      branchGuardSql = ` AND (branch_id = $${transferParams.length} OR branch_id IS NULL)`;
+    }
 
-    // Create full Audit Log with oldValue, newValue, IP, and User-Agent
     const ipAddress = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
     const userAgent = req.headers['user-agent'] || '';
-    await AuditLog.create({
-      organizationId: req.organizationId,
-      userId: String(req.user?.id),
-      action: 'leads.transfer',
-      resource: 'leads',
-      resourceId: String(moduleDef._id),
-      oldValue: { fromAgentId, fromAgentName: resolvedFromName },
-      newValue: {
-        toAgentId,
-        toAgentName: resolvedToName,
-        modifiedCount,
-        transferredIdsSample: (updatedRows || []).slice(0, 50).map((r: any) => r.id)
-      },
-      ipAddress,
-      userAgent
+
+    // Atomic transaction: lock org transfer window, update leads, propagate branch_id to activities & documents, and log audit record together
+    let updatedIds: string[] = [];
+    await withTransaction(async (tx) => {
+      await tx.query(`SELECT id FROM organizations WHERE id = $1 FOR UPDATE`, [req.organizationId]);
+
+      const updatedRows = await tx.query(
+        `UPDATE custom_records
+         SET data = data || $1::jsonb,
+             branch_id = COALESCE($7, branch_id),
+             updated_by = $6,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE organization_id = $2
+           AND module_id = $3
+           AND (
+             LOWER(TRIM(COALESCE(data->>'assignedTo', ''))) = ANY($4::text[])
+             OR LOWER(TRIM(COALESCE(data->>'assignedToName', ''))) = ANY($4::text[])
+           )
+           AND (
+             LOWER(TRIM(data->>'status')) = ANY($5::text[])
+             OR ((data->>'leadStatus') IS NOT NULL AND (data->>'leadStatus') <> '' AND LOWER(TRIM(data->>'leadStatus')) = ANY($5::text[]))
+           )
+           ${branchGuardSql}
+         RETURNING id`,
+        transferParams
+      );
+      updatedIds = (updatedRows || []).map((r: any) => String(r.id));
+
+      // Preserve 100% of lead history & documents in destination branch during cross-branch transfers
+      if (updatedIds.length > 0 && toBranchId) {
+        await tx.query(
+          `UPDATE activities
+           SET branch_id = $1
+           WHERE organization_id = $2 AND record_id = ANY($3::text[])`,
+          [toBranchId, req.organizationId, updatedIds]
+        );
+        await tx.query(
+          `UPDATE documents
+           SET branch_id = $1, updated_at = CURRENT_TIMESTAMP
+           WHERE organization_id = $2 AND record_id = ANY($3::text[])`,
+          [toBranchId, req.organizationId, updatedIds]
+        );
+      }
+
+      const auditId = crypto.randomBytes(12).toString('hex');
+      await tx.query(
+        `INSERT INTO audit_logs (id, organization_id, branch_id, user_id, action, resource, resource_id, old_value, new_value, ip_address, user_agent, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, CURRENT_TIMESTAMP)`,
+        [
+          auditId,
+          req.organizationId,
+          toBranchId || fromBranchId || branchCtx?.branchId || null,
+          String(req.user?.id),
+          isCrossBranch ? 'leads.cross_branch_transfer' : 'leads.transfer',
+          'leads',
+          String(moduleDef._id),
+          JSON.stringify({ fromAgentId, fromAgentName: resolvedFromName, fromBranchId }),
+          JSON.stringify({
+            toAgentId,
+            toAgentName: resolvedToName,
+            toBranchId,
+            isCrossBranch,
+            modifiedCount: updatedIds.length,
+            transferredIdsSample: updatedIds.slice(0, 50)
+          }),
+          ipAddress,
+          userAgent
+        ]
+      );
     });
 
-    // Generate Notification for target agent
+    const modifiedCount = updatedIds.length;
+
+    // Generate branch-aware Notification for target agent
     if (modifiedCount > 0 && String(toAgentId).toLowerCase() !== 'unassigned') {
       await createNotification({
         organizationId: req.organizationId,
+        branchId: toBranchId || fromBranchId || branchCtx?.branchId || null,
         recipient: toAgentId || resolvedToName,
         title: 'Leads Transferred to You',
         message: `${modifiedCount} lead(s) were transferred to you from ${resolvedFromName}.`,
@@ -3049,12 +3311,21 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    // Validate optional ?branchId= filter against caller's branch authorization (skip for org-wide master modules)
+    const listBranchFilter = isMasterModule
+      ? { allowed: true, branchId: null as string | null }
+      : await resolveAuthorizedBranchFilter(req, req.query.branchId ? String(req.query.branchId) : undefined);
+    if (!listBranchFilter.allowed) {
+      res.status(403).json({ error: listBranchFilter.error || 'Access denied: Cross-branch query blocked.' });
+      return;
+    }
+
     // Build normalized single-flight cache key for unfiltered /records/leads (strip refresh param so refresh warms the canonical key)
     let leadsListCacheKey: string | null = null;
     let leadsVisibility: any = null;
     if (isLeadsPath && !search) {
       leadsVisibility = await HierarchyService.getVisibilityScope(req.user as any, req.organizationId!);
-      const scopeKey = leadsVisibility.isSuper ? 'super' : `${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}`;
+      const scopeKey = `${leadsVisibility.isSuper ? 'super' : `${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}`}:b:${listBranchFilter.branchId || leadsVisibility.branchId || 'all'}`;
       const normParams = new URLSearchParams();
       Object.keys(req.query)
         .filter((k) => k.toLowerCase() !== 'refresh')
@@ -3074,6 +3345,10 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       organizationId: req.organizationId,
       moduleId: moduleDef._id
     };
+
+    if (listBranchFilter.branchId) {
+      query.branchId = listBranchFilter.branchId;
+    }
 
     if (scope === 'own') {
       query.createdBy = req.user?.id;
@@ -3320,6 +3595,10 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       }
 
       const extraConds: string[] = [];
+      if (listBranchFilter.branchId) {
+        fastParams.push(listBranchFilter.branchId);
+        extraConds.push(`branch_id = $${fastParams.length}`);
+      }
       if (scope === 'own' && req.user?.id) {
         fastParams.push(String(req.user.id));
         extraConds.push(`created_by = $${fastParams.length}`);
@@ -3382,7 +3661,7 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
           )
           ${pipeStageBranch}
         )
-        SELECT r.id, r.organization_id, r.module_id, r.data, r.created_by, r.updated_by, r.created_at, r.updated_at
+        SELECT r.id, r.organization_id, r.branch_id, r.module_id, r.data, r.created_by, r.updated_by, r.created_at, r.updated_at
         FROM (
           SELECT id, created_at
           FROM matched
@@ -3465,6 +3744,7 @@ router.get('/:apiPath', async (req: Request, res: Response): Promise<void> => {
         _id: r.id,
         id: r.id,
         organizationId: r.organization_id,
+        branchId: r.branch_id || null,
         moduleId: r.module_id,
         data: r.data ? { ...r.data } : {},
         createdBy: (r.created_by && popUserMap.get(String(r.created_by))) || r.created_by,
@@ -3832,6 +4112,20 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
 
     const creatorId = String(req.user?.id);
 
+    // Resolve authorized branch ownership for created record (never trust client-supplied cross-branch ID)
+    const isMasterCreate = ['bankmasters', 'bankingpartners', 'departments', 'products'].includes(apiPath.toLowerCase());
+    const createBranch = isMasterCreate
+      ? { allowed: true, branchId: null as string | null }
+      : await resolveAuthorizedBranchFilter(
+          req,
+          req.body.branchId ? String(req.body.branchId) : (recordData?.branchId ? String(recordData.branchId) : undefined)
+        );
+    if (!createBranch.allowed) {
+      res.status(403).json({ error: createBranch.error || 'Access denied: Cannot create records in another branch.' });
+      return;
+    }
+    const recordBranchId = createBranch.branchId;
+
     // Multi-partner handling for Leads: If multiple business partners were selected, create separate lead records with unique lead numbers for each
     const rawPartners = recordData.businessPartner || recordData.bankPartner || recordData.bank || recordData.bankNames || '';
     let partnerList: string[] = [];
@@ -3869,6 +4163,7 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
         const newRec = await CustomRecord.create({
           organizationId: req.organizationId,
           moduleId: moduleDef._id,
+          branchId: recordBranchId,
           data: singleLeadData,
           createdBy: creatorId,
           updatedBy: creatorId
@@ -3878,6 +4173,7 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
         // Timeline Logging (Activity)
         await Activity.create({
           organizationId: req.organizationId,
+          branchId: recordBranchId,
           recordId: newRec._id,
           userId: creatorId,
           type: 'create',
@@ -3887,6 +4183,7 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
         // System Auditing
         await AuditLog.create({
           organizationId: req.organizationId,
+          branchId: recordBranchId,
           userId: creatorId,
           action: 'record.create',
           resource: moduleDef.name,
@@ -3894,11 +4191,12 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
           newValue: singleLeadData
         });
 
-        // Generate Notification if assignedTo is set
+        // Generate branch-aware Notification if assignedTo is set
         if (singleLeadData.assignedTo) {
           const name = `${singleLeadData.firstName || ''} ${singleLeadData.lastName || ''}`.trim() || moduleDef.singularLabel || 'Record';
           await createNotification({
             organizationId: req.organizationId,
+            branchId: recordBranchId,
             recipient: singleLeadData.assignedTo,
             title: `${moduleDef.singularLabel || 'Lead'} Assigned`,
             message: `${moduleDef.singularLabel || 'Lead'} '${name}' (${partner}) has been assigned to you.`,
@@ -3923,6 +4221,7 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
     const newRecord = await CustomRecord.create({
       organizationId: req.organizationId,
       moduleId: moduleDef._id,
+      branchId: recordBranchId,
       data: recordData,
       createdBy: creatorId,
       updatedBy: creatorId
@@ -3931,6 +4230,7 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
     // Timeline Logging (Activity)
     await Activity.create({
       organizationId: req.organizationId,
+      branchId: recordBranchId,
       recordId: newRecord._id,
       userId: creatorId,
       type: 'create',
@@ -3940,6 +4240,7 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
     // System Auditing
     await AuditLog.create({
       organizationId: req.organizationId,
+      branchId: recordBranchId,
       userId: creatorId,
       action: 'record.create',
       resource: moduleDef.name,
@@ -3947,11 +4248,12 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
       newValue: recordData
     });
 
-    // Generate Notification if assignedTo is set
+    // Generate branch-aware Notification if assignedTo is set
     if (recordData.assignedTo) {
       const name = `${recordData.firstName || ''} ${recordData.lastName || ''}`.trim() || moduleDef.singularLabel || 'Record';
       await createNotification({
         organizationId: req.organizationId,
+        branchId: recordBranchId,
         recipient: recordData.assignedTo,
         title: `${moduleDef.singularLabel || 'Lead'} Assigned`,
         message: `${moduleDef.singularLabel || 'Lead'} '${name}' has been assigned to you.`,
@@ -4087,6 +4389,21 @@ router.put('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
     if (!record) {
       res.status(404).json({ error: 'Record not found.' });
       return;
+    }
+
+    // Prevent unauthorized cross-branch reassignment on update
+    if (req.body.branchId !== undefined && String(req.body.branchId || '') !== String(record.branchId || '')) {
+      const updBranchCtx = await getBranchContext(req);
+      if (!updBranchCtx?.canAccessAllBranches) {
+        res.status(403).json({ error: 'Access denied: Only the Organization Main Admin can reassign a record to another branch.' });
+        return;
+      }
+      const nextBranch = await resolveAuthorizedBranchFilter(req, req.body.branchId ? String(req.body.branchId) : undefined);
+      if (!nextBranch.allowed) {
+        res.status(403).json({ error: nextBranch.error || 'Invalid target branch.' });
+        return;
+      }
+      record.branchId = nextBranch.branchId;
     }
 
     const oldValues = record.data instanceof Map ? Object.fromEntries(record.data) : record.data;
@@ -4285,6 +4602,7 @@ router.put('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
     if (changedFields.length > 0) {
       const activityDocs = changedFields.map((fieldName) => ({
         organizationId: req.organizationId,
+        branchId: record.branchId || null,
         recordId: record._id,
         userId: updaterId,
         type: fieldName === 'status' ? 'status_change' : 'edit',
@@ -4300,6 +4618,7 @@ router.put('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
     // System Audit Log
     await AuditLog.create({
       organizationId: req.organizationId,
+      branchId: record.branchId || null,
       userId: updaterId,
       action: 'record.update',
       resource: moduleDef.name,
@@ -4316,6 +4635,7 @@ router.put('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
     if (changedFields.includes('assignedTo') && updateData.assignedTo) {
       await createNotification({
         organizationId: req.organizationId,
+        branchId: record.branchId ? String(record.branchId) : null,
         recipient: updateData.assignedTo,
         title: `${moduleDef.singularLabel || 'Lead'} Assigned`,
         message: `${moduleDef.singularLabel || 'Lead'} '${recName}' was assigned to you by ${updaterName}.`,
@@ -4327,6 +4647,7 @@ router.put('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
     if (changedFields.includes('status') && record.data?.assignedTo) {
       await createNotification({
         organizationId: req.organizationId,
+        branchId: record.branchId ? String(record.branchId) : null,
         recipient: record.data.assignedTo,
         title: `${moduleDef.singularLabel || 'Lead'} Status Updated`,
         message: `Status of '${recName}' was updated to '${updateData.status}' by ${updaterName}.`,
@@ -4406,12 +4727,13 @@ router.delete('/:apiPath/:id', async (req: Request, res: Response): Promise<void
         const escCampName = deletedCampName.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
         const campRegex = new RegExp(`^\\s*${escCampName}\\s*$`, 'i');
 
-        // Delete only campaign assignment quota records for this campaign, NEVER touch leads!
+        // Delete only campaign assignment quota records for this campaign within the same branch, NEVER touch leads!
         const assignModule = await ModuleDefinition.findOne({ organizationId: req.organizationId, apiPath: 'campaignassignments' });
         if (assignModule) {
           await CustomRecord.deleteMany({
             organizationId: req.organizationId,
             moduleId: assignModule._id,
+            ...(record.branchId ? { branchId: record.branchId } : {}),
             $or: [
               { 'data.campaignName': campRegex },
               { 'data.campaign': campRegex }
@@ -4424,6 +4746,7 @@ router.delete('/:apiPath/:id', async (req: Request, res: Response): Promise<void
     // Audit logs
     await AuditLog.create({
       organizationId: req.organizationId,
+      branchId: record.branchId || null,
       userId: String(req.user?.id),
       action: 'record.delete',
       resource: moduleDef.name,
@@ -4485,7 +4808,8 @@ router.get('/:apiPath/:id/activities', async (req: Request, res: Response): Prom
 
     const activities = await Activity.find({
       organizationId: req.organizationId,
-      recordId: req.params.id
+      recordId: req.params.id,
+      ...(record.branchId ? { branchId: record.branchId } : {})
     })
     .populate('userId', 'firstName lastName email')
     .sort({ createdAt: -1 });

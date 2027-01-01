@@ -1,11 +1,21 @@
 import User from '../models/User';
 import Role from '../models/Role';
+import Organization from '../models/Organization';
+import Branch from '../models/Branch';
 import ModuleDefinition from '../models/ModuleDefinition';
 import { serverCache } from './cache';
 import { isAdminRoleName } from '../middleware/authorization';
 
 export interface VisibilityScope {
+  /** True for Main Admin (org-wide), Branch Admin (branch-wide), or legacy single-branch Admin */
   isSuper: boolean;
+  /** True ONLY for designated Main Admin or legacy single-branch Admin with 0 branches */
+  isOrgWide: boolean;
+  /** Non-null whenever caller is strictly isolated to a single branch */
+  branchId: string | null;
+  branchRole: 'MAIN_ADMIN' | 'BRANCH_ADMIN' | 'EMPLOYEE';
+  /** True when org has branches enabled, caller is not org-wide Main Admin, and caller has no assigned branch (default-deny) */
+  branchScopeMissing?: boolean;
   allowedUserIds: string[];
   tokenArray: string[];
 }
@@ -36,14 +46,19 @@ export class HierarchyService {
 
   public static async getSubordinateUserIds(
     userId: string,
-    orgId: string
+    orgId: string,
+    branchId?: string | null
   ): Promise<string[]> {
-    const cacheKey = `meta:hierarchy:${orgId}:subs:${userId}`;
+    const cacheKey = `meta:hierarchy:${orgId}:subs:${branchId || 'all'}:${userId}`;
     const cached = serverCache.get<string[]>(cacheKey);
     if (cached) return cached;
 
-    const allUsers = await User.find({ organizationId: orgId }).select('_id reportingManager');
-    
+    const userFilter: Record<string, any> = { organizationId: orgId };
+    if (branchId) {
+      userFilter.branchId = branchId;
+    }
+    const allUsers = await User.find(userFilter).select('_id reportingManager');
+
     const userMap = new Map<string, string[]>();
     allUsers.forEach((u: any) => {
       if (u.reportingManager) {
@@ -57,7 +72,7 @@ export class HierarchyService {
 
     const descendants: string[] = [];
     const queue: string[] = [userId.toString()];
-    
+
     while (queue.length > 0) {
       const current = queue.shift()!;
       const subs = userMap.get(current) || [];
@@ -79,7 +94,14 @@ export class HierarchyService {
   ): Promise<VisibilityScope> {
     // FAIL CLOSED: never elevate missing/anonymous user identity to Super Admin
     if (!reqUser || !reqUser.id || !orgId) {
-      return { isSuper: false, allowedUserIds: [], tokenArray: [] };
+      return {
+        isSuper: false,
+        isOrgWide: false,
+        branchId: null,
+        branchRole: 'EMPLOYEE',
+        allowedUserIds: [],
+        tokenArray: []
+      };
     }
     const scopeCacheKey = `meta:hierarchy:${orgId}:scope:${reqUser.id}:${reqUser.roleId || 'none'}`;
     const cachedScope = serverCache.get<VisibilityScope>(scopeCacheKey);
@@ -87,26 +109,122 @@ export class HierarchyService {
       return cachedScope;
     }
 
-    // Verify user belongs to orgId and read authoritative roleId
-    const dbUser = await User.findOne({ _id: reqUser.id, organizationId: orgId })
-      .select('_id roleId isActive')
-      .lean();
+    // Verify user belongs to orgId and read authoritative roleId, branchId, branchRole
+    const [dbUser, org, branchCount] = await Promise.all([
+      User.findOne({ _id: reqUser.id, organizationId: orgId })
+        .select('_id roleId isActive branchId branchRole')
+        .lean(),
+      Organization.findById(orgId)
+        .select('_id mainAdminUserId')
+        .lean(),
+      Branch.countDocuments({ organizationId: orgId })
+    ]);
+
     if (!dbUser || dbUser.isActive === false) {
-      return { isSuper: false, allowedUserIds: [], tokenArray: [] };
+      return {
+        isSuper: false,
+        isOrgWide: false,
+        branchId: null,
+        branchRole: 'EMPLOYEE',
+        allowedUserIds: [],
+        tokenArray: []
+      };
     }
 
-    const effectiveRoleId = dbUser.roleId || reqUser.roleId;
-    const isSuper = await this.isSuperAdmin(effectiveRoleId, orgId);
-    if (isSuper) {
-      const res: VisibilityScope = { isSuper: true, allowedUserIds: [], tokenArray: [] };
+    const userIdStr = String(reqUser.id);
+    const rawBranchRole = String(dbUser.branchRole || 'EMPLOYEE').toUpperCase();
+    const branchRole: 'MAIN_ADMIN' | 'BRANCH_ADMIN' | 'EMPLOYEE' =
+      rawBranchRole === 'MAIN_ADMIN' || rawBranchRole === 'BRANCH_ADMIN'
+        ? (rawBranchRole as 'MAIN_ADMIN' | 'BRANCH_ADMIN')
+        : 'EMPLOYEE';
+    const userBranchId = dbUser.branchId ? String(dbUser.branchId) : null;
+    const mainAdminUserId = org?.mainAdminUserId ? String(org.mainAdminUserId) : null;
+
+    // 1. Explicitly designated Main Admin -> organization-wide access across all branches
+    if (mainAdminUserId && mainAdminUserId === userIdStr && branchRole === 'MAIN_ADMIN') {
+      const res: VisibilityScope = {
+        isSuper: true,
+        isOrgWide: true,
+        branchId: null,
+        branchRole: 'MAIN_ADMIN',
+        allowedUserIds: [],
+        tokenArray: []
+      };
       serverCache.set(scopeCacheKey, res, 45);
       return res;
     }
 
-    const descendants = await this.getSubordinateUserIds(reqUser.id, orgId);
-    const allowedUserIds = [String(reqUser.id), ...descendants];
+    // 2. Branch Admin -> full access strictly inside their own assigned branch
+    if (branchRole === 'BRANCH_ADMIN' && userBranchId) {
+      const branchUsers = await User.find({ organizationId: orgId, branchId: userBranchId })
+        .select('_id firstName lastName email userCode')
+        .lean();
+      const allowedUserIds: string[] = branchUsers.map((u: any) => String(u._id || u.id));
+      if (!allowedUserIds.includes(userIdStr)) allowedUserIds.push(userIdStr);
+      const allowedTokens = new Set<string>();
+      allowedUserIds.forEach((id: string) => allowedTokens.add(id.toLowerCase().trim()));
+      branchUsers.forEach((u: any) => {
+        const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim().toLowerCase();
+        if (fullName) allowedTokens.add(fullName);
+        if (u.email) allowedTokens.add(String(u.email).trim().toLowerCase());
+        if (u.userCode) allowedTokens.add(String(u.userCode).trim().toLowerCase());
+      });
 
-    const allowedUsers = await User.find({ _id: { $in: allowedUserIds }, organizationId: orgId }).select('_id firstName lastName email userCode');
+      const res: VisibilityScope = {
+        isSuper: true,
+        isOrgWide: false,
+        branchId: userBranchId,
+        branchRole: 'BRANCH_ADMIN',
+        allowedUserIds,
+        tokenArray: Array.from(allowedTokens)
+      };
+      serverCache.set(scopeCacheKey, res, 45);
+      return res;
+    }
+
+    // 3. Legacy single-branch org admin (0 branches created, no Main Admin designated, no branchId assigned)
+    const effectiveRoleId = dbUser.roleId || reqUser.roleId;
+    const isLegacyRoleAdmin = await this.isSuperAdmin(effectiveRoleId, orgId);
+    if (isLegacyRoleAdmin && !mainAdminUserId && branchCount === 0 && !userBranchId) {
+      const res: VisibilityScope = {
+        isSuper: true,
+        isOrgWide: true,
+        branchId: null,
+        branchRole: 'EMPLOYEE',
+        allowedUserIds: [],
+        tokenArray: []
+      };
+      serverCache.set(scopeCacheKey, res, 45);
+      return res;
+    }
+
+    // 4. Default-deny when org has branches enabled and non-Main-Admin caller has no assigned branch
+    if (branchCount > 0 && !userBranchId) {
+      const res: VisibilityScope = {
+        isSuper: false,
+        isOrgWide: false,
+        branchId: null,
+        branchRole,
+        branchScopeMissing: true,
+        allowedUserIds: [],
+        tokenArray: []
+      };
+      serverCache.set(scopeCacheKey, res, 45);
+      return res;
+    }
+
+    // 5. Standard Employee / Team Lead (strictly scoped to own branchId if assigned + reporting hierarchy)
+    const descendants = await this.getSubordinateUserIds(userIdStr, orgId, userBranchId);
+    const allowedUserIds = [userIdStr, ...descendants];
+
+    const userLookupFilter: Record<string, any> = {
+      _id: { $in: allowedUserIds },
+      organizationId: orgId
+    };
+    if (userBranchId) {
+      userLookupFilter.branchId = userBranchId;
+    }
+    const allowedUsers = await User.find(userLookupFilter).select('_id firstName lastName email userCode');
 
     // Collect all valid identity tokens for all allowed users (normalized lowercase trimmed)
     const allowedTokens = new Set<string>();
@@ -123,22 +241,43 @@ export class HierarchyService {
       if (u.userCode) allowedTokens.add(u.userCode.trim().toLowerCase());
     });
 
-    const res: VisibilityScope = { isSuper: false, allowedUserIds, tokenArray: Array.from(allowedTokens) };
+    const res: VisibilityScope = {
+      isSuper: false,
+      isOrgWide: false,
+      branchId: userBranchId,
+      branchRole: 'EMPLOYEE',
+      allowedUserIds,
+      tokenArray: Array.from(allowedTokens)
+    };
     serverCache.set(scopeCacheKey, res, 45);
     return res;
   }
 
   /**
    * Builds an index-friendly SQL predicate for custom_records visibility scoping.
-   * Every OR branch maps directly to a composite/partial index on custom_records.
+   * Enforces strict branch_id isolation whenever visibility.branchId is present.
    */
   public static buildSqlFilter(
     visibility: VisibilityScope,
     params: any[],
     tableAlias: string = ''
   ): string | null {
-    if (visibility.isSuper) return null;
+    if (visibility.branchScopeMissing) {
+      return '1=0';
+    }
     const prefix = tableAlias ? `${tableAlias}.` : '';
+    const andParts: string[] = [];
+
+    // Strict branch isolation (applies to BOTH Branch Admins AND branch-assigned Employees)
+    if (visibility.branchId) {
+      params.push(visibility.branchId);
+      andParts.push(`${prefix}branch_id = $${params.length}`);
+    }
+
+    if (visibility.isSuper) {
+      return andParts.length > 0 ? andParts.join(' AND ') : null;
+    }
+
     const branches: string[] = [];
 
     if (visibility.allowedUserIds.length > 0) {
@@ -167,7 +306,8 @@ export class HierarchyService {
     }
 
     if (branches.length === 0) return '1=0';
-    return `(${branches.join(' OR ')})`;
+    andParts.push(`(${branches.join(' OR ')})`);
+    return andParts.join(' AND ');
   }
 
   private static async isSettingsModule(moduleId: any): Promise<boolean> {
@@ -198,12 +338,24 @@ export class HierarchyService {
       return;
     }
 
-    // Skip hierarchy filtering for settings/metadata modules
+    // Skip hierarchy & branch filtering for organization-wide settings/metadata modules
     if (query.moduleId && (await this.isSettingsModule(query.moduleId))) {
       return;
     }
 
-    const { isSuper, allowedUserIds, tokenArray } = await this.getVisibilityScope(reqUser, orgId);
+    const { isSuper, branchId, branchScopeMissing, allowedUserIds, tokenArray } = await this.getVisibilityScope(reqUser, orgId);
+
+    // Default-deny when branch scope cannot be established in a multi-branch organization
+    if (branchScopeMissing) {
+      query._id = '__deny_unassigned_branch__';
+      return;
+    }
+
+    // Enforce strict branch isolation for Branch Admins and branch-assigned Employees
+    if (branchId) {
+      query.branchId = branchId;
+    }
+
     if (isSuper) return;
 
     if (allowedUserIds.length === 0 && tokenArray.length === 0) {
@@ -261,7 +413,14 @@ export class HierarchyService {
       query._id = '__deny_missing_identity__';
       return;
     }
-    const { isSuper, allowedUserIds } = await this.getVisibilityScope(reqUser, orgId);
+    const { isSuper, branchId, branchScopeMissing, allowedUserIds } = await this.getVisibilityScope(reqUser, orgId);
+    if (branchScopeMissing) {
+      query._id = '__deny_unassigned_branch__';
+      return;
+    }
+    if (branchId) {
+      query.branchId = branchId;
+    }
     if (isSuper) return;
 
     query._id = allowedUserIds.length > 0 ? { $in: allowedUserIds } : '__deny_empty_scope__';
@@ -276,7 +435,14 @@ export class HierarchyService {
       query.userId = '__deny_missing_identity__';
       return;
     }
-    const { isSuper, allowedUserIds } = await this.getVisibilityScope(reqUser, orgId);
+    const { isSuper, branchId, branchScopeMissing, allowedUserIds } = await this.getVisibilityScope(reqUser, orgId);
+    if (branchScopeMissing) {
+      query.userId = '__deny_unassigned_branch__';
+      return;
+    }
+    if (branchId) {
+      query.branchId = branchId;
+    }
     if (isSuper) return;
 
     query.userId = allowedUserIds.length > 0 ? { $in: allowedUserIds } : '__deny_empty_scope__';
@@ -291,7 +457,14 @@ export class HierarchyService {
       query.uploadedBy = '__deny_missing_identity__';
       return;
     }
-    const { isSuper, allowedUserIds } = await this.getVisibilityScope(reqUser, orgId);
+    const { isSuper, branchId, branchScopeMissing, allowedUserIds } = await this.getVisibilityScope(reqUser, orgId);
+    if (branchScopeMissing) {
+      query.uploadedBy = '__deny_unassigned_branch__';
+      return;
+    }
+    if (branchId) {
+      query.branchId = branchId;
+    }
     if (isSuper) return;
 
     query.uploadedBy = allowedUserIds.length > 0 ? { $in: allowedUserIds } : '__deny_empty_scope__';
@@ -310,7 +483,7 @@ export class HierarchyService {
       return false;
     }
 
-    // Skip hierarchy check for settings/metadata modules
+    // Skip hierarchy & branch check for organization-wide settings/metadata modules
     if (record.moduleId) {
       try {
         const moduleDef = await ModuleDefinition.findById(record.moduleId);
@@ -325,7 +498,24 @@ export class HierarchyService {
       }
     }
 
-    const { isSuper, allowedUserIds, tokenArray } = await this.getVisibilityScope(reqUser, orgId);
+    const { isSuper, isOrgWide, branchId, branchScopeMissing, allowedUserIds, tokenArray } = await this.getVisibilityScope(reqUser, orgId);
+
+    // Default-deny when branch scope cannot be established in a multi-branch organization
+    if (branchScopeMissing) {
+      return false;
+    }
+
+    // Enforce strict cross-branch isolation: if caller belongs to a branch, record MUST belong to that exact branch
+    const recBranchId = record.branchId ? String(record.branchId) : '';
+    if (branchId) {
+      if (!recBranchId || recBranchId !== branchId) {
+        return false;
+      }
+    } else if (!isOrgWide && recBranchId) {
+      // Unassigned non-org-wide caller cannot access a branch-owned record
+      return false;
+    }
+
     if (isSuper) return true;
     if (allowedUserIds.length === 0) return false;
 

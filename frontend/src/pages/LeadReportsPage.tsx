@@ -4,6 +4,7 @@ import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import * as Icons from 'lucide-react';
 import api from '../services/api';
 import { useToastStore } from '../store/toastStore';
+import { useBranchStore } from '../store/branchStore';
 import MultiSelectDropdown from '../components/MultiSelectDropdown';
 
 import {
@@ -17,6 +18,7 @@ export default function LeadReportsPage() {
   const initialCamp = searchParams.get('campaign');
 
   const { showToast } = useToastStore();
+  const selectedBranchId = useBranchStore((s) => s.selectedBranchId);
   // Multi-Select Filter States with Checkboxes (default All Years to match Dashboard totals)
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
   const [selectedYears, setSelectedYears] = useState<string[]>([]);
@@ -30,6 +32,12 @@ export default function LeadReportsPage() {
   const [exporting, setExporting] = useState<boolean>(false);
   const forceRefreshRef = useRef<boolean>(false);
   const pageSize = 100;
+
+  // Reset pagination & campaign filter when Main Admin switches branch context
+  React.useEffect(() => {
+    setPage(1);
+    setSelectedCampaigns([]);
+  }, [selectedBranchId]);
 
   const months = [
     'January', 'February', 'March', 'April', 'May', 'June',
@@ -76,6 +84,7 @@ export default function LeadReportsPage() {
   }>({
     queryKey: [
       'lead-reports-dataset',
+      selectedBranchId,
       page,
       pageSize,
       selectedKpiCard,

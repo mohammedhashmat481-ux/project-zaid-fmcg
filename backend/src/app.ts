@@ -28,6 +28,7 @@ import auditRoutes from './routes/auditRoutes';
 import statusRoutes from './routes/statusRoutes';
 import notificationRoutes from './routes/notificationRoutes';
 import searchRoutes from './routes/searchRoutes';
+import branchRoutes from './routes/branchRoutes';
 
 const app = express();
 
@@ -230,9 +231,9 @@ app.use('/uploads', async (req, res, next) => {
     (req as any).user = payload;
     (req as any).organizationId = orgId;
 
-    // 3. Check document table ownership & access rights
+    // 3. Check document table ownership, branch isolation & access rights
     const docRows = await queryPg(
-      `SELECT id, organization_id, uploaded_by, record_id
+      `SELECT id, organization_id, branch_id, uploaded_by, record_id
        FROM documents
        WHERE file_path = $1 OR file_path LIKE $2
        LIMIT 1`,
@@ -246,12 +247,19 @@ app.use('/uploads', async (req, res, next) => {
         return;
       }
 
-      if (await isRequesterAdmin(req)) {
+      const scope = await HierarchyService.getVisibilityScope((req as any).user, orgId);
+
+      // Strict cross-branch isolation on uploaded documents
+      if (scope.branchId && String(doc.branch_id || '') !== scope.branchId) {
+        res.status(403).json({ error: 'Access denied: Cross-branch document access is forbidden.' });
+        return;
+      }
+
+      if (scope.isOrgWide || (scope.isSuper && (!scope.branchId || String(doc.branch_id || '') === scope.branchId))) {
         return next();
       }
 
-      const scope = await HierarchyService.getVisibilityScope((req as any).user, orgId);
-      if (scope.isSuper || (doc.uploaded_by && scope.allowedUserIds.includes(String(doc.uploaded_by)))) {
+      if (doc.uploaded_by && scope.allowedUserIds.includes(String(doc.uploaded_by))) {
         return next();
       }
 
@@ -392,6 +400,7 @@ app.use('/api/v1/audit', auditRoutes);
 app.use('/api/v1/statuses', statusRoutes);
 app.use('/api/v1/notifications', notificationRoutes);
 app.use('/api/v1/search', searchRoutes);
+app.use('/api/v1/branches', branchRoutes);
 
 // Serve compiled React frontend static files
 const frontendDistPath = path.join(__dirname, '../../frontend/dist');

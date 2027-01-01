@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import Notification from '../models/Notification';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
+import { getBranchContext, resolveAuthorizedBranchFilter } from '../middleware/branchScope';
 
 const router = Router();
 
@@ -9,22 +10,56 @@ const router = Router();
 router.use(authenticate);
 router.use(requireTenant);
 
-// 1. GET user notifications
+const buildNotificationScopeQuery = async (req: Request): Promise<{ ok: boolean; status?: number; error?: string; query?: Record<string, any>; branchId?: string | null }> => {
+  const userId = req.user?.id;
+  const orgId = req.organizationId || req.user?.organizationId;
+  if (!userId || !orgId) {
+    return { ok: false, status: 401, error: 'Unauthorized' };
+  }
+
+  const branchCtx = await getBranchContext(req);
+  if (!branchCtx) {
+    return { ok: false, status: 401, error: 'Unauthorized' };
+  }
+
+  const requestedBranchId = req.query.branchId ? String(req.query.branchId).trim() : undefined;
+  const branchFilter = await resolveAuthorizedBranchFilter(req, requestedBranchId);
+  if (!branchFilter.allowed) {
+    return {
+      ok: false,
+      status: branchFilter.status || 403,
+      error: branchFilter.error || 'Access denied: Cross-branch notification access is forbidden.'
+    };
+  }
+
+  const query: Record<string, any> = {
+    organizationId: orgId,
+    userId: String(userId)
+  };
+
+  if (branchCtx.canAccessAllBranches) {
+    if (branchFilter.branchId) {
+      query.branchId = branchFilter.branchId;
+    }
+  } else if (branchCtx.branchId) {
+    // Strictly prevent notifications tagged to another branch from ever appearing
+    query.$or = [{ branchId: branchCtx.branchId }, { branchId: null }];
+  }
+
+  return { ok: true, query, branchId: branchFilter.branchId || branchCtx.branchId || null };
+};
+
+// 1. GET user notifications (branch-aware, strictly own userId)
 router.get('/', async (req: Request, res: Response): Promise<void> => {
   try {
-    const userId = req.user?.id;
-    const orgId = req.organizationId || req.user?.organizationId;
-    const limit = Math.min(Number(req.query.limit) || 20, 50);
-
-    if (!userId || !orgId) {
-      res.status(401).json({ error: 'Unauthorized' });
+    const scope = await buildNotificationScopeQuery(req);
+    if (!scope.ok) {
+      res.status(scope.status || 403).json({ error: scope.error });
       return;
     }
+    const limit = Math.min(Number(req.query.limit) || 20, 50);
 
-    const notifications = await Notification.find({
-      organizationId: orgId,
-      userId: userId
-    })
+    const notifications = await Notification.find(scope.query!)
       .sort({ createdAt: -1 })
       .limit(limit);
 
@@ -35,20 +70,17 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 2. GET unread count
+// 2. GET unread count (branch-aware, strictly own userId)
 router.get('/unread-count', async (req: Request, res: Response): Promise<void> => {
   try {
-    const userId = req.user?.id;
-    const orgId = req.organizationId || req.user?.organizationId;
-
-    if (!userId || !orgId) {
-      res.status(401).json({ error: 'Unauthorized' });
+    const scope = await buildNotificationScopeQuery(req);
+    if (!scope.ok) {
+      res.status(scope.status || 403).json({ error: scope.error });
       return;
     }
 
     const unreadCount = await Notification.countDocuments({
-      organizationId: orgId,
-      userId: userId,
+      ...scope.query!,
       isRead: false
     });
 
@@ -58,7 +90,7 @@ router.get('/unread-count', async (req: Request, res: Response): Promise<void> =
   }
 });
 
-// 3. POST send test notification
+// 3. POST send test notification (stamps authoritative branchId)
 router.post('/test', async (req: Request, res: Response): Promise<void> => {
   try {
     const userId = req.user?.id;
@@ -70,8 +102,18 @@ router.post('/test', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    const branchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.body.branchId ? String(req.body.branchId) : undefined
+    );
+    if (!branchFilter.allowed) {
+      res.status(branchFilter.status || 403).json({ error: branchFilter.error || 'Access denied.' });
+      return;
+    }
+
     const notification = await Notification.create({
       organizationId: orgId,
+      branchId: branchFilter.branchId || null,
       userId: userId,
       title: title || 'New Lead Assignment & Alert',
       message: message || 'Welcome to Ink CRM Notification Center! Real-time alerts, campaign distributions, and status updates are operational.',
@@ -87,18 +129,20 @@ router.post('/test', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 4. Mark single notification as read
+// 4. Mark single notification as read (strictly own userId + branch boundary)
 router.put('/:id/read', async (req: Request, res: Response): Promise<void> => {
   try {
-    const userId = req.user?.id;
-    const orgId = req.organizationId || req.user?.organizationId;
+    const scope = await buildNotificationScopeQuery(req);
+    if (!scope.ok) {
+      res.status(scope.status || 403).json({ error: scope.error });
+      return;
+    }
     const { id } = req.params;
 
     const notification = await Notification.findOneAndUpdate(
       {
         _id: id,
-        organizationId: orgId,
-        userId: userId
+        ...scope.query!
       },
       { isRead: true },
       { new: true }
@@ -115,16 +159,18 @@ router.put('/:id/read', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 5. Mark all as read
+// 5. Mark all as read (strictly own userId + branch boundary)
 router.put('/read-all', async (req: Request, res: Response): Promise<void> => {
   try {
-    const userId = req.user?.id;
-    const orgId = req.organizationId || req.user?.organizationId;
+    const scope = await buildNotificationScopeQuery(req);
+    if (!scope.ok) {
+      res.status(scope.status || 403).json({ error: scope.error });
+      return;
+    }
 
     await Notification.updateMany(
       {
-        organizationId: orgId,
-        userId: userId,
+        ...scope.query!,
         isRead: false
       },
       { isRead: true }
@@ -136,16 +182,16 @@ router.put('/read-all', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 6. Clear all notifications
+// 6. Clear all notifications (strictly own userId + branch boundary)
 router.delete('/clear-all', async (req: Request, res: Response): Promise<void> => {
   try {
-    const userId = req.user?.id;
-    const orgId = req.organizationId || req.user?.organizationId;
+    const scope = await buildNotificationScopeQuery(req);
+    if (!scope.ok) {
+      res.status(scope.status || 403).json({ error: scope.error });
+      return;
+    }
 
-    await Notification.deleteMany({
-      organizationId: orgId,
-      userId: userId
-    });
+    await Notification.deleteMany(scope.query!);
 
     res.status(200).json({ message: 'Notifications cleared.' });
   } catch (error) {

@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import * as Icons from 'lucide-react';
 import api, { FILE_BASE_URL } from '../services/api';
 import { useThemeStore } from '../store/themeStore';
+import { useBranchStore } from '../store/branchStore';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import { useDelayedLoading } from '../hooks/useDelayedLoading';
@@ -64,6 +65,7 @@ export default function Dashboard() {
   const navigate = useNavigate();
   const { showToast } = useToastStore();
   const { branding } = useThemeStore();
+  const selectedBranchId = useBranchStore((s) => s.selectedBranchId);
   const [followupTab, setFollowupTab] = useState<'today' | 'upcoming'>('today');
 
   // File upload and History timeline states
@@ -182,13 +184,12 @@ export default function Dashboard() {
 
   // Fetch campaigns for Campaign Status section (capped at 100 for fast payload)
   const { data: campaignRecords } = useQuery({
-    queryKey: ['dashboard-campaigns-list'],
+    queryKey: ['dashboard-campaigns-list', selectedBranchId],
     queryFn: async () => {
       const res = await api.get('/records/campaigns?limit=100').catch(() => ({ data: { records: [] } }));
       return res.data?.records || res.data || [];
     },
-    staleTime: 60000,
-    placeholderData: keepPreviousData
+    staleTime: 60000
   });
 
   const handleUploadClick = (recordId: string) => {
@@ -238,7 +239,7 @@ export default function Dashboard() {
     }
   };
 
-  // Fetch live dashboard metrics from database with 60s polling intervals and 60s cache
+  // Fetch live dashboard metrics from database with 60s polling intervals and branch-partitioned cache
   const { 
     data: metricsData, 
     isLoading, 
@@ -246,14 +247,13 @@ export default function Dashboard() {
     error: metricsError, 
     refetch: refetchMetrics 
   } = useQuery({
-    queryKey: ['dashboard-metrics'],
+    queryKey: ['dashboard-metrics', selectedBranchId],
     queryFn: async () => {
       const res = await api.get('/dashboard/metrics');
       return res.data;
     },
     staleTime: 60000,
     gcTime: 15 * 60 * 1000,
-    placeholderData: keepPreviousData,
     retry: 1,
     refetchInterval: (query) => (query.state.error ? false : 60000),
     refetchOnWindowFocus: false

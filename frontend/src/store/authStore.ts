@@ -28,6 +28,11 @@ export interface User {
   email: string;
   roleId: string | UserRole;
   organizationId: string;
+  branchId?: string | null;
+  branchRole?: 'MAIN_ADMIN' | 'BRANCH_ADMIN' | 'EMPLOYEE';
+  isMainAdmin?: boolean;
+  isBranchAdmin?: boolean;
+  canAccessAllBranches?: boolean;
 }
 
 interface AuthState {
@@ -92,16 +97,23 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         set({ role: res.data.role });
       }
       if (res.data?.user) {
+        const bc = res.data?.branchContext;
         const updatedUser: User = {
           id: res.data.user._id || res.data.user.id,
           firstName: res.data.user.firstName,
           lastName: res.data.user.lastName,
           email: res.data.user.email,
           roleId: res.data.user.roleId,
-          organizationId: res.data.user.organizationId
+          organizationId: res.data.user.organizationId,
+          branchId: bc?.branchId ?? res.data.user.branchId ?? null,
+          branchRole: bc?.branchRole ?? res.data.user.branchRole ?? 'EMPLOYEE',
+          isMainAdmin: Boolean(bc?.isMainAdmin),
+          isBranchAdmin: Boolean(bc?.isBranchAdmin),
+          canAccessAllBranches: Boolean(bc?.canAccessAllBranches)
         };
         localStorage.setItem('user', JSON.stringify(updatedUser));
         set({ user: updatedUser });
+        import('./branchStore').then((m) => m.useBranchStore.getState().loadBranchContext()).catch(() => {});
       }
     } catch (err) {
       console.warn('Failed to load user profile & permissions:', err);
@@ -120,6 +132,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       localStorage.removeItem('role');
       localStorage.removeItem(LAST_ACTIVITY_KEY);
       localStorage.removeItem('INKCRM_QUERY_OFFLINE_CACHE');
+      import('./branchStore').then((m) => m.useBranchStore.getState().reset()).catch(() => {});
       import('../services/queryClient').then((m) => m.clearPersistedQueryCache()).catch(() => {});
       set({ user: null, role: null, token: null, isAuthenticated: false });
     }
@@ -183,8 +196,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const roleName = (role.name || '').toLowerCase();
     const isSuperAdmin = roleName.includes('super admin') || roleName === 'main admin' || roleName === 'admin';
 
-    // Super Admin always maintains access to Security / Access Privilege & Settings to prevent lockout
-    if (isSuperAdmin && (normalizedKey === 'accessprivilege' || normalizedKey === 'access_privilege' || normalizedKey === 'settings')) {
+    // Super Admin always maintains access to Security / Access Privilege, Settings, and Branch Management
+    if (isSuperAdmin && (normalizedKey === 'accessprivilege' || normalizedKey === 'access_privilege' || normalizedKey === 'settings' || normalizedKey === 'branches')) {
+      return true;
+    }
+
+    // Designated Main Admin or Branch Admin can always access Branch Management
+    if (normalizedKey === 'branches' && (state.user?.isMainAdmin || state.user?.isBranchAdmin || state.user?.canAccessAllBranches)) {
       return true;
     }
 
@@ -232,6 +250,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       leadimportdelete: ['lead_import_delete', 'leadimportdelete'],
       users_management: ['users_management', 'usersmanagement', 'users'],
       usersmanagement: ['users_management', 'usersmanagement', 'users'],
+      branches: ['branches', 'branchmanagement', 'branch_management'],
+      branchmanagement: ['branches', 'branchmanagement', 'branch_management'],
       mycampaign: ['mycampaign', 'my_campaign'],
       my_campaign: ['mycampaign', 'my_campaign']
     };

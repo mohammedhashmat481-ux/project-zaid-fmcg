@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import api, { resolveFileUrl } from '../services/api';
 import { useModuleStore } from '../store/moduleStore';
 import { useAuthStore } from '../store/authStore';
+import { useBranchStore } from '../store/branchStore';
 import { useThemeStore } from '../store/themeStore';
 import { useToastStore } from '../store/toastStore';
 import loginLogo from '../assets/login-logo.png';
@@ -35,6 +36,14 @@ export default function Layout({ children }: LayoutProps) {
 
   const { modules, fetchModules } = useModuleStore();
   const { user, logout, canAccessMenu } = useAuthStore();
+  const {
+    context: branchContext,
+    branches: orgBranches,
+    selectedBranchId,
+    loadBranchContext,
+    setSelectedBranchId,
+    getSelectedBranchName
+  } = useBranchStore();
   const { branding, fetchBranding } = useThemeStore();
   const { showToast } = useToastStore();
 
@@ -230,9 +239,45 @@ export default function Layout({ children }: LayoutProps) {
     fetchModules().catch(() => {});
   }, [fetchModules]);
 
+  useEffect(() => {
+    if (user) {
+      loadBranchContext().catch(() => {});
+    }
+  }, [user?.id, loadBranchContext]);
+
+  const activeBranches = useMemo(
+    () => orgBranches.filter((b) => b.isActive !== false),
+    [orgBranches]
+  );
+
+  const handleHeaderBranchSwitch = (nextBranchId: string) => {
+    setSelectedBranchId(nextBranchId);
+    // Immediately clear stale branch-scoped queries and refetch active views
+    queryClient.invalidateQueries({ queryKey: ['dashboard-metrics'] });
+    queryClient.invalidateQueries({ queryKey: ['dashboard-campaigns-list'] });
+    queryClient.invalidateQueries({ queryKey: ['records'] });
+    queryClient.invalidateQueries({ queryKey: ['my-campaigns-list'] });
+    queryClient.invalidateQueries({ queryKey: ['campaign-allocation-stats'] });
+    queryClient.invalidateQueries({ queryKey: ['campaign-matrix-report'] });
+    queryClient.invalidateQueries({ queryKey: ['lead-reports-dataset'] });
+    queryClient.invalidateQueries({ queryKey: ['telecaller-performance'] });
+    queryClient.invalidateQueries({ queryKey: ['users-list'] });
+    queryClient.invalidateQueries({ queryKey: ['users-dropdown'] });
+    queryClient.invalidateQueries({ queryKey: ['moduleview-users-dropdown'] });
+    queryClient.invalidateQueries({ queryKey: ['campaign-users-dropdown'] });
+    queryClient.invalidateQueries({ queryKey: ['user-notifications'] });
+    queryClient.invalidateQueries({ queryKey: ['unread-notifications-count'] });
+
+    const label =
+      nextBranchId === 'ALL'
+        ? 'All Branches'
+        : activeBranches.find((b) => String(b._id) === nextBranchId)?.name || 'Selected Branch';
+    showToast(`Switched branch view to ${label}.`, 'info');
+  };
+
   // Lead metrics for sidebar badge (Shares identical queryKey and cache with Dashboard page)
   const { data: metricsData } = useQuery({
-    queryKey: ['dashboard-metrics'],
+    queryKey: ['dashboard-metrics', selectedBranchId],
     queryFn: async () => {
       const res = await api.get('/dashboard/metrics');
       return res.data;
@@ -244,7 +289,7 @@ export default function Layout({ children }: LayoutProps) {
 
   // Notifications queries (poll every 2 minutes instead of 60s to reduce background load)
   const { data: notificationsData } = useQuery({
-    queryKey: ['user-notifications'],
+    queryKey: ['user-notifications', selectedBranchId],
     queryFn: async () => {
       const res = await api.get('/notifications', { params: { limit: 20 } });
       return res.data;
@@ -256,7 +301,7 @@ export default function Layout({ children }: LayoutProps) {
   });
 
   const { data: unreadData } = useQuery({
-    queryKey: ['unread-notifications-count'],
+    queryKey: ['unread-notifications-count', selectedBranchId],
     queryFn: async () => {
       const res = await api.get('/notifications/unread-count');
       return res.data;
@@ -407,6 +452,7 @@ export default function Layout({ children }: LayoutProps) {
     if (path === '/lead-transfer') return { title: 'Lead Transfer', breadcrumb: 'SECURITY' };
     if (path === '/lead-import-delete') return { title: 'Lead Import & Delete', breadcrumb: 'SECURITY' };
     if (path === '/users-management') return { title: 'Users Management', breadcrumb: 'ADMINISTRATION' };
+    if (path === '/branches') return { title: 'Branch Management', breadcrumb: 'ADMINISTRATION' };
     if (path === '/workflows') return { title: 'Workflows & Automation', breadcrumb: 'AUTOMATION' };
     if (path === '/status') return { title: 'Status Pipeline Stages', breadcrumb: 'SETTINGS' };
     if (path.startsWith('/modules/')) {
@@ -611,10 +657,14 @@ export default function Layout({ children }: LayoutProps) {
       )}
 
       {/* Group 3: Administration */}
-      {(canAccessMenu('settings') || canAccessMenu('access_privilege') || canAccessMenu('lead_transfer') || canAccessMenu('lead_import_delete') || canAccessMenu('users_management')) && (
+      {(canAccessMenu('settings') || canAccessMenu('access_privilege') || canAccessMenu('lead_transfer') || canAccessMenu('lead_import_delete') || canAccessMenu('users_management') || canAccessMenu('branches')) && (
         <SidebarGroup title="ADMINISTRATION" isCollapsed={collapsed}>
           {canAccessMenu('settings') && (
             <SidebarItem to="/settings" label="Settings" icon={Icons.Settings} isCollapsed={collapsed} />
+          )}
+
+          {canAccessMenu('branches') && (
+            <SidebarItem to="/branches" label="Branches" icon={Icons.GitBranch} isCollapsed={collapsed} />
           )}
 
           {(canAccessMenu('access_privilege') || canAccessMenu('lead_transfer') || canAccessMenu('lead_import_delete')) && (
@@ -702,9 +752,51 @@ export default function Layout({ children }: LayoutProps) {
           </button>
         </div>
 
-        {/* Right: Actions, Notifications, Theme Toggle & User Menu */}
+        {/* Right: Branch Control, Actions, Notifications, Theme Toggle & User Menu */}
         <div className="flex items-center gap-2 sm:gap-3">
-          
+
+          {/* Compact Multi-Branch Selector (Main Admin ONLY) or Read-Only Branch Identity Pill (Branch Admin / Employee) */}
+          {branchContext?.canAccessAllBranches && activeBranches.length > 0 && (
+            <div
+              className="flex items-center gap-1.5 h-8.5 px-2.5 rounded-control bg-white/10 hover:bg-white/15 border border-white/20 text-white transition-colors"
+              title="Switch active branch context (Main Admin)"
+            >
+              <Icons.GitBranch className="w-3.5 h-3.5 text-sky-300 flex-shrink-0" />
+              <select
+                aria-label="Select Branch"
+                value={selectedBranchId}
+                onChange={(e) => handleHeaderBranchSwitch(e.target.value)}
+                className="bg-transparent text-xs font-semibold text-white focus:outline-none cursor-pointer max-w-[130px] sm:max-w-[170px] truncate"
+              >
+                <option value="ALL" className="text-slate-900 bg-white">
+                  All Branches ({activeBranches.length})
+                </option>
+                {activeBranches.map((b) => (
+                  <option key={b._id} value={b._id} className="text-slate-900 bg-white">
+                    {b.name}{b.isMainBranch ? ' (Main)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {branchContext && !branchContext.canAccessAllBranches && branchContext.branchId && (
+            <div
+              className="hidden sm:flex items-center gap-1.5 h-8.5 px-2.5 rounded-control bg-white/10 border border-white/15 text-white/95"
+              title={branchContext.isBranchAdmin ? 'Assigned Branch (Branch Admin)' : 'Assigned Branch'}
+            >
+              <Icons.GitBranch className="w-3.5 h-3.5 text-emerald-300 flex-shrink-0" />
+              <span className="text-xs font-semibold truncate max-w-[140px]">
+                {getSelectedBranchName()}
+              </span>
+              {branchContext.isBranchAdmin && (
+                <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-400/20 text-emerald-200 border border-emerald-300/30">
+                  Admin
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Mobile Search Button */}
           <button
             type="button"

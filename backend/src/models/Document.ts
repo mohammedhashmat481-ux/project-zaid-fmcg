@@ -4,6 +4,7 @@ export interface IDocument {
   _id?: string;
   id?: string;
   organizationId: any;
+  branchId?: any;
   name: string;
   filePath: string;
   mimeType: string;
@@ -18,6 +19,7 @@ export interface IDocument {
 const mappings: FieldMapping[] = [
   { dbColumn: 'id', jsField: 'id' },
   { dbColumn: 'organization_id', jsField: 'organizationId' },
+  { dbColumn: 'branch_id', jsField: 'branchId' },
   { dbColumn: 'name', jsField: 'name' },
   { dbColumn: 'file_path', jsField: 'filePath' },
   { dbColumn: 'mime_type', jsField: 'mimeType' },

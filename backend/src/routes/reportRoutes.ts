@@ -5,6 +5,8 @@ import { ReportBuilderService } from '../services/reportBuilder';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
 import { requireAdmin, hasMenuPermissionOrAdmin, isRequesterAdmin } from '../middleware/authorization';
+import { getBranchContext, resolveAuthorizedBranchFilter } from '../middleware/branchScope';
+import Branch from '../models/Branch';
 
 import CustomRecord from '../models/CustomRecord';
 import User from '../models/User';
@@ -13,7 +15,7 @@ import Role from '../models/Role';
 import { serverCache, CacheKeys } from '../utils/cache';
 import { queryPg } from '../config/postgres';
 import { HierarchyService } from '../utils/hierarchy';
-import { getRealLeadRegex, getRealLeadStatuses, RAW_CAMPAIGN_DISPOSITIONS } from '../utils/leadStatusHelper';
+import { getRealLeadRegex, getRealLeadStatuses, getRealLeadStatusesLower, RAW_CAMPAIGN_DISPOSITIONS } from '../utils/leadStatusHelper';
 
 const router = Router();
 
@@ -71,7 +73,14 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
     const isManualRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
     const requestedMetric = String(metric);
 
-    // Enforce strict hierarchy visibility scoping (prevents non-admins from reading org-wide / peer data)
+    // Enforce strict branch and hierarchy visibility scoping
+    const branchFilter = await resolveAuthorizedBranchFilter(req, req.query.branchId ? String(req.query.branchId) : undefined);
+    if (!branchFilter.allowed) {
+      res.status(403).json({ error: branchFilter.error || 'Access denied: Cross-branch report access blocked.' });
+      return;
+    }
+    const effectiveBranchId = branchFilter.branchId;
+
     const visibility = await HierarchyService.getVisibilityScope(req.user as any, orgId!);
     if (!visibility.isSuper) {
       if (userId && userId !== 'ALL' && !visibility.allowedUserIds.includes(String(userId))) {
@@ -79,7 +88,7 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
         return;
       }
     }
-    const scopeCachePart = visibility.isSuper ? 'all' : `u:${req.user?.id}:${visibility.allowedUserIds.length}`;
+    const scopeCachePart = `${visibility.isSuper ? 'all' : `u:${req.user?.id}:${visibility.allowedUserIds.length}`}:b:${effectiveBranchId || 'all'}`;
 
     const cacheKey = CacheKeys.campaignMatrix(
       orgId!,
@@ -108,8 +117,8 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
           ).then((r) => r.value),
           User.find(
             visibility.isSuper
-              ? { organizationId: orgId }
-              : { organizationId: orgId, _id: { $in: visibility.allowedUserIds.length > 0 ? visibility.allowedUserIds : ['__none__'] } }
+              ? { organizationId: orgId, ...(effectiveBranchId ? { branchId: effectiveBranchId } : {}) }
+              : { organizationId: orgId, ...(effectiveBranchId ? { branchId: effectiveBranchId } : {}), _id: { $in: visibility.allowedUserIds.length > 0 ? visibility.allowedUserIds : ['__none__'] } }
           )
             .select('_id firstName lastName name username email roleId')
             .lean()
@@ -141,12 +150,18 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
         // Run registered campaigns, campaign assignments, total/uncalled summary counts, and dialed period leads in parallel!
         const [registeredCampaignNames, assignmentDocs, leadSummaryRows, leadDocs] = await Promise.all([
           campaignModule
-            ? serverCache.getOrSet<string[]>(`reports:regcamps:${orgId}`, 60, async () => {
+            ? serverCache.getOrSet<string[]>(`reports:regcamps:${orgId}:${effectiveBranchId || 'all'}`, 60, async () => {
+                const rcParams: any[] = [orgId, campaignModule._id || campaignModule.id];
+                let rcBranchClause = '';
+                if (effectiveBranchId) {
+                  rcParams.push(effectiveBranchId);
+                  rcBranchClause = ` AND (branch_id IS NULL OR branch_id = $3)`;
+                }
                 const campRows = await queryPg(
                   `SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') as name
                    FROM custom_records
-                   WHERE organization_id = $1 AND module_id = $2`,
-                  [orgId, campaignModule._id || campaignModule.id]
+                   WHERE organization_id = $1 AND module_id = $2${rcBranchClause}`,
+                  rcParams
                 );
                 return campRows.map((r: any) => (r.name || '').trim()).filter(Boolean) as string[];
               }).then((r) => r.value)
@@ -157,9 +172,13 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
                 const assignModId = assignmentModule._id || assignmentModule.id;
                 const assignSqlParams: any[] = [orgId, assignModId];
                 let assignWhereClause = `WHERE organization_id = $1 AND module_id = $2`;
+                if (effectiveBranchId) {
+                  assignSqlParams.push(effectiveBranchId);
+                  assignWhereClause += ` AND branch_id = $${assignSqlParams.length}`;
+                }
                 if (campFilterVal) {
                   assignSqlParams.push(campFilterVal);
-                  assignWhereClause += ` AND (LOWER(TRIM(data->>'campaign')) = $3 OR LOWER(TRIM(data->>'campaignName')) = $3)`;
+                  assignWhereClause += ` AND (LOWER(TRIM(data->>'campaign')) = $${assignSqlParams.length} OR LOWER(TRIM(data->>'campaignName')) = $${assignSqlParams.length})`;
                 }
                 const assignRows = await queryPg(
                   `SELECT id as _id,
@@ -189,15 +208,19 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
           // Fast SQL aggregate of total & dialed counts per caller/assignee (cached 60s; avoids fetching 480k uncalled rows!)
           leadModule
             ? serverCache.getOrSet(
-                `reports:matrix-totals:${orgId}:${campFilterVal || 'all'}`,
+                `reports:matrix-totals:${orgId}:${effectiveBranchId || 'all'}:${campFilterVal || 'all'}`,
                 60,
                 async () => {
                   const leadModId = leadModule._id || leadModule.id;
                   const sumParams: any[] = [orgId, leadModId];
                   let sumWhere = `WHERE organization_id = $1 AND module_id = $2`;
+                  if (effectiveBranchId) {
+                    sumParams.push(effectiveBranchId);
+                    sumWhere += ` AND branch_id = $${sumParams.length}`;
+                  }
                   if (campFilterVal) {
                     sumParams.push(campFilterVal);
-                    sumWhere += ` AND (LOWER(TRIM(data->>'campaign')) = $3 OR LOWER(TRIM(data->>'campaignName')) = $3)`;
+                    sumWhere += ` AND (LOWER(TRIM(data->>'campaign')) = $${sumParams.length} OR LOWER(TRIM(data->>'campaignName')) = $${sumParams.length})`;
                   }
                   return queryPg(
                     `SELECT
@@ -241,6 +264,11 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
                 const leadModId = leadModule._id || leadModule.id;
                 const leadSqlParams: any[] = [orgId, leadModId];
                 let leadWhereClause = `WHERE organization_id = $1 AND module_id = $2`;
+
+                if (effectiveBranchId) {
+                  leadSqlParams.push(effectiveBranchId);
+                  leadWhereClause += ` AND branch_id = $${leadSqlParams.length}`;
+                }
 
                 if (campFilterVal) {
                   leadSqlParams.push(campFilterVal);
@@ -1111,13 +1139,19 @@ router.get('/campaign-matrix/export-leads', async (req: Request, res: Response):
       return;
     }
 
+    const exportBranchFilter = await resolveAuthorizedBranchFilter(req, req.query.branchId ? String(req.query.branchId) : undefined);
+    if (!exportBranchFilter.allowed) {
+      res.status(403).json({ error: exportBranchFilter.error || 'Access denied: Cross-branch report export blocked.' });
+      return;
+    }
+
     const visibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
     const requestedUserId = String(req.query.userId || 'ALL');
     if (!visibility.isSuper && requestedUserId !== 'ALL' && !visibility.allowedUserIds.includes(requestedUserId)) {
       res.status(403).json({ error: 'Access denied: You can only export leads for yourself and your reporting team.' });
       return;
     }
-    const scopeCachePart = visibility.isSuper ? 'all' : `u:${req.user?.id}:${visibility.allowedUserIds.length}`;
+    const scopeCachePart = `${visibility.isSuper ? 'all' : `u:${req.user?.id}:${visibility.allowedUserIds.length}`}:b:${exportBranchFilter.branchId || 'all'}`;
     const nowMs = Date.now();
     const istNow = new Date(nowMs + 5.5 * 60 * 60 * 1000);
     const defaultMonth = String(istNow.getUTCMonth() + 1).padStart(2, '0');
@@ -1210,7 +1244,13 @@ router.get('/campaign-matrix/export-leads', async (req: Request, res: Response):
       return;
     }
 
-    // Fetch exact full records by PK (fast indexed PK lookup, tenant-scoped)
+    // Fetch exact full records by PK (fast indexed PK lookup, tenant + branch scoped)
+    const exportSqlParams: any[] = [orgId, leadIds];
+    let exportBranchSql = '';
+    if (exportBranchFilter.branchId) {
+      exportSqlParams.push(exportBranchFilter.branchId);
+      exportBranchSql = ` AND r.branch_id = $${exportSqlParams.length}`;
+    }
     const rows = await queryPg(
       `SELECT
          r.id AS _id,
@@ -1223,9 +1263,9 @@ router.get('/campaign-matrix/export-leads', async (req: Request, res: Response):
          u.email AS "cbEmail"
        FROM custom_records r
        LEFT JOIN users u ON u.id = r.created_by
-       WHERE r.organization_id = $1 AND r.id = ANY($2::text[])
+       WHERE r.organization_id = $1 AND r.id = ANY($2::text[])${exportBranchSql}
        ORDER BY r.created_at DESC`,
-      [orgId, leadIds]
+      exportSqlParams
     );
 
     const seenReturned = new Set<string>();
@@ -1306,7 +1346,16 @@ router.get('/funnel-analytics', async (req: Request, res: Response): Promise<voi
       limit = '25'
     } = req.query;
 
-    const funnelCacheKey = `funnel:${orgId}:${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}:${JSON.stringify(req.query)}`;
+    // Enforce branch authorization BEFORE any cache lookup (prevents cross-branch cache leakage & default-deny bypass)
+    const funnelBranchFilter = await resolveAuthorizedBranchFilter(req, req.query.branchId ? String(req.query.branchId) : undefined);
+    if (!funnelBranchFilter.allowed) {
+      res.status(funnelBranchFilter.status || 403).json({
+        error: funnelBranchFilter.error || 'Access denied: Cross-branch funnel report blocked.'
+      });
+      return;
+    }
+
+    const funnelCacheKey = `funnel:${orgId}:b:${funnelBranchFilter.branchId || 'all'}:${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}:${JSON.stringify(req.query)}`;
     if (refresh !== 'true') {
       const cachedFunnel = serverCache.get(funnelCacheKey);
       if (cachedFunnel) {
@@ -1472,14 +1521,20 @@ router.get('/funnel-analytics', async (req: Request, res: Response): Promise<voi
       return /(REJECTED|DROPPED|LOST|DEAD|CLOSED FINAL|CLOSED LOST|NOT INTERESTED)/i.test(clean);
     };
 
-    // 4. Query Registered Campaigns for Filter Dropdown
+    // 4. Query Registered Campaigns for Filter Dropdown (strictly scoped to caller's branch + org-wide campaigns)
     let registeredCampaigns: string[] = [];
     if (campaignModule) {
+      const fCampParams: any[] = [orgId, campaignModule._id || campaignModule.id];
+      let fCampBranchSql = '';
+      if (funnelBranchFilter.branchId) {
+        fCampParams.push(funnelBranchFilter.branchId);
+        fCampBranchSql = ` AND (branch_id IS NULL OR branch_id = $3)`;
+      }
       const campRows = await queryPg(
         `SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') as name 
          FROM custom_records 
-         WHERE organization_id = $1 AND module_id = $2`,
-        [orgId, campaignModule._id || campaignModule.id]
+         WHERE organization_id = $1 AND module_id = $2${fCampBranchSql}`,
+        fCampParams
       );
       registeredCampaigns = campRows.map((r: any) => (r.name || '').trim()).filter(Boolean);
     }
@@ -1518,7 +1573,13 @@ router.get('/funnel-analytics', async (req: Request, res: Response): Promise<voi
       pIdx++;
     }
 
-    // Authoritative HierarchyService RBAC isolation (replaces ad-hoc role name strings; fails closed)
+    // Authoritative branch + HierarchyService RBAC isolation (funnelBranchFilter already verified before cache)
+    if (funnelBranchFilter.branchId) {
+      params.push(funnelBranchFilter.branchId);
+      whereClause += ` AND branch_id = $${params.length}`;
+      pIdx = params.length + 1;
+    }
+
     const funnelVisibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
     const funnelHierSql = HierarchyService.buildSqlFilter(funnelVisibility, params);
     if (funnelHierSql) {
@@ -1574,6 +1635,10 @@ router.get('/funnel-analytics', async (req: Request, res: Response): Promise<voi
         lower(COALESCE(data->>'telecaller', '')) = $${prevPIdx}
       )`;
       prevPIdx++;
+    }
+    if (funnelBranchFilter.branchId) {
+      prevParams.push(funnelBranchFilter.branchId);
+      prevWhereClause += ` AND branch_id = $${prevParams.length}`;
     }
     const prevHierSql = HierarchyService.buildSqlFilter(funnelVisibility, prevParams);
     if (prevHierSql) {
@@ -1814,7 +1879,16 @@ router.get('/telecaller-performance', async (req: Request, res: Response): Promi
       refresh
     } = req.query;
 
-    const telePerfCacheKey = `teleperf:${orgId}:${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}:${JSON.stringify(req.query)}`;
+    // Enforce branch authorization BEFORE any cache lookup (prevents cross-branch cache leakage)
+    const teleBranchFilter = await resolveAuthorizedBranchFilter(req, req.query.branchId ? String(req.query.branchId) : undefined);
+    if (!teleBranchFilter.allowed) {
+      res.status(teleBranchFilter.status || 403).json({
+        error: teleBranchFilter.error || 'Access denied: Cross-branch telecaller report blocked.'
+      });
+      return;
+    }
+
+    const telePerfCacheKey = `teleperf:${orgId}:b:${teleBranchFilter.branchId || 'all'}:${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}:${JSON.stringify(req.query)}`;
     if (refresh !== 'true') {
       const cachedPerf = serverCache.get(telePerfCacheKey);
       if (cachedPerf) {
@@ -1824,11 +1898,11 @@ router.get('/telecaller-performance', async (req: Request, res: Response): Promi
       }
     }
 
-    // 1. Fetch Users (strictly scoped by reporting hierarchy for non-admins), Roles, and Modules in Parallel
+    // 1. Fetch Users (strictly scoped by branch + reporting hierarchy), Roles, and Modules in Parallel
     const teleVisibility = await HierarchyService.getVisibilityScope(req.user as any, orgId!);
     const userFilter: Record<string, any> = teleVisibility.isSuper
-      ? { organizationId: orgId }
-      : { organizationId: orgId, _id: { $in: teleVisibility.allowedUserIds.length > 0 ? teleVisibility.allowedUserIds : ['__none__'] } };
+      ? { organizationId: orgId, ...(teleBranchFilter.branchId ? { branchId: teleBranchFilter.branchId } : {}) }
+      : { organizationId: orgId, ...(teleBranchFilter.branchId ? { branchId: teleBranchFilter.branchId } : {}), _id: { $in: teleVisibility.allowedUserIds.length > 0 ? teleVisibility.allowedUserIds : ['__none__'] } };
 
     const [users, roles, leadModule, assignModule, campModule] = await Promise.all([
       User.find(userFilter).select('_id id firstName lastName name email roleId').lean(),
@@ -1843,14 +1917,20 @@ router.get('/telecaller-performance', async (req: Request, res: Response): Promi
       roleMap.set(String(r._id || r.id), r.name);
     });
 
-    // 2. Fetch distinct campaigns from campaigns module
+    // 2. Fetch distinct campaigns from campaigns module (branch-scoped + org-wide shared)
     let registeredCampaigns: string[] = [];
     if (campModule) {
+      const tCampParams: any[] = [orgId, campModule._id || campModule.id];
+      let tCampBranchSql = '';
+      if (teleBranchFilter.branchId) {
+        tCampParams.push(teleBranchFilter.branchId);
+        tCampBranchSql = ` AND (branch_id IS NULL OR branch_id = $3)`;
+      }
       const campRows = await queryPg(
         `SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') as name 
          FROM custom_records 
-         WHERE organization_id = $1 AND module_id = $2`,
-        [orgId, campModule._id || campModule.id]
+         WHERE organization_id = $1 AND module_id = $2${tCampBranchSql}`,
+        tCampParams
       );
       registeredCampaigns = campRows.map((r: any) => (r.name || '').trim()).filter(Boolean);
     }
@@ -1867,10 +1947,16 @@ router.get('/telecaller-performance', async (req: Request, res: Response): Promi
 
     const leadModId = leadModule._id || leadModule.id;
 
-    // 3. Build Leads SQL Query with Month, Year, and Campaign filters
+    // 3. Build Leads SQL Query with Branch, Month, Year, and Campaign filters
     let leadWhere = `WHERE organization_id = $1 AND module_id = $2`;
     const leadParams: any[] = [orgId, leadModId];
     let pIdx = 3;
+
+    if (teleBranchFilter.branchId) {
+      leadParams.push(teleBranchFilter.branchId);
+      leadWhere += ` AND branch_id = $${pIdx}`;
+      pIdx++;
+    }
 
     if (campaign && campaign !== 'ALL') {
       const camps = Array.isArray(campaign) ? campaign : [campaign];
@@ -1941,18 +2027,22 @@ router.get('/telecaller-performance', async (req: Request, res: Response): Promi
       leadParams
     );
 
-    // 4. Query Assignments
+    // 4. Query Assignments (strictly branch-scoped)
     let assignRows: any[] = [];
     if (assignModule) {
       const assignModId = assignModule._id || assignModule.id;
       let assignWhere = `WHERE organization_id = $1 AND module_id = $2`;
       const assignParams: any[] = [orgId, assignModId];
+      if (teleBranchFilter.branchId) {
+        assignParams.push(teleBranchFilter.branchId);
+        assignWhere += ` AND branch_id = $${assignParams.length}`;
+      }
       if (campaign && campaign !== 'ALL') {
         const camps = Array.isArray(campaign) ? campaign : [campaign];
         const validCamps = camps.map(c => String(c).toLowerCase().trim()).filter(c => c && c !== 'all');
         if (validCamps.length > 0) {
           assignParams.push(validCamps);
-          assignWhere += ` AND lower(COALESCE(data->>'campaign', data->>'campaignName', '')) = ANY($3::text[])`;
+          assignWhere += ` AND lower(COALESCE(data->>'campaign', data->>'campaignName', '')) = ANY($${assignParams.length}::text[])`;
         }
       }
       assignRows = await queryPg(
@@ -2155,7 +2245,13 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
       ? [rawToDate, rawFromDate]
       : [rawFromDate, rawToDate];
 
-    const userScopeKey = req.user?.id ? `${req.user.id}:${req.user.roleId || 'role'}` : 'anon';
+    const leadRepBranchFilter = await resolveAuthorizedBranchFilter(req, req.query.branchId ? String(req.query.branchId) : undefined);
+    if (!leadRepBranchFilter.allowed) {
+      res.status(403).json({ error: leadRepBranchFilter.error || 'Access denied: Cross-branch lead report blocked.' });
+      return;
+    }
+
+    const userScopeKey = req.user?.id ? `${req.user.id}:${req.user.roleId || 'role'}:b:${leadRepBranchFilter.branchId || 'all'}` : 'anon';
     const cacheKey = CacheKeys.leadReports(
       orgId,
       JSON.stringify({ userScopeKey, pageNum, limitNum, kpiCard, selectedMonths, selectedYears, selectedCampaigns, selectedStatuses, selectedLoanTypes, fromDateStr, toDateStr })
@@ -2269,6 +2365,12 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
       const nextDayIso = `${endObj.toISOString().slice(0, 10)}T00:00:00+05:30`;
       whereClauses.push(`r.created_at < $${pIdx}::timestamptz`);
       sqlParams.push(nextDayIso);
+      pIdx++;
+    }
+
+    if (leadRepBranchFilter.branchId) {
+      whereClauses.push(`r.branch_id = $${pIdx}`);
+      sqlParams.push(leadRepBranchFilter.branchId);
       pIdx++;
     }
 
@@ -2402,8 +2504,10 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
         ? queryPg(
             `SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') AS name
              FROM custom_records
-             WHERE organization_id = $1 AND module_id = $2`,
-            [orgId, String(campModule._id || campModule.id)]
+             WHERE organization_id = $1 AND module_id = $2${leadRepBranchFilter.branchId ? ' AND (branch_id IS NULL OR branch_id = $3)' : ''}`,
+            leadRepBranchFilter.branchId
+              ? [orgId, String(campModule._id || campModule.id), leadRepBranchFilter.branchId]
+              : [orgId, String(campModule._id || campModule.id)]
           )
         : Promise.resolve([]),
       prodModule
@@ -2418,9 +2522,12 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
         `SELECT DISTINCT COALESCE(NULLIF(TRIM(r.data->>'campaign'), ''), NULLIF(TRIM(r.data->>'campaignName'), '')) AS name
          FROM custom_records r
          WHERE r.organization_id = $1 AND r.module_id = $2 AND LOWER(TRIM(r.data->>'status')) = ANY($3::text[])
+           ${leadRepBranchFilter.branchId ? 'AND r.branch_id = $4' : ''}
            AND COALESCE(NULLIF(TRIM(r.data->>'campaign'), ''), NULLIF(TRIM(r.data->>'campaignName'), '')) IS NOT NULL
          LIMIT 200`,
-        [orgId, leadModId, allowedStatusLowerArr]
+        leadRepBranchFilter.branchId
+          ? [orgId, leadModId, allowedStatusLowerArr, leadRepBranchFilter.branchId]
+          : [orgId, leadModId, allowedStatusLowerArr]
       )
     ]);
 
@@ -2577,6 +2684,231 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
   }
 });
 
+// =========================================================================
+// MAIN ADMIN BRANCH COMPARISON REPORT (Strictly Real Stored CRM Metrics — Zero Fabricated Telephony)
+// =========================================================================
+router.get('/branch-comparison', async (req: Request, res: Response): Promise<void> => {
+  try {
+    const orgId = req.organizationId!;
+    const branchCtx = await getBranchContext(req);
+    if (!branchCtx || !branchCtx.canAccessAllBranches) {
+      res.status(403).json({
+        error: 'Access denied: Organization Main Admin privileges are required to view cross-branch comparison reports.'
+      });
+      return;
+    }
+
+    const rawFrom = typeof req.query.fromDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.fromDate.trim()) ? req.query.fromDate.trim() : '';
+    const rawTo = typeof req.query.toDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.toDate.trim()) ? req.query.toDate.trim() : '';
+    const [fromDateStr, toDateStr] = rawFrom && rawTo && rawFrom > rawTo ? [rawTo, rawFrom] : [rawFrom, rawTo];
+    const isManualRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
+
+    const cacheKey = `reports:branch-comp:${orgId}:${fromDateStr || 'all'}:${toDateStr || 'all'}`;
+    const { value: payload, hit } = await serverCache.getOrSet(
+      cacheKey,
+      30,
+      async () => {
+        const [branches, leadModule, allowedStatusesLower, userCounts] = await Promise.all([
+          Branch.find({ organizationId: orgId }).sort({ isMainBranch: -1, createdAt: 1 }).lean(),
+          ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' }).lean(),
+          getRealLeadStatusesLower(orgId),
+          queryPg(
+            `SELECT COALESCE(branch_id, '__unassigned__') AS bkey,
+                    COUNT(*)::int AS total_users,
+                    COUNT(CASE WHEN is_active = TRUE THEN 1 END)::int AS active_users
+             FROM users
+             WHERE organization_id = $1
+             GROUP BY 1`,
+            [orgId]
+          )
+        ]);
+
+        const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+        const istTodayStr = istNow.toISOString().slice(0, 10);
+        const todayUpperBound = `${istTodayStr}~`;
+        const CLOSED_FINAL_LOWER = ['rejected', 'dropped', 'disbused', 'disbursed', 'dead leads', 'closed'];
+
+        let leadRows: any[] = [];
+        if (leadModule) {
+          const leadModId = String(leadModule._id || leadModule.id);
+          const params: any[] = [orgId, leadModId, allowedStatusesLower, todayUpperBound, CLOSED_FINAL_LOWER];
+          const dateConds: string[] = [];
+          if (fromDateStr) {
+            params.push(`${fromDateStr}T00:00:00+05:30`);
+            dateConds.push(`created_at >= $${params.length}::timestamptz`);
+          }
+          if (toDateStr) {
+            const endObj = new Date(`${toDateStr}T00:00:00Z`);
+            endObj.setUTCDate(endObj.getUTCDate() + 1);
+            params.push(`${endObj.toISOString().slice(0, 10)}T00:00:00+05:30`);
+            dateConds.push(`created_at < $${params.length}::timestamptz`);
+          }
+          const dateSql = dateConds.length > 0 ? ` AND ${dateConds.join(' AND ')}` : '';
+
+          leadRows = await queryPg(
+            `SELECT
+               COALESCE(branch_id, '__unassigned__') AS bkey,
+               COUNT(CASE WHEN LOWER(TRIM(data->>'status')) = ANY($3::text[]) THEN 1 END)::int AS total_pipeline_leads,
+               COUNT(CASE WHEN LOWER(TRIM(COALESCE(data->>'status', ''))) IN ('hot', 'hot lead', 'hot leads') THEN 1 END)::int AS hot_leads,
+               COUNT(CASE WHEN LOWER(TRIM(COALESCE(data->>'status', ''))) IN ('warm', 'warm lead', 'warm leads', 'demo') THEN 1 END)::int AS warm_leads,
+               COUNT(CASE WHEN LOWER(TRIM(COALESCE(data->>'status', ''))) IN ('cool', 'cool lead', 'cool leads') THEN 1 END)::int AS cool_leads,
+               COUNT(CASE WHEN LOWER(TRIM(COALESCE(data->>'status', ''))) IN ('given login', 'login', 'login pending') THEN 1 END)::int AS logins,
+               COUNT(CASE WHEN LOWER(TRIM(COALESCE(data->>'status', ''))) IN ('approved', 'approved but not disbuse', 'approved but not disbursed', 'approve but not disbuse') THEN 1 END)::int AS approved,
+               COUNT(CASE WHEN LOWER(TRIM(COALESCE(data->>'status', ''))) IN ('disbused', 'disbursed', 'disbursed pending') THEN 1 END)::int AS disbursed,
+               COUNT(CASE WHEN LOWER(TRIM(COALESCE(data->>'status', ''))) IN ('rejected', 'reject', 'reject pending') THEN 1 END)::int AS rejected,
+               COUNT(CASE WHEN LOWER(TRIM(COALESCE(data->>'status', ''))) IN ('dropped', 'drop', 'dead leads', 'closed') THEN 1 END)::int AS dropped,
+               COUNT(CASE WHEN
+                 (data->>'followUpDate') IS NOT NULL AND (data->>'followUpDate') <> ''
+                 AND (data->>'followUpDate') >= '2000-01-01' AND (data->>'followUpDate') <= $4
+                 AND (data->>'followUpDate') ~ '^20\\d{2}-\\d{2}-\\d{2}'
+                 AND (data->>'status' IS NULL OR LOWER(TRIM(data->>'status')) <> ALL($5::text[]))
+               THEN 1 END)::int AS today_followups,
+               COUNT(CASE WHEN
+                 ((data->>'dialedAt') IS NOT NULL AND (data->>'dialedAt') <> '') OR
+                 ((CASE WHEN (data->>'callAttempts') ~ '^[0-9]+$' THEN (data->>'callAttempts')::int ELSE 0 END) > 0) OR
+                 LOWER(TRIM(COALESCE(data->>'dialStatus', ''))) NOT IN ('', 'new', 'yet to call', 'yet to dial', 'not called', 'not dialed', 'unassigned', 'null', 'undefined') OR
+                 LOWER(TRIM(COALESCE(data->>'status', ''))) NOT IN ('', 'new', 'yet to call', 'yet to dial', 'not called', 'not dialed', 'unassigned', 'null', 'undefined')
+               THEN 1 END)::int AS worked_or_dialed_records,
+               COUNT(*)::int AS total_records
+             FROM custom_records
+             WHERE organization_id = $1 AND module_id = $2${dateSql}
+             GROUP BY 1`,
+            params
+          );
+        }
+
+        const leadByBranch = new Map<string, any>();
+        leadRows.forEach((r: any) => leadByBranch.set(String(r.bkey), r));
+        const userByBranch = new Map<string, any>();
+        userCounts.forEach((r: any) => userByBranch.set(String(r.bkey), r));
+
+        const zeroMetrics = () => ({
+          totalPipelineLeads: 0,
+          hotLeads: 0,
+          warmLeads: 0,
+          coolLeads: 0,
+          logins: 0,
+          approved: 0,
+          disbursed: 0,
+          rejected: 0,
+          dropped: 0,
+          todayFollowups: 0,
+          workedOrDialedRecords: 0,
+          totalRecords: 0,
+          totalUsers: 0,
+          activeUsers: 0
+        });
+
+        const buildRow = (bkey: string, meta: { branchId: string | null; name: string; code: string; isMainBranch: boolean; isActive: boolean }) => {
+          const lr = leadByBranch.get(bkey) || {};
+          const ur = userByBranch.get(bkey) || {};
+          return {
+            ...meta,
+            totalPipelineLeads: Number(lr.total_pipeline_leads || 0),
+            hotLeads: Number(lr.hot_leads || 0),
+            warmLeads: Number(lr.warm_leads || 0),
+            coolLeads: Number(lr.cool_leads || 0),
+            logins: Number(lr.logins || 0),
+            approved: Number(lr.approved || 0),
+            disbursed: Number(lr.disbursed || 0),
+            rejected: Number(lr.rejected || 0),
+            dropped: Number(lr.dropped || 0),
+            todayFollowups: Number(lr.today_followups || 0),
+            workedOrDialedRecords: Number(lr.worked_or_dialed_records || 0),
+            totalRecords: Number(lr.total_records || 0),
+            totalUsers: Number(ur.total_users || 0),
+            activeUsers: Number(ur.active_users || 0)
+          };
+        };
+
+        const branchSummaries = (branches || []).map((b: any) =>
+          buildRow(String(b._id || b.id), {
+            branchId: String(b._id || b.id),
+            name: b.name,
+            code: b.code,
+            isMainBranch: Boolean(b.isMainBranch),
+            isActive: b.isActive !== false
+          })
+        );
+
+        const branchIdSet = new Set((branches || []).map((b: any) => String(b._id || b.id)));
+        const unassignedSummary = buildRow('__unassigned__', {
+          branchId: null,
+          name: 'Unassigned / Organization-Wide',
+          code: 'UNASSIGNED',
+          isMainBranch: false,
+          isActive: true
+        });
+
+        // Fold any non-matching/orphan branch keys into unassigned so organizationTotals ALWAYS reconciles 100%
+        for (const [bkey, lr] of leadByBranch.entries()) {
+          if (bkey !== '__unassigned__' && !branchIdSet.has(bkey)) {
+            unassignedSummary.totalPipelineLeads += Number(lr.total_pipeline_leads || 0);
+            unassignedSummary.hotLeads += Number(lr.hot_leads || 0);
+            unassignedSummary.warmLeads += Number(lr.warm_leads || 0);
+            unassignedSummary.coolLeads += Number(lr.cool_leads || 0);
+            unassignedSummary.logins += Number(lr.logins || 0);
+            unassignedSummary.approved += Number(lr.approved || 0);
+            unassignedSummary.disbursed += Number(lr.disbursed || 0);
+            unassignedSummary.rejected += Number(lr.rejected || 0);
+            unassignedSummary.dropped += Number(lr.dropped || 0);
+            unassignedSummary.todayFollowups += Number(lr.today_followups || 0);
+            unassignedSummary.workedOrDialedRecords += Number(lr.worked_or_dialed_records || 0);
+            unassignedSummary.totalRecords += Number(lr.total_records || 0);
+          }
+        }
+        for (const [bkey, ur] of userByBranch.entries()) {
+          if (bkey !== '__unassigned__' && !branchIdSet.has(bkey)) {
+            unassignedSummary.totalUsers += Number(ur.total_users || 0);
+            unassignedSummary.activeUsers += Number(ur.active_users || 0);
+          }
+        }
+
+        const totals = zeroMetrics();
+        const allBuckets = [...branchSummaries, ...(unassignedSummary.totalRecords > 0 || unassignedSummary.totalUsers > 0 ? [unassignedSummary] : [])];
+        for (const row of allBuckets) {
+          totals.totalPipelineLeads += row.totalPipelineLeads;
+          totals.hotLeads += row.hotLeads;
+          totals.warmLeads += row.warmLeads;
+          totals.coolLeads += row.coolLeads;
+          totals.logins += row.logins;
+          totals.approved += row.approved;
+          totals.disbursed += row.disbursed;
+          totals.rejected += row.rejected;
+          totals.dropped += row.dropped;
+          totals.todayFollowups += row.todayFollowups;
+          totals.workedOrDialedRecords += row.workedOrDialedRecords;
+          totals.totalRecords += row.totalRecords;
+          totals.totalUsers += row.totalUsers;
+          totals.activeUsers += row.activeUsers;
+        }
+
+        return {
+          dateRange: { fromDate: fromDateStr || null, toDate: toDateStr || null },
+          organizationTotals: totals,
+          branches: branchSummaries,
+          unassigned: unassignedSummary,
+          telephonyCapabilities: {
+            dialingMethod: 'tel_link_only',
+            actualConnectedCallsAvailable: false,
+            missedCallsAvailable: false,
+            callDurationAvailable: false,
+            callRecordingsAvailable: false,
+            note: 'CRM stores manual disposition updates, dialedAt timestamps, and callAttempts counts; carrier telephony telemetry is not integrated.'
+          }
+        };
+      },
+      { forceRefresh: isManualRefresh }
+    );
+
+    res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
+    res.status(200).json(payload);
+  } catch (error: any) {
+    console.error('Branch comparison report error:', error);
+    res.status(500).json({ error: error.message || 'Failed to generate branch comparison report.' });
+  }
+});
+
 // 1. Get all report definitions
 router.get('/', async (req: Request, res: Response): Promise<void> => {
   try {
@@ -2637,9 +2969,20 @@ router.post('/', requireAdmin, async (req: Request, res: Response): Promise<void
   }
 });
 
-// 3. Execute/Run a report (aggregating metrics & generating details)
+// 3. Execute/Run a report (aggregating metrics & generating details — branch-aware)
 router.get('/:id/run', async (req: Request, res: Response): Promise<void> => {
   try {
+    const branchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.query.branchId ? String(req.query.branchId) : undefined
+    );
+    if (!branchFilter.allowed) {
+      res.status(branchFilter.status || 403).json({
+        error: branchFilter.error || 'Access denied: Cross-branch report execution is forbidden.'
+      });
+      return;
+    }
+
     const report = await ReportDefinition.findOne({
       _id: req.params.id,
       organizationId: req.organizationId
@@ -2663,10 +3006,10 @@ router.get('/:id/run', async (req: Request, res: Response): Promise<void> => {
       }
     }
 
-    // Generate chart aggregation data
-    const chartData = await ReportBuilderService.generateReport(report, req.user as any);
-    // Generate detailed table rows
-    const details = await ReportBuilderService.getReportDetails(report, req.user as any);
+    // Generate chart aggregation data (strictly branch & hierarchy scoped)
+    const chartData = await ReportBuilderService.generateReport(report, req.user as any, branchFilter.branchId);
+    // Generate detailed table rows (strictly branch & hierarchy scoped)
+    const details = await ReportBuilderService.getReportDetails(report, req.user as any, branchFilter.branchId);
 
     res.status(200).json({
       report,

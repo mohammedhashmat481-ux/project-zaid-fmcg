@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import api from '../services/api';
 import * as Icons from 'lucide-react';
 import { useAuthStore } from '../store/authStore';
+import { useBranchStore } from '../store/branchStore';
 import { useToastStore } from '../store/toastStore';
 
 const ROLE_HIERARCHY_ORDER: Record<string, { rank: number; label: string; badge: string; icon: string }> = {
@@ -24,6 +25,7 @@ const getRoleMeta = (roleName?: string) => {
 
 export default function UsersManagement() {
   const { user, fetchProfile } = useAuthStore();
+  const selectedBranchId = useBranchStore((s) => s.selectedBranchId);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { showConfirm, showToast, showAlertModal } = useToastStore();
@@ -32,6 +34,7 @@ export default function UsersManagement() {
   const [allManagers, setAllManagers] = useState<any[]>([]);
   const [roles, setRoles] = useState<any[]>([]);
   const [departments, setDepartments] = useState<any[]>([]);
+  const [branchesList, setBranchesList] = useState<any[]>([]);
   const [userForm, setUserForm] = useState({
     id: '',
     email: '',
@@ -40,6 +43,7 @@ export default function UsersManagement() {
     lastName: '',
     roleId: '',
     department: '',
+    branchId: '',
     skipFace: false,
     skipLocation: false,
     isActive: true
@@ -164,24 +168,26 @@ export default function UsersManagement() {
   };
 
   useEffect(() => {
-    loadData(false);
-  }, []);
+    loadData(true);
+  }, [selectedBranchId]);
 
   const loadData = async (force = true) => {
     try {
       setLoading(true);
-      const [resUsers, resDropdownUsers, resRoles, resDepts] = await Promise.all([
+      const [resUsers, resDropdownUsers, resRoles, resDepts, resBranches] = await Promise.all([
         force
           ? api.get('/auth/users').then((r) => { queryClient.setQueryData(['users-list'], r.data); return r.data; }).catch(() => [])
           : queryClient.fetchQuery({ queryKey: ['users-list'], queryFn: async () => (await api.get('/auth/users')).data || [], staleTime: 60 * 1000 }).catch(() => []),
         queryClient.fetchQuery({ queryKey: ['users-dropdown'], queryFn: async () => (await api.get('/auth/users?purpose=dropdown')).data || [], staleTime: 5 * 60 * 1000 }).catch(() => []),
         queryClient.fetchQuery({ queryKey: ['roles'], queryFn: async () => (await api.get('/auth/roles')).data || [], staleTime: 10 * 60 * 1000 }).catch(() => []),
-        queryClient.fetchQuery({ queryKey: ['master-departments'], queryFn: async () => (await api.get('/records/departments')).data?.records || [], staleTime: 5 * 60 * 1000 }).catch(() => [])
+        queryClient.fetchQuery({ queryKey: ['master-departments'], queryFn: async () => (await api.get('/records/departments')).data?.records || [], staleTime: 5 * 60 * 1000 }).catch(() => []),
+        api.get('/branches').then((r) => (Array.isArray(r.data?.branches) ? r.data.branches : [])).catch(() => [])
       ]);
       setUsers(resUsers || []);
       setAllManagers(resDropdownUsers || []);
       setRoles(resRoles || []);
       setDepartments(resDepts || []);
+      setBranchesList(resBranches || []);
     } catch (err) {
       console.error('Failed to load users management data:', err);
     } finally {
@@ -222,6 +228,7 @@ export default function UsersManagement() {
           lastName: userForm.lastName,
           roleId: userForm.roleId,
           department: userForm.department,
+          ...(user?.canAccessAllBranches && branchesList.length > 0 ? { branchId: userForm.branchId || null } : {}),
           skipFace: userForm.skipFace,
           skipLocation: userForm.skipLocation,
           isActive: userForm.isActive
@@ -237,7 +244,9 @@ export default function UsersManagement() {
           type: 'success'
         });
       } else {
-        await api.post('/auth/users', userForm);
+        const createPayload: any = { ...userForm };
+        if (!createPayload.branchId) delete createPayload.branchId;
+        await api.post('/auth/users', createPayload);
         showAlertModal({
           title: 'User Created Successfully',
           message: `New account for "${userForm.firstName} ${userForm.lastName}" (${userForm.email}) has been provisioned.`,
@@ -264,6 +273,7 @@ export default function UsersManagement() {
       lastName: u.lastName,
       roleId: u.roleId?._id || '',
       department: u.department || '',
+      branchId: (typeof u.branchId === 'object' && u.branchId ? u.branchId._id : u.branchId) || '',
       skipFace: !!u.skipFace,
       skipLocation: !!u.skipLocation,
       isActive: u.isActive !== false
@@ -487,6 +497,7 @@ export default function UsersManagement() {
                 lastName: '',
                 roleId: '',
                 department: '',
+                branchId: '',
                 skipFace: false,
                 skipLocation: false,
                 isActive: true
@@ -911,9 +922,17 @@ export default function UsersManagement() {
                     })()}
                   </td>
 
-                  {/* Department */}
+                  {/* Department & Branch */}
                   <td className="px-4 py-2 text-xs font-semibold text-slate-750">
-                    {u.department || 'N/A'}
+                    <div className="flex flex-col gap-0.5">
+                      <span>{u.department || 'N/A'}</span>
+                      {typeof u.branchId === 'object' && u.branchId?.name && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-600 dark:text-indigo-400">
+                          <Icons.GitBranch className="w-2.5 h-2.5" />
+                          {u.branchId.name}
+                        </span>
+                      )}
+                    </div>
                   </td>
 
                   {/* Reporting Manager */}
@@ -1033,6 +1052,26 @@ export default function UsersManagement() {
                   </select>
                 </div>
               </div>
+
+              {user?.canAccessAllBranches && branchesList.length > 0 && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">Assigned Branch</label>
+                  <select
+                    value={userForm.branchId}
+                    onChange={e => setUserForm({ ...userForm, branchId: e.target.value })}
+                    className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-sm text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer"
+                  >
+                    <option value="">Unassigned / Organization-Wide</option>
+                    {branchesList
+                      .filter((b: any) => b.isActive !== false)
+                      .map((b: any) => (
+                        <option key={b._id} value={b._id}>
+                          {b.name} {b.isMainBranch ? '(Main Branch)' : `(${b.code})`}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
 
               {/* Security & Access Controls */}
               <div className="border border-slate-100 rounded-2xl p-4 bg-slate-50/50 space-y-4">

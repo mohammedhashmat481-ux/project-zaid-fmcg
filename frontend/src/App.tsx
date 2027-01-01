@@ -23,6 +23,7 @@ const AccessPrivilege = React.lazy(() => import('./pages/AccessPrivilege'));
 const LeadTransfer = React.lazy(() => import('./pages/LeadTransfer'));
 const LeadImportDelete = React.lazy(() => import('./pages/LeadImportDelete'));
 const UsersManagement = React.lazy(() => import('./pages/UsersManagement'));
+const BranchManagement = React.lazy(() => import('./pages/BranchManagement'));
 const WorkflowsList = React.lazy(() => import('./pages/WorkflowsList'));
 const ReportsList = React.lazy(() => import('./pages/ReportsList'));
 const ReportDetails = React.lazy(() => import('./pages/ReportDetails'));
@@ -345,6 +346,14 @@ export default function App() {
             element={
               <ProtectedRoute menuKey="users_management">
                 <UsersManagement />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/branches"
+            element={
+              <ProtectedRoute menuKey="branches">
+                <BranchManagement />
               </ProtectedRoute>
             }
           />

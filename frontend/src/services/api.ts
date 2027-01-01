@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { useBranchStore } from '../store/branchStore';
 
 const getApiBaseUrl = (): string => {
   const envUrl = import.meta.env.VITE_API_URL;
@@ -82,6 +83,66 @@ api.interceptors.request.use(
     const tenantId = localStorage.getItem('tenantId');
     if (tenantId && tenantId !== 'undefined' && tenantId !== 'null') {
       config.headers['x-tenant-id'] = tenantId;
+    }
+
+    // 3. Propagate Main Admin's selected branch context cleanly to branch-scoped CRM APIs
+    //    (Backend independently enforces authorization for every request; non-Main-Admins never send override)
+    try {
+      const { context: branchCtx, selectedBranchId } = useBranchStore.getState();
+      if (branchCtx?.canAccessAllBranches && selectedBranchId && selectedBranchId !== 'ALL') {
+        const rawUrl = String(config.url || '');
+        const cleanPath = rawUrl.split('?')[0].toLowerCase();
+        const method = String(config.method || 'get').toLowerCase();
+
+        const isOrgWideMasterOrConfig =
+          cleanPath.startsWith('/branches') ||
+          cleanPath.startsWith('/auth/me') ||
+          cleanPath.startsWith('/auth/roles') ||
+          cleanPath.startsWith('/auth/login') ||
+          cleanPath.startsWith('/auth/refresh') ||
+          cleanPath.startsWith('/auth/logout') ||
+          cleanPath.startsWith('/modules') ||
+          cleanPath.startsWith('/statuses') ||
+          cleanPath.startsWith('/tenants') ||
+          cleanPath.startsWith('/workflows') ||
+          cleanPath.startsWith('/reports/branch-comparison') ||
+          cleanPath.startsWith('/records/departments') ||
+          cleanPath.startsWith('/records/products') ||
+          cleanPath.startsWith('/records/bankmasters') ||
+          cleanPath.startsWith('/records/bankingpartners') ||
+          cleanPath.startsWith('/records/campaigns/statuses');
+
+        const isBranchScopedApi =
+          !isOrgWideMasterOrConfig &&
+          (cleanPath.startsWith('/dashboard/') ||
+            cleanPath.startsWith('/records/') ||
+            cleanPath.startsWith('/reports/') ||
+            cleanPath.startsWith('/search') ||
+            cleanPath.startsWith('/documents') ||
+            cleanPath.startsWith('/audit') ||
+            cleanPath.startsWith('/notifications') ||
+            cleanPath.startsWith('/auth/users'));
+
+        if (isBranchScopedApi) {
+          if (method === 'get' && !rawUrl.includes('branchId=')) {
+            const existingParams = config.params && typeof config.params === 'object' ? config.params : {};
+            if (existingParams.branchId === undefined) {
+              config.params = { ...existingParams, branchId: selectedBranchId };
+            }
+          } else if (
+            method === 'post' &&
+            (cleanPath.startsWith('/records/') || cleanPath.startsWith('/notifications/test')) &&
+            config.data &&
+            typeof config.data === 'object' &&
+            !(config.data instanceof FormData) &&
+            config.data.branchId === undefined
+          ) {
+            config.data = { ...config.data, branchId: selectedBranchId };
+          }
+        }
+      }
+    } catch {
+      // Never block requests if store isn't initialized yet
     }
 
     return config;

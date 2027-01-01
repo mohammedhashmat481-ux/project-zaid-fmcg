@@ -4,6 +4,7 @@ import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import api, { FILE_BASE_URL } from '../services/api';
 import { useToastStore } from '../store/toastStore';
 import { useAuthStore } from '../store/authStore';
+import { useBranchStore } from '../store/branchStore';
 import { queryClient } from '../services/queryClient';
 import * as Icons from 'lucide-react';
 import { formatDate } from '../utils/dateFormatter';
@@ -177,6 +178,7 @@ export default function MyCampaign() {
   const location = useLocation();
   const { showToast } = useToastStore();
   const { user } = useAuthStore();
+  const selectedBranchId = useBranchStore((s) => s.selectedBranchId);
   // React Query for campaigns with 60s cache and instantaneous cache hydration
   const {
     data: rawCampaignsData,
@@ -184,7 +186,7 @@ export default function MyCampaign() {
     error: queryError,
     refetch: refetchCampaigns
   } = useQuery({
-    queryKey: ['my-campaigns-list'],
+    queryKey: ['my-campaigns-list', selectedBranchId],
     queryFn: async () => {
       const res = await api.get('/records/campaigns/my-campaigns');
       const data = res.data?.campaigns || res.data;
@@ -475,7 +477,7 @@ export default function MyCampaign() {
 
   // Users dropdown query for resolving agent and manager names
   const { data: usersDropdown } = useQuery({
-    queryKey: ['campaign-users-dropdown'],
+    queryKey: ['campaign-users-dropdown', selectedBranchId],
     queryFn: async () => {
       const res = await api.get('/auth/users?purpose=dropdown').catch(() => ({ data: [] }));
       return res.data || [];

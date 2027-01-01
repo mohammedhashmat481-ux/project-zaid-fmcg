@@ -3,6 +3,7 @@ import * as Icons from 'lucide-react';
 import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import api from '../services/api';
 import { useToastStore } from '../store/toastStore';
+import { useBranchStore } from '../store/branchStore';
 import MultiSelectDropdown from '../components/MultiSelectDropdown';
 
 interface AgentReport {
@@ -27,6 +28,7 @@ interface SummaryStats {
 
 export default function TelecallerReportsPage() {
   const { showToast } = useToastStore();
+  const selectedBranchId = useBranchStore((s) => s.selectedBranchId);
 
   // Filter States
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
@@ -66,8 +68,13 @@ export default function TelecallerReportsPage() {
     return params;
   }, [selectedMonths, selectedYears, selectedCampaigns, selectedRoleTypes, selectedAgents]);
 
+  React.useEffect(() => {
+    setSelectedCampaigns([]);
+    setSelectedAgents([]);
+  }, [selectedBranchId]);
+
   const { data: reportResponse, isLoading: loading, refetch } = useQuery({
-    queryKey: ['telecaller-performance', reportQueryParams],
+    queryKey: ['telecaller-performance', selectedBranchId, reportQueryParams],
     queryFn: async () => {
       const res = await api.get('/reports/telecaller-performance', { params: reportQueryParams });
       return res.data || {};

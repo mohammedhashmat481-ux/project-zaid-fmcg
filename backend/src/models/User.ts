@@ -65,6 +65,8 @@ export interface IUser {
   approvalStatus?: 'pending' | 'approved' | 'rejected';
   reportingManager?: any;
   department?: string;
+  branchId?: any;
+  branchRole?: 'MAIN_ADMIN' | 'BRANCH_ADMIN' | 'EMPLOYEE';
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -100,6 +102,8 @@ const mappings: FieldMapping[] = [
   { dbColumn: 'approval_status', jsField: 'approvalStatus' },
   { dbColumn: 'reporting_manager', jsField: 'reportingManager' },
   { dbColumn: 'department', jsField: 'department' },
+  { dbColumn: 'branch_id', jsField: 'branchId' },
+  { dbColumn: 'branch_role', jsField: 'branchRole' },
   { dbColumn: 'created_at', jsField: 'createdAt' },
   { dbColumn: 'updated_at', jsField: 'updatedAt' }
 ];

@@ -174,6 +174,14 @@ const SYSTEM_MENU_CONFIG: MenuItemDefinition[] = [
     path: '/users-management',
     icon: 'Users',
     description: 'Manage users, roles, departments, locations, and reporting hierarchies.'
+  },
+  {
+    key: 'branches',
+    label: 'Branches',
+    category: 'Administration',
+    path: '/branches',
+    icon: 'GitBranch',
+    description: 'Manage organization branches, Branch Admins, employee branch assignments, and branch capacity limits.'
   }
 ];
 

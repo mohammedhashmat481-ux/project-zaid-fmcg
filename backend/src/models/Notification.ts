@@ -4,6 +4,7 @@ export interface INotification {
   _id?: string;
   id?: string;
   organizationId: any;
+  branchId?: any;
   userId: any;
   title: string;
   message: string;
@@ -17,6 +18,7 @@ export interface INotification {
 const mappings: FieldMapping[] = [
   { dbColumn: 'id', jsField: 'id' },
   { dbColumn: 'organization_id', jsField: 'organizationId' },
+  { dbColumn: 'branch_id', jsField: 'branchId' },
   { dbColumn: 'user_id', jsField: 'userId' },
   { dbColumn: 'title', jsField: 'title' },
   { dbColumn: 'message', jsField: 'message' },

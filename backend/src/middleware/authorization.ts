@@ -1,6 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
 import Role from '../models/Role';
 import User from '../models/User';
+import Organization from '../models/Organization';
+import Branch from '../models/Branch';
 import { serverCache } from '../utils/cache';
 
 /**
@@ -99,12 +101,45 @@ export const hasMenuPermissionOrAdmin = async (req: Request, menuKeys: string[])
 
 /**
  * Express middleware: enforces authenticated organization administrator access (401/403).
+ * In multi-branch mode (organization has branches or an explicitly designated Main Admin),
+ * organization-wide administrative routes are strictly restricted to the designated Main Admin,
+ * preventing Branch Admins (even with a legacy Admin role name) from modifying org-wide settings/roles.
  */
 export const requireAdmin = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  if (!req.user?.id || !(req.organizationId || req.user?.organizationId)) {
+  const userId = req.user?.id ? String(req.user.id) : '';
+  const orgId = String(req.organizationId || req.user?.organizationId || '');
+  if (!userId || !orgId) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+
+  const [dbUser, org, branchCount] = await Promise.all([
+    User.findOne({ _id: userId, organizationId: orgId }).select('_id branchRole isActive').lean(),
+    Organization.findById(orgId).select('_id mainAdminUserId').lean(),
+    Branch.countDocuments({ organizationId: orgId })
+  ]);
+
+  if (!dbUser || dbUser.isActive === false || !org) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const mainAdminUserId = org.mainAdminUserId ? String(org.mainAdminUserId) : null;
+  const userBranchRole = String(dbUser.branchRole || 'EMPLOYEE').toUpperCase();
+  const isExplicitMainAdmin = Boolean(mainAdminUserId && mainAdminUserId === userId && userBranchRole === 'MAIN_ADMIN');
+  const multiBranchActive = Boolean(mainAdminUserId || branchCount > 0);
+
+  if (multiBranchActive) {
+    if (!isExplicitMainAdmin) {
+      res.status(403).json({
+        error: 'Access denied: Organization-wide administrative privileges require the designated Organization Main Admin.'
+      });
+      return;
+    }
+    next();
+    return;
+  }
+
   const admin = await isRequesterAdmin(req);
   if (!admin) {
     res.status(403).json({ error: 'Access denied: Administrator privileges are required.' });
@@ -164,7 +199,9 @@ export const invalidateAuthRoleCache = (orgId: string, userId?: string): void =>
   serverCache.delete(`roles:${orgId}`);
   if (userId) {
     serverCache.delete(`auth:user-meta:${orgId}:${userId}`);
+    serverCache.delete(`auth:active:${orgId}:${userId}`);
   } else {
     serverCache.invalidatePattern(`auth:user-meta:${orgId}:`);
+    serverCache.invalidatePattern(`auth:active:${orgId}:`);
   }
 };

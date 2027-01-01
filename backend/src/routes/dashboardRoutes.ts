@@ -8,6 +8,7 @@ import { getRealLeadStatuses, getRealLeadStatusesLower, RAW_CAMPAIGN_DISPOSITION
 import Status from '../models/Status';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
+import { resolveAuthorizedBranchFilter } from '../middleware/branchScope';
 import { HierarchyService } from '../utils/hierarchy';
 import { serverCache, CacheKeys, CacheInvalidators } from '../utils/cache';
 import { queryPg } from '../config/postgres';
@@ -73,10 +74,20 @@ router.put('/layout', async (req: Request, res: Response): Promise<void> => {
 router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
   try {
     const orgId = req.organizationId!;
-    const visibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
-    const userScopeKey = visibility.isSuper
-      ? 'all:super'
-      : (req.user?.id ? `${req.user.id}:${req.user.roleId || 'role'}` : 'anon');
+    const branchFilter = await resolveAuthorizedBranchFilter(req, req.query.branchId as string | undefined);
+    if (!branchFilter.allowed) {
+      res.status(branchFilter.status || 403).json({ error: branchFilter.error });
+      return;
+    }
+
+    const baseVisibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
+    const visibility = branchFilter.branchId
+      ? { ...baseVisibility, branchId: branchFilter.branchId }
+      : baseVisibility;
+
+    const userScopeKey = visibility.isOrgWide
+      ? `all:super:b:${visibility.branchId || 'all'}`
+      : `b:${visibility.branchId || 'none'}:${req.user?.id || 'anon'}:${req.user?.roleId || 'role'}`;
     const cacheKey = CacheKeys.dashboardMetrics(orgId, userScopeKey);
     const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
 
@@ -235,15 +246,26 @@ router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
           });
         }
 
-        // 5) Recent activities — single SQL query with LEFT JOIN users (eliminates sequential populate round-trip)
+        // 5) Recent activities — single SQL query with LEFT JOIN users + strict branch isolation
         const actParams: any[] = [orgId];
-        const actUserWhere = !visibility.isSuper
-          ? (actParams.push(visibility.allowedUserIds), `AND a.user_id = ANY($${actParams.length}::text[])`)
-          : '';
+        const actConds: string[] = ['a.organization_id = $1'];
+        if (visibility.branchScopeMissing) {
+          actConds.push('1=0');
+        } else {
+          if (visibility.branchId) {
+            actParams.push(visibility.branchId);
+            actConds.push(`a.branch_id = $${actParams.length}`);
+          }
+          if (!visibility.isSuper) {
+            actParams.push(visibility.allowedUserIds);
+            actConds.push(`a.user_id = ANY($${actParams.length}::text[])`);
+          }
+        }
         const recentActivitiesSql = `
           SELECT
             a.id,
             a.organization_id,
+            a.branch_id,
             a.record_id,
             a.user_id,
             a.type,
@@ -253,8 +275,7 @@ router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
             u.last_name AS u_last_name
           FROM activities a
           LEFT JOIN users u ON u.id = a.user_id
-          WHERE a.organization_id = $1
-            ${actUserWhere}
+          WHERE ${actConds.join(' AND ')}
           ORDER BY a.created_at DESC
           LIMIT 10
         `;
@@ -289,6 +310,7 @@ router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
           _id: a.id,
           id: a.id,
           organizationId: a.organization_id,
+          branchId: a.branch_id || null,
           recordId: a.record_id,
           type: a.type,
           details: a.details,
@@ -439,11 +461,25 @@ router.get('/metrics', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 4. Export Today's Follow-ups ONLY (strictly org + hierarchy scoped, uses partial index idx_cr_org_mod_followup_active)
+// 4. Export Today's Follow-ups ONLY (strictly org + branch + hierarchy scoped, uses partial index idx_cr_org_mod_followup_active)
 router.get('/today-followups/export', async (req: Request, res: Response): Promise<void> => {
   try {
     const orgId = req.organizationId!;
-    const visibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
+    const branchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.query.branchId ? String(req.query.branchId) : undefined
+    );
+    if (!branchFilter.allowed) {
+      res.status(branchFilter.status || 403).json({
+        error: branchFilter.error || 'Access denied: Cross-branch follow-up export is forbidden.'
+      });
+      return;
+    }
+
+    const baseVisibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
+    const visibility = branchFilter.branchId
+      ? { ...baseVisibility, branchId: branchFilter.branchId }
+      : baseVisibility;
 
     const leadModule = await serverCache.getOrSet<any>(`meta:module:${orgId}:leads`, 300, async () =>
       ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' }).lean()

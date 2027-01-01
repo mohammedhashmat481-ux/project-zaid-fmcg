@@ -7,6 +7,7 @@ import { useDebounce } from '../hooks/useDebounce';
 import * as Icons from 'lucide-react';
 import { useModuleStore, ModuleDefinition } from '../store/moduleStore';
 import { useAuthStore } from '../store/authStore';
+import { useBranchStore } from '../store/branchStore';
 import api, { FILE_BASE_URL } from '../services/api';
 import { DynamicIcon } from '../components/Layout';
 import { useToastStore } from '../store/toastStore';
@@ -83,6 +84,7 @@ export default function ModuleView() {
   const [searchParams] = useSearchParams();
 
   const { activeModule, setActiveModuleByPath, modules, loadingModules } = useModuleStore();
+  const selectedBranchId = useBranchStore((s) => s.selectedBranchId);
 
   // Dynamic campaign status configuration (Custom statuses + Create Lead triggers + Dashboard visibility)
   const {
@@ -1491,7 +1493,7 @@ export default function ModuleView() {
   
   // Fetch dynamic campaign allocation & dialed stats
   const { data: campaignStatsData } = useQuery({
-    queryKey: ['campaign-allocation-stats'],
+    queryKey: ['campaign-allocation-stats', selectedBranchId],
     queryFn: async () => {
       const res = await api.get('/records/campaigns/allocation-stats');
       return res.data || {};
@@ -1625,11 +1627,16 @@ export default function ModuleView() {
     }
   }, [apiPath, urlStatus, urlFollowup, urlSearch, modules.length]);
 
+  // Reset pagination cleanly when Main Admin switches active branch
+  useEffect(() => {
+    setPage(1);
+  }, [selectedBranchId]);
+
   // Query records: campaigns fetch all (up to 500) so global stats & 10-per-page pagination work across all campaigns; leads use limit 10
   const isCampaignPath = apiPath === 'campaigns' || apiPath === 'campaignassignments';
   const queryLimit = isCampaignPath ? 500 : 10;
   const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ['records', apiPath, debouncedSearchVal, filterField, filterVal, isCampaignPath ? 1 : page, queryLimit],
+    queryKey: ['records', apiPath, selectedBranchId, debouncedSearchVal, filterField, filterVal, isCampaignPath ? 1 : page, queryLimit],
     queryFn: async ({ signal }) => {
       const limit = queryLimit;
       const params: Record<string, any> = {
@@ -1731,7 +1738,7 @@ export default function ModuleView() {
   }, [filteredCampaignRecords, page]);
 
   const { data: usersDropdown } = useQuery({
-    queryKey: ['moduleview-users-dropdown'],
+    queryKey: ['moduleview-users-dropdown', selectedBranchId],
     queryFn: async () => {
       const res = await api.get('/auth/users?purpose=dropdown');
       return res.data || [];

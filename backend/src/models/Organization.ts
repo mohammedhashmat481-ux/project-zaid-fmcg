@@ -28,6 +28,8 @@ export interface IOrganization {
   postalCode?: string;
   adminDetails?: any;
   subscription?: any;
+  maxBranches?: number;
+  mainAdminUserId?: string | null;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -59,6 +61,8 @@ const mappings: FieldMapping[] = [
   { dbColumn: 'postal_code', jsField: 'postalCode' },
   { dbColumn: 'admin_details', jsField: 'adminDetails', isJson: true },
   { dbColumn: 'subscription', jsField: 'subscription', isJson: true },
+  { dbColumn: 'max_branches', jsField: 'maxBranches' },
+  { dbColumn: 'main_admin_user_id', jsField: 'mainAdminUserId' },
   { dbColumn: 'created_at', jsField: 'createdAt' },
   { dbColumn: 'updated_at', jsField: 'updatedAt' }
 ];

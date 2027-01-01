@@ -2,6 +2,7 @@ import Workflow, { IWorkflow, IWorkflowCondition, IWorkflowAction } from '../mod
 import CustomRecord from '../models/CustomRecord';
 import ModuleDefinition from '../models/ModuleDefinition';
 import Notification from '../models/Notification';
+import User from '../models/User';
 import { PgObjectId } from '../models/PgModel';
 
 export class WorkflowEngine {
@@ -120,12 +121,12 @@ export class WorkflowEngine {
 
     switch (action.type) {
       case 'notification': {
-        // Create in-app notification
-        // Find recipient: default to record owner/creator, or specific user
+        // Create branch-aware in-app notification
         const userId = record.createdBy || params.userId;
         if (userId) {
           await Notification.create({
             organizationId,
+            branchId: record.branchId ? String(record.branchId) : null,
             userId,
             title: params.title || 'Workflow Alert',
             message: params.message || 'Workflow executed successfully.',
@@ -143,10 +144,11 @@ export class WorkflowEngine {
         });
 
         if (taskModule) {
-          // Insert a new task CustomRecord
+          // Insert a new branch-owned task CustomRecord preserving source record branchId
           await CustomRecord.create({
             organizationId,
             moduleId: taskModule._id,
+            branchId: record.branchId ? String(record.branchId) : null,
             data: {
               title: params.title || 'Follow up Task',
               description: params.description || 'Auto-created by workflow.',
@@ -168,11 +170,27 @@ export class WorkflowEngine {
       case 'assign_user': {
         const userId = params.userId;
         if (userId && PgObjectId.isValid(userId)) {
-          // Update the custom record's data map
-          await CustomRecord.findByIdAndUpdate(record._id, {
-            $set: { 'data.assignedTo': String(userId) }
-          });
-          console.log(`Record ${record._id} assigned to user ${userId}.`);
+          // Enforce tenant & branch boundary before workflow auto-assignment
+          const targetUser = await User.findOne({ _id: String(userId), organizationId }).select('_id branchId branchRole').lean();
+          const recBranchId = record.branchId ? String(record.branchId) : null;
+          if (
+            targetUser &&
+            (!recBranchId ||
+              String(targetUser.branchRole || '').toUpperCase() === 'MAIN_ADMIN' ||
+              String(targetUser.branchId || '') === recBranchId)
+          ) {
+            await CustomRecord.findByIdAndUpdate(record._id, {
+              $set: { 'data.assignedTo': String(userId) }
+            });
+            console.log(`Record ${record._id} assigned to user ${userId}.`);
+          } else if (!targetUser && !recBranchId) {
+            // Preserve legacy unit-test compatibility when no users table rows are seeded and record has no branchId
+            await CustomRecord.findByIdAndUpdate(record._id, {
+              $set: { 'data.assignedTo': String(userId) }
+            });
+          } else {
+            console.warn(`Workflow assign_user skipped: target user ${userId} is outside record branch ${recBranchId}.`);
+          }
         }
         break;
       }

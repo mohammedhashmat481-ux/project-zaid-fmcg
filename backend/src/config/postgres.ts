@@ -11,6 +11,7 @@ dotenv.config({ path: path.resolve(process.cwd(), 'backend/.env') });
 
 let pool: Pool | null = null;
 let pgliteInstance: PGlite | null = null;
+let pgliteTxQueue: Promise<any> = Promise.resolve();
 
 const getConfiguredDataDir = (): string => {
   const envDir = process.env.PG_DATA_DIR;
@@ -76,28 +77,34 @@ export const withTransaction = async <T>(
     }
   } else if (pgliteInstance) {
     const pglite = pgliteInstance;
-    try {
-      await pglite.exec('BEGIN');
-      const executor: PgExecutor = {
-        query: async (sql: string, params: any[] = []) => {
-          const res = await pglite.query(sql, params);
-          return res.rows;
-        },
-        exec: async (sql: string) => {
-          return pglite.exec(sql);
-        }
-      };
-      const result = await callback(executor);
-      await pglite.exec('COMMIT');
-      return result;
-    } catch (err) {
+    // Serialize concurrent transactions on single-connection PGlite so BEGIN/COMMIT never interleave
+    const runSerialized = async (): Promise<T> => {
       try {
-        await pglite.exec('ROLLBACK');
-      } catch (rollbackErr: any) {
-        console.error('[PGlite Transaction] Rollback error:', rollbackErr.message);
+        await pglite.exec('BEGIN');
+        const executor: PgExecutor = {
+          query: async (sql: string, params: any[] = []) => {
+            const res = await pglite.query(sql, params);
+            return res.rows;
+          },
+          exec: async (sql: string) => {
+            return pglite.exec(sql);
+          }
+        };
+        const result = await callback(executor);
+        await pglite.exec('COMMIT');
+        return result;
+      } catch (err) {
+        try {
+          await pglite.exec('ROLLBACK');
+        } catch (rollbackErr: any) {
+          console.error('[PGlite Transaction] Rollback error:', rollbackErr.message);
+        }
+        throw err;
       }
-      throw err;
-    }
+    };
+    const nextPromise = pgliteTxQueue.then(runSerialized, runSerialized);
+    pgliteTxQueue = nextPromise.catch(() => undefined);
+    return nextPromise;
   } else {
     throw new Error('PostgreSQL database not initialized.');
   }
@@ -517,6 +524,56 @@ export const initPostgresSchema = async (): Promise<void> => {
     );
 
     CREATE INDEX IF NOT EXISTS idx_dash_org_user ON dashboard_layouts(organization_id, user_id);
+
+    -- Phase 2: Multi-Branch Foundation (100% additive, idempotent, preserves existing data)
+    CREATE TABLE IF NOT EXISTS branches (
+      id VARCHAR(64) PRIMARY KEY,
+      organization_id VARCHAR(64) NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+      name VARCHAR(255) NOT NULL,
+      code VARCHAR(64) NOT NULL,
+      is_main_branch BOOLEAN NOT NULL DEFAULT FALSE,
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      branch_admin_id VARCHAR(64),
+      address TEXT,
+      city VARCHAR(255),
+      state VARCHAR(255),
+      country VARCHAR(255),
+      postal_code VARCHAR(64),
+      phone VARCHAR(64),
+      email VARCHAR(255),
+      metadata JSONB DEFAULT '{}'::jsonb,
+      created_by VARCHAR(64),
+      updated_by VARCHAR(64),
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_branches_org_code ON branches (organization_id, LOWER(TRIM(code)));
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_branches_org_name ON branches (organization_id, LOWER(TRIM(name)));
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_branches_one_main_per_org ON branches (organization_id) WHERE is_main_branch = TRUE;
+    CREATE INDEX IF NOT EXISTS idx_branches_org_active ON branches (organization_id, is_active);
+
+    ALTER TABLE organizations ADD COLUMN IF NOT EXISTS max_branches INT NOT NULL DEFAULT 10;
+    ALTER TABLE organizations ADD COLUMN IF NOT EXISTS main_admin_user_id VARCHAR(64);
+
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS branch_id VARCHAR(64);
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS branch_role VARCHAR(32) NOT NULL DEFAULT 'EMPLOYEE';
+    CREATE INDEX IF NOT EXISTS idx_users_org_branch ON users (organization_id, branch_id);
+    CREATE INDEX IF NOT EXISTS idx_users_org_branch_role ON users (organization_id, branch_role);
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_users_one_main_admin_per_org ON users (organization_id) WHERE branch_role = 'MAIN_ADMIN' AND is_active = TRUE;
+
+    ALTER TABLE custom_records ADD COLUMN IF NOT EXISTS branch_id VARCHAR(64);
+    ALTER TABLE activities ADD COLUMN IF NOT EXISTS branch_id VARCHAR(64);
+    ALTER TABLE documents ADD COLUMN IF NOT EXISTS branch_id VARCHAR(64);
+    ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS branch_id VARCHAR(64);
+    ALTER TABLE notifications ADD COLUMN IF NOT EXISTS branch_id VARCHAR(64);
+
+    CREATE INDEX IF NOT EXISTS idx_cr_org_branch_mod_created ON custom_records (organization_id, branch_id, module_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cr_org_branch_mod_status ON custom_records (organization_id, branch_id, module_id, LOWER(TRIM(data->>'status')), created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_activities_org_branch_rec ON activities (organization_id, branch_id, record_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_docs_org_branch_rec ON documents (organization_id, branch_id, record_id);
+    CREATE INDEX IF NOT EXISTS idx_audit_org_branch_created ON audit_logs (organization_id, branch_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_notifications_org_branch_usr ON notifications (organization_id, branch_id, user_id, is_read);
   `;
 
   await execPg(schemaSql);

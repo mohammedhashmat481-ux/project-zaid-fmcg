@@ -1,5 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import User from '../models/User';
+import { serverCache } from '../utils/cache';
 
 interface DecodedToken {
   id: string;
@@ -8,7 +10,7 @@ interface DecodedToken {
   organizationId: string;
 }
 
-export const authenticate = (req: Request, res: Response, next: NextFunction): void => {
+export const authenticate = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     let token = '';
 
@@ -51,13 +53,28 @@ export const authenticate = (req: Request, res: Response, next: NextFunction): v
       return;
     }
 
-    req.user = decoded;
-    
     // Also enforce that the user's tenant matches the request tenant context if specified
     if (req.organizationId && req.organizationId.toString() !== decoded.organizationId) {
       res.status(403).json({ error: 'Cross-tenant access forbidden. Access denied.' });
       return;
     }
+
+    // Verify user account still exists and is active (short-cached, immediately evicted on user deactivation/deletion)
+    const activeCacheKey = `auth:active:${decoded.organizationId}:${decoded.id}`;
+    let activeFlag = serverCache.get<boolean>(activeCacheKey);
+    if (typeof activeFlag !== 'boolean') {
+      const dbUser = await User.findOne({ _id: decoded.id, organizationId: decoded.organizationId })
+        .select('_id isActive')
+        .lean();
+      activeFlag = Boolean(dbUser && dbUser.isActive !== false);
+      serverCache.set(activeCacheKey, activeFlag, 30);
+    }
+    if (!activeFlag) {
+      res.status(401).json({ error: 'Account is deactivated or no longer exists.' });
+      return;
+    }
+
+    req.user = decoded;
 
     // Automatically bind organizationId from user if not resolved yet
     if (!req.organizationId) {

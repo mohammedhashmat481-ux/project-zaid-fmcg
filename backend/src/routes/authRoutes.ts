@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import User from '../models/User';
 import Role from '../models/Role';
+import Branch from '../models/Branch';
 import Organization from '../models/Organization';
 import ModuleDefinition from '../models/ModuleDefinition';
 import CustomRecord from '../models/CustomRecord';
@@ -15,6 +16,7 @@ import {
   sanitizeUserOutput,
   invalidateAuthRoleCache
 } from '../middleware/authorization';
+import { getBranchContext, invalidateBranchContextCache } from '../middleware/branchScope';
 import { encrypt, decrypt, euclideanDistance } from '../utils/encryption';
 import { haversineDistance } from '../utils/geoUtils';
 import { seedNewTenantData } from '../utils/seeder';
@@ -751,9 +753,18 @@ router.get('/me', authenticate, async (req: Request, res: Response): Promise<voi
       const fetchedRole = await Role.findById(role);
       if (fetchedRole) role = fetchedRole;
     }
+    const branchCtx = await getBranchContext(req);
+    const sanitized = sanitizeUserOutput(user);
     res.status(200).json({
-      user: sanitizeUserOutput(user),
+      user: {
+        ...sanitized,
+        branchId: branchCtx?.branchId || sanitized.branchId || null,
+        branchRole: branchCtx?.branchRole || sanitized.branchRole || 'EMPLOYEE',
+        isMainAdmin: Boolean(branchCtx?.isMainAdmin),
+        isBranchAdmin: Boolean(branchCtx?.isBranchAdmin)
+      },
       role: role || user.roleId,
+      branchContext: branchCtx,
       subdomain: org?.subdomain || 'sales'
     });
   } catch (error: any) {
@@ -1218,13 +1229,33 @@ router.post('/face/disable', authenticate, async (req: Request, res: Response): 
   }
 });
 
-// 8. List Tenant Users (Strictly tenant & hierarchy scoped; NEVER returns password secrets)
+// 8. List Tenant Users (Strictly tenant, branch & hierarchy scoped; NEVER returns password secrets)
 router.get('/users', authenticate, requireTenant, async (req: Request, res: Response): Promise<void> => {
   try {
     const orgId = req.organizationId!;
     const isDropdown = req.query.purpose === 'dropdown';
-    const requesterIsAdmin = await isRequesterAdmin(req);
-    const scopeKey = requesterIsAdmin ? 'admin' : `${req.user?.id}:${req.user?.roleId || 'role'}`;
+    const branchCtx = await getBranchContext(req);
+    const requestedBranchId = req.query.branchId ? String(req.query.branchId).trim() : '';
+
+    if (!branchCtx) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    // Reject cross-branch query parameter from non-Main-Admin users
+    if (
+      !branchCtx.canAccessAllBranches &&
+      requestedBranchId &&
+      requestedBranchId.toUpperCase() !== 'ALL' &&
+      requestedBranchId !== String(branchCtx.branchId || '')
+    ) {
+      res.status(403).json({ error: 'Access denied: Cross-branch user access is forbidden.' });
+      return;
+    }
+
+    const scopeKey = branchCtx.canAccessAllBranches
+      ? `org:${requestedBranchId || 'all'}`
+      : `b:${branchCtx.branchId || 'none'}:${req.user?.id}:${req.user?.roleId || 'role'}`;
     const cacheKey = isDropdown ? `${CacheKeys.userDropdown(orgId)}:${scopeKey}` : null;
 
     if (cacheKey) {
@@ -1237,18 +1268,24 @@ router.get('/users', authenticate, requireTenant, async (req: Request, res: Resp
     }
 
     const query: Record<string, any> = { organizationId: orgId };
-    if (!requesterIsAdmin) {
+    if (branchCtx.canAccessAllBranches) {
+      if (requestedBranchId && requestedBranchId.toUpperCase() !== 'ALL') {
+        query.branchId = requestedBranchId;
+      }
+    } else {
       await HierarchyService.modifyUserQuery(query, req.user as any, orgId);
     }
 
     const rawUsers = isDropdown
       ? await User.find(query)
           .populate('roleId', 'name')
-          .select('_id id firstName lastName email userCode roleId department isActive isApproved reportingManager')
+          .populate('branchId', 'name code isMainBranch')
+          .select('_id id firstName lastName email userCode roleId department isActive isApproved reportingManager branchId branchRole')
           .lean()
       : await User.find(query)
           .populate('roleId', 'name')
           .populate('reportingManager', 'firstName lastName email')
+          .populate('branchId', 'name code isMainBranch')
           .select('-passwordHash -plainPassword -refreshTokens -faceRecognition.encryptedEmbedding');
 
     const users = (rawUsers || []).map((u: any) => sanitizeUserOutput(u));
@@ -1264,10 +1301,19 @@ router.get('/users', authenticate, requireTenant, async (req: Request, res: Resp
   }
 });
 
-// 9. Add User (Organization Admin Only — never stores or returns plainPassword)
-router.post('/users', authenticate, requireTenant, requireAdmin, async (req: Request, res: Response): Promise<void> => {
+// 9. Add User (Organization Admin OR Branch Admin strictly inside own branch — never stores plainPassword)
+router.post('/users', authenticate, requireTenant, async (req: Request, res: Response): Promise<void> => {
   try {
-    const { email, password, firstName, lastName, roleId, department, reportingManager } = req.body;
+    const branchCtx = await getBranchContext(req);
+    const requesterIsOrgAdmin = await isRequesterAdmin(req);
+    const canCreateUsers = Boolean(branchCtx?.isMainAdmin || branchCtx?.isBranchAdmin || (branchCtx?.canAccessAllBranches && requesterIsOrgAdmin));
+
+    if (!branchCtx || !canCreateUsers) {
+      res.status(403).json({ error: 'Access denied: Administrator privileges are required to create users.' });
+      return;
+    }
+
+    const { email, password, firstName, lastName, roleId, department, reportingManager, branchId, branchRole } = req.body;
     if (!email || !password || !firstName || !lastName || !roleId) {
       res.status(400).json({ error: 'All fields are required.' });
       return;
@@ -1275,6 +1321,35 @@ router.post('/users', authenticate, requireTenant, requireAdmin, async (req: Req
     if (String(password).length < 6) {
       res.status(400).json({ error: 'Password must be at least 6 characters.' });
       return;
+    }
+
+    // Never allow creating a second MAIN_ADMIN directly via POST /auth/users
+    if (branchRole && String(branchRole).toUpperCase() === 'MAIN_ADMIN') {
+      res.status(403).json({ error: 'Cannot create a Main Admin via user creation. Use explicit Main Admin designation.' });
+      return;
+    }
+    if (branchRole && String(branchRole).toUpperCase() === 'BRANCH_ADMIN' && !branchCtx.isMainAdmin) {
+      res.status(403).json({ error: 'Only the designated Main Admin can assign Branch Admins.' });
+      return;
+    }
+
+    // Resolve and validate branch assignment
+    let assignedBranchId: string | null = null;
+    if (branchCtx.isBranchAdmin && !branchCtx.canAccessAllBranches) {
+      if (branchId && String(branchId) !== String(branchCtx.branchId)) {
+        res.status(403).json({ error: 'Access denied: Branch Admins can only create employees in their own assigned branch.' });
+        return;
+      }
+      assignedBranchId = branchCtx.branchId;
+    } else if (branchId) {
+      const targetBranch = await Branch.findOne({ _id: String(branchId), organizationId: req.organizationId, isActive: true })
+        .select('_id')
+        .lean();
+      if (!targetBranch) {
+        res.status(400).json({ error: 'Invalid or inactive branch for this organization.' });
+        return;
+      }
+      assignedBranchId = String(targetBranch._id || targetBranch.id);
     }
 
     const existingUser = await User.findOne({ email: email.toLowerCase().trim() });
@@ -1290,12 +1365,42 @@ router.post('/users', authenticate, requireTenant, requireAdmin, async (req: Req
       return;
     }
 
-    // Validate reportingManager belongs to the same organization if specified
+    // Branch Admins cannot assign organization-wide Admin roles to new users
+    if (branchCtx.isBranchAdmin && !branchCtx.canAccessAllBranches && isAdminRoleName(selectedRole.name)) {
+      res.status(403).json({ error: 'Access denied: Branch Admins cannot assign organization administrator roles.' });
+      return;
+    }
+
+    // Validate reportingManager belongs to the same organization AND same branch (blocks accidental cross-branch Team Lead assignment)
     if (reportingManager) {
-      const mgr = await User.findOne({ _id: reportingManager, organizationId: req.organizationId }).select('_id').lean();
+      const mgr = await User.findOne({ _id: reportingManager, organizationId: req.organizationId })
+        .select('_id branchId branchRole')
+        .lean();
       if (!mgr) {
         res.status(400).json({ error: 'Invalid reporting manager for this organization.' });
         return;
+      }
+      const mgrBranchId = mgr.branchId ? String(mgr.branchId) : null;
+      const mgrIsMainAdmin = String(mgr.branchRole || '').toUpperCase() === 'MAIN_ADMIN';
+      const isCrossBranchMgr = Boolean(
+        assignedBranchId &&
+        mgrBranchId &&
+        mgrBranchId !== String(assignedBranchId) &&
+        !mgrIsMainAdmin
+      );
+      if (isCrossBranchMgr) {
+        if (branchCtx.isBranchAdmin && !branchCtx.canAccessAllBranches) {
+          res.status(403).json({
+            error: 'Access denied: Branch Admins cannot assign a reporting manager from another branch.'
+          });
+          return;
+        }
+        if (req.body.allowCrossBranchManager !== true) {
+          res.status(400).json({
+            error: 'Cross-branch Team Lead / reporting manager assignment is blocked by default. Both users must belong to the same branch unless explicitly authorized by the Main Admin.'
+          });
+          return;
+        }
       }
     }
 
@@ -1330,6 +1435,8 @@ router.post('/users', authenticate, requireTenant, requireAdmin, async (req: Req
     const newUser = await User.create({
       organizationId: req.organizationId,
       roleId,
+      branchId: assignedBranchId,
+      branchRole: 'EMPLOYEE',
       firstName: firstName.trim(),
       lastName: lastName.trim(),
       email: email.toLowerCase().trim(),
@@ -1349,6 +1456,7 @@ router.post('/users', authenticate, requireTenant, requireAdmin, async (req: Req
       department: department || ''
     });
 
+    invalidateBranchContextCache(req.organizationId!);
     invalidateAuthRoleCache(req.organizationId!);
     CacheInvalidators.invalidateUsers(req.organizationId!);
     CacheInvalidators.invalidateDashboard(req.organizationId!);
@@ -1358,18 +1466,28 @@ router.post('/users', authenticate, requireTenant, requireAdmin, async (req: Req
   }
 });
 
-// 10. Update User (Admin for full user management; non-admin self-edit strictly limited to firstName/lastName)
+// 10. Update User (Main Admin / org Admin: org-wide; Branch Admin: own branch employees only; Employee: self firstName/lastName/password only)
 router.put('/users/:id', authenticate, requireTenant, async (req: Request, res: Response): Promise<void> => {
   try {
-    const requesterIsAdmin = await isRequesterAdmin(req);
+    const branchCtx = await getBranchContext(req);
+    const requesterIsOrgAdmin = await isRequesterAdmin(req);
+    const isOrgWideAdmin = Boolean(branchCtx?.isMainAdmin || (branchCtx?.canAccessAllBranches && requesterIsOrgAdmin));
+    const isBranchAdmin = Boolean(branchCtx?.isBranchAdmin && !isOrgWideAdmin);
+    const requesterCanManage = isOrgWideAdmin || isBranchAdmin;
     const isSelf = String(req.user?.id || '') === String(req.params.id || '');
 
-    if (!requesterIsAdmin && !isSelf) {
+    if (!branchCtx || (!requesterCanManage && !isSelf)) {
       res.status(403).json({ error: 'Access denied: You do not have permission to modify other users.' });
       return;
     }
 
-    // Strictly block self-privilege escalation or security setting tampering by non-admins
+    // Never allow elevating ANY user to MAIN_ADMIN via PUT /users/:id (prevents creating a second Main Admin)
+    if (req.body.branchRole !== undefined && String(req.body.branchRole).toUpperCase() === 'MAIN_ADMIN') {
+      res.status(403).json({ error: 'Access denied: Main Admin can only be designated via POST /api/v1/branches/designate-main-admin.' });
+      return;
+    }
+
+    // Strictly block self-privilege escalation or security/branch tampering by non-admins
     const SENSITIVE_FIELDS = [
       'roleId',
       'email',
@@ -1385,24 +1503,42 @@ router.put('/users/:id', authenticate, requireTenant, async (req: Request, res: 
       'reportingManager',
       'department',
       'organizationId',
-      'userCode'
+      'userCode',
+      'branchId',
+      'branchRole'
     ];
 
-    if (!requesterIsAdmin && isSelf) {
+    if (!requesterCanManage && isSelf) {
       const attemptedSensitive = SENSITIVE_FIELDS.filter((f) => req.body[f] !== undefined);
       if (attemptedSensitive.length > 0) {
         res.status(403).json({
-          error: `Access denied: You cannot modify protected security/role field(s): ${attemptedSensitive.join(', ')}.`
+          error: `Access denied: You cannot modify protected security/role/branch field(s): ${attemptedSensitive.join(', ')}.`
         });
         return;
       }
     }
 
-    const { firstName, lastName, roleId, email, password, skipFace, skipLocation, isActive, isApproved, approvalStatus, reportingManager, department } = req.body;
+    const { firstName, lastName, roleId, email, password, skipFace, skipLocation, isActive, isApproved, approvalStatus, reportingManager, department, branchId } = req.body;
     const user = await User.findOne({ _id: req.params.id, organizationId: req.organizationId });
     if (!user) {
       res.status(404).json({ error: 'User not found.' });
       return;
+    }
+
+    // Branch Admin containment: can ONLY edit users inside their own branch, never Main Admin, never change branchId/branchRole
+    if (isBranchAdmin) {
+      if (user.branchRole === 'MAIN_ADMIN' || (branchCtx.mainAdminUserId && String(user._id || user.id) === branchCtx.mainAdminUserId)) {
+        res.status(403).json({ error: 'Access denied: Branch Admins cannot modify the Organization Main Admin.' });
+        return;
+      }
+      if (String(user.branchId || '') !== String(branchCtx.branchId || '')) {
+        res.status(403).json({ error: 'Access denied: Branch Admins can only modify employees assigned to their own branch.' });
+        return;
+      }
+      if ((branchId !== undefined && String(branchId || '') !== String(branchCtx.branchId || '')) || req.body.branchRole !== undefined) {
+        res.status(403).json({ error: 'Access denied: Only the Main Admin can change branch assignments or branch roles.' });
+        return;
+      }
     }
 
     if (firstName !== undefined) user.firstName = String(firstName).trim();
@@ -1417,11 +1553,15 @@ router.put('/users/:id', authenticate, requireTenant, async (req: Request, res: 
       user.plainPassword = null;
     }
 
-    if (requesterIsAdmin) {
+    if (requesterCanManage) {
       if (roleId !== undefined) {
         const selectedRole = await Role.findOne({ _id: roleId, organizationId: req.organizationId });
         if (!selectedRole) {
           res.status(400).json({ error: 'Invalid role for this organization.' });
+          return;
+        }
+        if (isBranchAdmin && isAdminRoleName(selectedRole.name)) {
+          res.status(403).json({ error: 'Access denied: Branch Admins cannot assign organization administrator roles.' });
           return;
         }
         user.roleId = roleId;
@@ -1437,6 +1577,28 @@ router.put('/users/:id', authenticate, requireTenant, async (req: Request, res: 
         }
         const cleanFirstName = (firstName || user.firstName).trim().toUpperCase().replace(/[^A-Z]/g, '');
         user.userCode = `${rolePrefix}-${cleanFirstName}`;
+      }
+      if (isOrgWideAdmin && branchId !== undefined) {
+        if (branchId) {
+          const targetBranch = await Branch.findOne({ _id: String(branchId), organizationId: req.organizationId, isActive: true })
+            .select('_id')
+            .lean();
+          if (!targetBranch) {
+            res.status(400).json({ error: 'Invalid or inactive branch for this organization.' });
+            return;
+          }
+          if (user.branchRole === 'BRANCH_ADMIN' && String(user.branchId || '') !== String(branchId)) {
+            res.status(409).json({ error: 'Unassign Branch Admin role before moving this user to another branch.' });
+            return;
+          }
+          user.branchId = String(branchId);
+        } else {
+          if (user.branchRole === 'BRANCH_ADMIN') {
+            res.status(409).json({ error: 'Unassign Branch Admin role before clearing branch assignment.' });
+            return;
+          }
+          user.branchId = null;
+        }
       }
       if (email !== undefined) {
         const nextEmail = String(email).toLowerCase().trim();
@@ -1498,10 +1660,35 @@ router.put('/users/:id', authenticate, requireTenant, async (req: Request, res: 
       }
       if (reportingManager !== undefined) {
         if (reportingManager) {
-          const mgr = await User.findOne({ _id: reportingManager, organizationId: req.organizationId }).select('_id').lean();
+          const mgr = await User.findOne({ _id: reportingManager, organizationId: req.organizationId })
+            .select('_id branchId branchRole')
+            .lean();
           if (!mgr) {
             res.status(400).json({ error: 'Invalid reporting manager for this organization.' });
             return;
+          }
+          const effectiveUserBranchId = user.branchId ? String(user.branchId) : null;
+          const mgrBranchId = mgr.branchId ? String(mgr.branchId) : null;
+          const mgrIsMainAdmin = String(mgr.branchRole || '').toUpperCase() === 'MAIN_ADMIN';
+          const isCrossBranchMgr = Boolean(
+            effectiveUserBranchId &&
+            mgrBranchId &&
+            mgrBranchId !== effectiveUserBranchId &&
+            !mgrIsMainAdmin
+          );
+          if (isCrossBranchMgr) {
+            if (isBranchAdmin) {
+              res.status(403).json({
+                error: 'Access denied: Branch Admins cannot assign a reporting manager from another branch.'
+              });
+              return;
+            }
+            if (!isOrgWideAdmin || req.body.allowCrossBranchManager !== true) {
+              res.status(400).json({
+                error: 'Cross-branch Team Lead / reporting manager assignment is blocked by default. Both users must belong to the same branch unless explicitly authorized by the Main Admin.'
+              });
+              return;
+            }
           }
         }
         user.reportingManager = reportingManager || null;
@@ -1510,6 +1697,7 @@ router.put('/users/:id', authenticate, requireTenant, async (req: Request, res: 
     }
 
     await user.save();
+    invalidateBranchContextCache(req.organizationId!, String(user._id || user.id));
     invalidateAuthRoleCache(req.organizationId!, String(user._id || user.id));
     CacheInvalidators.invalidateUsers(req.organizationId!);
     CacheInvalidators.invalidateDashboard(req.organizationId!);
@@ -1519,12 +1707,26 @@ router.put('/users/:id', authenticate, requireTenant, async (req: Request, res: 
   }
 });
 
-// 11. Get Lead Count for User Before Deletion (Organization Admin Only)
-router.get('/users/:id/lead-count', authenticate, requireTenant, requireAdmin, async (req: Request, res: Response): Promise<void> => {
+// 11. Get Lead Count for User Before Deletion (Organization Admin / Branch Admin within own branch)
+router.get('/users/:id/lead-count', authenticate, requireTenant, async (req: Request, res: Response): Promise<void> => {
   try {
+    const branchCtx = await getBranchContext(req);
+    const requesterIsAdmin = await isRequesterAdmin(req);
+    const isOrgWideAdmin = Boolean(branchCtx?.canAccessAllBranches && requesterIsAdmin);
+    const isBranchAdmin = Boolean(branchCtx?.isBranchAdmin && branchCtx.branchId);
+    if (!isOrgWideAdmin && !isBranchAdmin) {
+      res.status(403).json({ error: 'Access denied: Administrator privileges are required.' });
+      return;
+    }
+
     const user = await User.findOne({ _id: req.params.id, organizationId: req.organizationId });
     if (!user) {
       res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    if (isBranchAdmin && String(user.branchId || '') !== String(branchCtx?.branchId || '')) {
+      res.status(403).json({ error: 'Access denied: Branch Admins can only inspect users in their own branch.' });
       return;
     }
 
@@ -1552,9 +1754,18 @@ router.get('/users/:id/lead-count', authenticate, requireTenant, requireAdmin, a
   }
 });
 
-// 12. Delete User (Organization Admin Only — Requires 0 assigned leads)
-router.delete('/users/:id', authenticate, requireTenant, requireAdmin, async (req: Request, res: Response): Promise<void> => {
+// 12. Delete User (Organization Main Admin OR Branch Admin for own-branch employees — Requires 0 assigned leads)
+router.delete('/users/:id', authenticate, requireTenant, async (req: Request, res: Response): Promise<void> => {
   try {
+    const branchCtx = await getBranchContext(req);
+    const requesterIsAdmin = await isRequesterAdmin(req);
+    const isOrgWideAdmin = Boolean(branchCtx?.canAccessAllBranches && requesterIsAdmin);
+    const isBranchAdmin = Boolean(branchCtx?.isBranchAdmin && branchCtx.branchId);
+    if (!isOrgWideAdmin && !isBranchAdmin) {
+      res.status(403).json({ error: 'Access denied: Administrator privileges are required.' });
+      return;
+    }
+
     if (String(req.user?.id || '') === String(req.params.id || '')) {
       res.status(400).json({ error: 'You cannot delete your own active administrator account.' });
       return;
@@ -1564,6 +1775,25 @@ router.delete('/users/:id', authenticate, requireTenant, requireAdmin, async (re
     if (!user) {
       res.status(404).json({ error: 'User not found.' });
       return;
+    }
+
+    // Protect designated Organization Main Admin from accidental deletion
+    const org = await Organization.findById(req.organizationId).select('_id mainAdminUserId').lean();
+    if (user.branchRole === 'MAIN_ADMIN' || (org?.mainAdminUserId && String(org.mainAdminUserId) === String(user._id || user.id))) {
+      res.status(400).json({ error: 'Cannot delete the designated Organization Main Admin. Transfer Main Admin designation first.' });
+      return;
+    }
+
+    // Branch Admin containment: cannot delete users from other branches or another Branch Admin
+    if (isBranchAdmin) {
+      if (String(user.branchId || '') !== String(branchCtx?.branchId || '')) {
+        res.status(403).json({ error: 'Access denied: Branch Admins can only delete employees assigned to their own branch.' });
+        return;
+      }
+      if (user.branchRole === 'BRANCH_ADMIN') {
+        res.status(403).json({ error: 'Access denied: Only the Main Admin can manage Branch Admin accounts.' });
+        return;
+      }
     }
 
     // Check if user still has assigned leads
@@ -1592,6 +1822,7 @@ router.delete('/users/:id', authenticate, requireTenant, requireAdmin, async (re
     }
 
     await User.deleteOne({ _id: user._id, organizationId: req.organizationId });
+    invalidateBranchContextCache(req.organizationId!, String(user._id || user.id));
     invalidateAuthRoleCache(req.organizationId!, String(user._id || user.id));
     CacheInvalidators.invalidateUsers(req.organizationId!);
     CacheInvalidators.invalidateDashboard(req.organizationId!);

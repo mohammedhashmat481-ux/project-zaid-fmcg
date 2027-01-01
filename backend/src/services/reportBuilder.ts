@@ -6,7 +6,11 @@ export class ReportBuilderService {
   /**
    * Evaluates a report definition and returns aggregated summary data.
    */
-  public static async generateReport(report: IReportDefinition, reqUser?: { id: string; roleId: string }): Promise<any[]> {
+  public static async generateReport(
+    report: IReportDefinition,
+    reqUser?: { id: string; roleId: string },
+    branchId?: string | null
+  ): Promise<any[]> {
     const pipeline: any[] = [];
 
     // 1. Initial Match for Organization and Module
@@ -14,6 +18,10 @@ export class ReportBuilderService {
       organizationId: report.organizationId,
       moduleId: report.moduleId
     };
+
+    if (branchId) {
+      matchStage.branchId = branchId;
+    }
 
     if (reqUser) {
       await HierarchyService.modifyRecordQuery(matchStage, reqUser, report.organizationId);
@@ -115,11 +123,19 @@ export class ReportBuilderService {
   /**
    * Fetches raw rows for detailed table report display.
    */
-  public static async getReportDetails(report: IReportDefinition, reqUser?: { id: string; roleId: string }): Promise<any[]> {
+  public static async getReportDetails(
+    report: IReportDefinition,
+    reqUser?: { id: string; roleId: string },
+    branchId?: string | null
+  ): Promise<any[]> {
     const query: Record<string, any> = {
       organizationId: report.organizationId,
       moduleId: report.moduleId
     };
+
+    if (branchId) {
+      query.branchId = branchId;
+    }
 
     if (reqUser) {
       await HierarchyService.modifyRecordQuery(query, reqUser, report.organizationId);

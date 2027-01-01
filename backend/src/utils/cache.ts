@@ -192,7 +192,7 @@ export const CacheInvalidators = {
     const lastPurge = lastReportInvalidationByOrg.get(orgId) || 0;
     if (!userId || now - lastPurge >= REPORT_INVALIDATION_COOLDOWN_MS) {
       lastReportInvalidationByOrg.set(orgId, now);
-      serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${escapeRegex(orgId)}(:|$)`));
+      serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|matrix-totals|regcamps|lead|branch-comp)|funnel|teleperf|gsearch):${escapeRegex(orgId)}(:|$)`));
     }
 
     // Invalidate all dashboard metric & leads list caches strictly within this organization so actor,
@@ -205,7 +205,7 @@ export const CacheInvalidators = {
     const lastPurge = lastReportInvalidationByOrg.get(orgId) || 0;
     if (!userId || now - lastPurge >= REPORT_INVALIDATION_COOLDOWN_MS) {
       lastReportInvalidationByOrg.set(orgId, now);
-      serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${escapeRegex(orgId)}(:|$)`));
+      serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|matrix-totals|regcamps|lead|branch-comp)|funnel|teleperf|gsearch):${escapeRegex(orgId)}(:|$)`));
     }
 
     if (campaignName) {
@@ -220,7 +220,7 @@ export const CacheInvalidators = {
   },
   invalidateReports: (orgId: string) => {
     lastReportInvalidationByOrg.set(orgId, Date.now());
-    return serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|lead)|funnel|teleperf):${escapeRegex(orgId)}(:|$)`));
+    return serverCache.invalidatePattern(new RegExp(`^(reports:(matrix|matrix-totals|regcamps|lead|branch-comp)|funnel|teleperf):${escapeRegex(orgId)}(:|$)`));
   },
   invalidateMaster: (orgId: string, apiPath?: string) => {
     if (apiPath) {
@@ -242,6 +242,7 @@ export const CacheInvalidators = {
   invalidateUsers: (orgId: string) => {
     serverCache.invalidatePattern(new RegExp(`^meta:hierarchy:${escapeRegex(orgId)}(:|$)`));
     serverCache.invalidatePattern(new RegExp(`^auth:user-meta:${escapeRegex(orgId)}(:|$)`));
+    serverCache.invalidatePattern(new RegExp(`^branch:ctx:${escapeRegex(orgId)}(:|$)`));
     return serverCache.invalidatePattern(new RegExp(`^users:dropdown:${escapeRegex(orgId)}(:|$)`));
   },
   invalidateAllForOrg: (orgId: string) => {

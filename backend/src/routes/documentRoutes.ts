@@ -4,9 +4,11 @@ import path from 'path';
 import fs from 'fs';
 import Document from '../models/Document';
 import CustomRecord from '../models/CustomRecord';
+import AuditLog from '../models/AuditLog';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
 import { isRequesterAdmin } from '../middleware/authorization';
+import { getBranchContext, resolveAuthorizedBranchFilter } from '../middleware/branchScope';
 import { HierarchyService } from '../utils/hierarchy';
 import { getUploadDir } from '../utils/uploadPaths';
 
@@ -68,10 +70,16 @@ const canAccessDocument = async (req: Request, doc: any): Promise<boolean> => {
   if (!doc || !req.user?.id || !req.organizationId) return false;
   if (String(doc.organizationId) !== String(req.organizationId)) return false;
 
-  if (await isRequesterAdmin(req)) return true;
-
   const scope = await HierarchyService.getVisibilityScope(req.user as any, req.organizationId);
-  if (scope.isSuper) return true;
+
+  // Strict cross-branch isolation: branch-scoped users (including Branch Admins) can ONLY access docs in their branch
+  if (scope.branchId && String(doc.branchId || '') !== scope.branchId) {
+    return false;
+  }
+
+  if (scope.isOrgWide || (scope.isSuper && (!scope.branchId || String(doc.branchId || '') === scope.branchId))) {
+    return true;
+  }
 
   if (doc.uploadedBy && scope.allowedUserIds.includes(String(doc.uploadedBy))) {
     return true;
@@ -102,6 +110,19 @@ router.post('/upload', upload.single('file'), async (req: Request, res: Response
     }
 
     const { recordId } = req.body;
+    const requestedBranchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.body.branchId ? String(req.body.branchId) : undefined
+    );
+    if (!requestedBranchFilter.allowed) {
+      try { fs.unlinkSync(req.file.path); } catch (_) {}
+      res.status(requestedBranchFilter.status || 403).json({
+        error: requestedBranchFilter.error || 'Access denied: Invalid branch for document upload.'
+      });
+      return;
+    }
+
+    let docBranchId: string | null = requestedBranchFilter.branchId;
 
     if (recordId) {
       const record = await CustomRecord.findOne({
@@ -119,10 +140,17 @@ router.post('/upload', upload.single('file'), async (req: Request, res: Response
         res.status(403).json({ error: 'Access denied: You do not have permission to attach files to this record.' });
         return;
       }
+      docBranchId = record.branchId ? String(record.branchId) : docBranchId;
+    }
+
+    if (!docBranchId) {
+      const branchCtx = await getBranchContext(req);
+      docBranchId = branchCtx?.branchId || null;
     }
 
     const doc = await Document.create({
       organizationId: req.organizationId,
+      branchId: docBranchId,
       name: req.file.originalname,
       filePath: `/uploads/${req.file.filename}`, // relative static URL path
       mimeType: req.file.mimetype,
@@ -131,6 +159,16 @@ router.post('/upload', upload.single('file'), async (req: Request, res: Response
       uploadedBy: req.user?.id,
       recordId: recordId || undefined
     });
+
+    await AuditLog.create({
+      organizationId: req.organizationId,
+      branchId: docBranchId,
+      userId: String(req.user?.id || ''),
+      action: 'document.upload',
+      resource: 'Document',
+      resourceId: String(doc._id || doc.id),
+      newValue: { name: doc.name, recordId: recordId || null, branchId: docBranchId }
+    }).catch(() => {});
 
     res.status(201).json(doc);
   } catch (error) {
@@ -141,10 +179,24 @@ router.post('/upload', upload.single('file'), async (req: Request, res: Response
   }
 });
 
-// 2. List documents (enforces tenant + record/hierarchy ownership)
+// 2. List documents (enforces tenant + branch + record/hierarchy ownership)
 router.get('/', async (req: Request, res: Response): Promise<void> => {
   try {
+    const branchFilter = await resolveAuthorizedBranchFilter(
+      req,
+      req.query.branchId ? String(req.query.branchId) : undefined
+    );
+    if (!branchFilter.allowed) {
+      res.status(branchFilter.status || 403).json({
+        error: branchFilter.error || 'Access denied: Cross-branch document query is forbidden.'
+      });
+      return;
+    }
+
     const query: Record<string, any> = { organizationId: req.organizationId };
+    if (branchFilter.branchId) {
+      query.branchId = branchFilter.branchId;
+    }
 
     if (req.query.recordId) {
       const record = await CustomRecord.findOne({
@@ -235,6 +287,15 @@ router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
     }
 
     await Document.findByIdAndDelete(doc._id);
+    await AuditLog.create({
+      organizationId: req.organizationId,
+      branchId: doc.branchId ? String(doc.branchId) : null,
+      userId: String(req.user?.id || ''),
+      action: 'document.delete',
+      resource: 'Document',
+      resourceId: String(doc._id || doc.id),
+      oldValue: { name: doc.name, recordId: doc.recordId || null, branchId: doc.branchId || null }
+    }).catch(() => {});
     res.status(200).json({ message: 'Document deleted successfully.' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete document.' });
@@ -266,8 +327,20 @@ router.put('/:id', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    const prevName = doc.name;
     doc.name = name.trim();
     await doc.save();
+
+    await AuditLog.create({
+      organizationId: req.organizationId,
+      branchId: doc.branchId ? String(doc.branchId) : null,
+      userId: String(req.user?.id || ''),
+      action: 'document.update',
+      resource: 'Document',
+      resourceId: String(doc._id || doc.id),
+      oldValue: { name: prevName },
+      newValue: { name: doc.name }
+    }).catch(() => {});
 
     res.status(200).json(doc);
   } catch (error) {

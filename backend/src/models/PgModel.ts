@@ -171,6 +171,58 @@ export class PgQueryChain {
               }
             });
           }
+        } else if (path === 'branchId') {
+          const ids = [...new Set(docs.map((d: any) => {
+            const v = d.branchId;
+            return typeof v === 'object' ? (v?._id || v?.id) : v;
+          }).filter(Boolean))];
+          if (ids.length > 0) {
+            const placeholders = ids.map((_, i) => `$${i + 1}`).join(', ');
+            const rows = await queryPg(`SELECT id, name, code, is_main_branch, is_active FROM branches WHERE id IN (${placeholders})`, ids);
+            const map = new Map<string, any>();
+            rows.forEach((r: any) => {
+              map.set(r.id, {
+                _id: r.id,
+                id: r.id,
+                name: r.name,
+                code: r.code,
+                isMainBranch: r.is_main_branch,
+                isActive: r.is_active
+              });
+            });
+            docs.forEach((d: any) => {
+              const rawId = typeof d.branchId === 'object' ? (d.branchId?._id || d.branchId?.id) : d.branchId;
+              if (rawId && map.has(rawId)) {
+                d.branchId = map.get(rawId);
+              }
+            });
+          }
+        } else if (path === 'branchAdminId') {
+          const ids = [...new Set(docs.map((d: any) => {
+            const v = d.branchAdminId;
+            return typeof v === 'object' ? (v?._id || v?.id) : v;
+          }).filter(Boolean))];
+          if (ids.length > 0) {
+            const placeholders = ids.map((_, i) => `$${i + 1}`).join(', ');
+            const rows = await queryPg(`SELECT id, first_name, last_name, email, branch_role FROM users WHERE id IN (${placeholders})`, ids);
+            const map = new Map<string, any>();
+            rows.forEach((r: any) => {
+              map.set(r.id, {
+                _id: r.id,
+                id: r.id,
+                firstName: r.first_name,
+                lastName: r.last_name,
+                email: r.email,
+                branchRole: r.branch_role
+              });
+            });
+            docs.forEach((d: any) => {
+              const rawId = typeof d.branchAdminId === 'object' ? (d.branchAdminId?._id || d.branchAdminId?.id) : d.branchAdminId;
+              if (rawId && map.has(rawId)) {
+                d.branchAdminId = map.get(rawId);
+              }
+            });
+          }
         } else if (path === 'moduleId') {
           const ids = [...new Set(docs.map((d: any) => {
             const v = d.moduleId;

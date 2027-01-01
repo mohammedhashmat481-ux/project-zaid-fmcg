@@ -4,6 +4,7 @@ export interface IAuditLog {
   _id?: string;
   id?: string;
   organizationId: any;
+  branchId?: any;
   userId: any;
   action: string;
   resource: string;
@@ -20,6 +21,7 @@ export interface IAuditLog {
 const mappings: FieldMapping[] = [
   { dbColumn: 'id', jsField: 'id' },
   { dbColumn: 'organization_id', jsField: 'organizationId' },
+  { dbColumn: 'branch_id', jsField: 'branchId' },
   { dbColumn: 'user_id', jsField: 'userId' },
   { dbColumn: 'action', jsField: 'action' },
   { dbColumn: 'resource', jsField: 'resource' },
