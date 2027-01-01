@@ -97,7 +97,7 @@ export async function seedDemoData(shouldDisconnect = false) {
         lastName: u.lastName,
         email: u.email,
         passwordHash,
-        plainPassword: 'novaleadnexa1309',
+        plainPassword: null,
         department: u.department,
         userCode: u.userCode,
         isVerified: true,

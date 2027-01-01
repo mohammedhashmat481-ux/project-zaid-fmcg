@@ -10,6 +10,7 @@ import api, { FILE_BASE_URL } from '../services/api';
 import { useToastStore } from '../store/toastStore';
 import { useAuthStore } from '../store/authStore';
 import { useThemeStore } from '../store/themeStore';
+import { openAuthenticatedDocument } from '../utils/documentDownload';
 
 // Normalization helper for bank names
 const normalizeBankForSubmit = (bankName: string): string => {
@@ -1691,14 +1692,13 @@ export default function RecordForm() {
                 <div className="flex items-center gap-2.5 truncate">
                   <Icons.FileText className="w-4 h-4 text-indigo-500 flex-shrink-0" />
                   <div className="truncate text-left">
-                    <a
-                      href={`${FILE_BASE_URL}${doc.filePath}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-xs font-bold text-slate-800 dark:text-white hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors"
+                    <button
+                      type="button"
+                      onClick={() => openAuthenticatedDocument(doc._id || doc.id, doc.name)}
+                      className="text-xs font-bold text-slate-800 dark:text-white hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer text-left"
                     >
                       {doc.name}
-                    </a>
+                    </button>
                     <span className="text-[10px] text-slate-400 block">
                       {(doc.size / 1024).toFixed(1)} KB • {new Date(doc.uploadedAt || doc.createdAt).toLocaleDateString()}
                     </span>

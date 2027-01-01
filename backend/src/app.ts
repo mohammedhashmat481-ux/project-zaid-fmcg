@@ -4,8 +4,12 @@ import helmet from 'helmet';
 import compression from 'compression';
 import path from 'path';
 import fs from 'fs';
-import { queryPg } from './config/postgres';
+import jwt from 'jsonwebtoken';
+import { queryPg, getDbStatus } from './config/postgres';
 import { resolveTenant } from './middleware/tenantMiddleware';
+import { isRequesterAdmin } from './middleware/authorization';
+import { HierarchyService } from './utils/hierarchy';
+import CustomRecord from './models/CustomRecord';
 import { logger } from './utils/logger';
 import { getUploadDir } from './utils/uploadPaths';
 import { slowRequestLogger, getRequestMetrics } from './middleware/slowRequestLogger';
@@ -152,6 +156,138 @@ app.use((req, res, next) => {
   next();
 });
 
+// Guard /uploads/* so public organization branding images remain accessible on Login,
+// while sensitive lead/KYC documents & company documents require authenticated tenant + access verification.
+app.use('/uploads', async (req, res, next) => {
+  try {
+    let decodedPath = '';
+    try {
+      decodedPath = decodeURIComponent(req.path || '');
+    } catch {
+      res.status(400).json({ error: 'Invalid upload path.' });
+      return;
+    }
+
+    if (!decodedPath || decodedPath.includes('..') || decodedPath.includes('\0') || decodedPath.includes('\\')) {
+      res.status(400).json({ error: 'Invalid upload path.' });
+      return;
+    }
+
+    const fileName = path.basename(decodedPath);
+    if (!fileName || fileName === '.' || fileName === '..') {
+      res.status(400).json({ error: 'Invalid file name.' });
+      return;
+    }
+
+    const relUploadPath = `/uploads/${fileName}`;
+
+    // 1. Allow public organization branding assets (logo, favicon, login background) unauthenticated
+    try {
+      const publicBranding = await queryPg(
+        `SELECT id FROM organizations
+         WHERE logo_url = $1 OR favicon_url = $1 OR login_bg_url = $1
+            OR logo_url LIKE $2 OR favicon_url LIKE $2 OR login_bg_url LIKE $2
+         LIMIT 1`,
+        [relUploadPath, `%/${fileName}`]
+      );
+      if (publicBranding && publicBranding.length > 0) {
+        return next();
+      }
+    } catch {
+      // Fail closed if DB check fails
+      res.status(503).json({ error: 'Unable to verify file access.' });
+      return;
+    }
+
+    // 2. All non-branding files require valid JWT authentication
+    const authHeader = req.headers.authorization;
+    const token =
+      (authHeader && authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : null) ||
+      (req as any).cookies?.token;
+
+    const jwtSecret = process.env.JWT_SECRET;
+    if (!token || !jwtSecret) {
+      res.status(401).json({ error: 'Authentication required to access uploaded documents.' });
+      return;
+    }
+
+    let payload: any;
+    try {
+      payload = jwt.verify(token, jwtSecret);
+    } catch {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+
+    const orgId = payload?.organizationId;
+    const userId = payload?.id;
+    if (!orgId || !userId || payload?.faceAuth || payload?.onboarding || payload?.mfa) {
+      res.status(401).json({ error: 'Invalid token identity.' });
+      return;
+    }
+
+    // Populate req.user & req.organizationId for authorization helpers
+    (req as any).user = payload;
+    (req as any).organizationId = orgId;
+
+    // 3. Check document table ownership & access rights
+    const docRows = await queryPg(
+      `SELECT id, organization_id, uploaded_by, record_id
+       FROM documents
+       WHERE file_path = $1 OR file_path LIKE $2
+       LIMIT 1`,
+      [relUploadPath, `%/${fileName}`]
+    );
+
+    if (docRows && docRows.length > 0) {
+      const doc = docRows[0];
+      if (String(doc.organization_id) !== String(orgId)) {
+        res.status(403).json({ error: 'Access denied.' });
+        return;
+      }
+
+      if (await isRequesterAdmin(req)) {
+        return next();
+      }
+
+      const scope = await HierarchyService.getVisibilityScope((req as any).user, orgId);
+      if (scope.isSuper || (doc.uploaded_by && scope.allowedUserIds.includes(String(doc.uploaded_by)))) {
+        return next();
+      }
+
+      if (doc.record_id) {
+        const record = await CustomRecord.findOne({ _id: doc.record_id, organizationId: orgId });
+        if (record && (await HierarchyService.checkRecordAccess(record, (req as any).user, orgId))) {
+          return next();
+        }
+      }
+
+      res.status(403).json({ error: 'Access denied: You do not have permission to view this document.' });
+      return;
+    }
+
+    // 4. Check organization company document (Admin of the same org only)
+    const orgDocRows = await queryPg(
+      `SELECT id FROM organizations
+       WHERE id = $1 AND (company_doc_url = $2 OR company_doc_url LIKE $3)
+       LIMIT 1`,
+      [orgId, relUploadPath, `%/${fileName}`]
+    );
+    if (orgDocRows && orgDocRows.length > 0) {
+      if (await isRequesterAdmin(req)) {
+        return next();
+      }
+      res.status(403).json({ error: 'Access denied: Administrator privileges required for organization documents.' });
+      return;
+    }
+
+    // 5. Fail closed for any unregistered/unknown file in /uploads/*
+    res.status(403).json({ error: 'Access denied.' });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to authorize document access.' });
+  }
+});
+
 // Serve static uploaded files (supporting all deployment folder structures)
 const candidateUploadDirs = [
   getUploadDir(),
@@ -171,19 +307,28 @@ for (const dir of candidateUploadDirs) {
 
 // 6. Health, Ready, and Version check endpoints (placed before tenant resolver)
 app.get('/health', async (req, res) => {
-  let dbStatus = 'connected';
+  const dbInfo = getDbStatus();
+  const isProd = process.env.NODE_ENV === 'production';
+  let dbConnected = false;
+  let dbStatus = 'disconnected';
   try {
     await queryPg('SELECT 1');
+    dbConnected = true;
+    dbStatus = 'connected';
   } catch (e: any) {
     dbStatus = `disconnected: ${e.message}`;
   }
 
+  const prodEngineValid = !isProd || dbInfo.engine === 'postgresql';
+  const healthy = dbConnected && prodEngineValid;
+
   const mem = process.memoryUsage();
-  res.status(200).json({
-    status: 'UP',
+  res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'UP' : 'DEGRADED',
     uptimeSeconds: Math.floor(process.uptime()),
     timestamp: new Date().toISOString(),
     database: dbStatus,
+    databaseEngine: dbInfo.engine,
     memory: {
       rssMb: Math.round(mem.rss / 1024 / 1024),
       heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
@@ -195,16 +340,29 @@ app.get('/health', async (req, res) => {
 });
 
 app.get('/ready', async (req, res) => {
+  const dbInfo = getDbStatus();
+  const isProd = process.env.NODE_ENV === 'production';
+  if (isProd && dbInfo.engine !== 'postgresql') {
+    res.status(503).json({
+      status: 'NOT_READY',
+      database: 'invalid_engine',
+      databaseEngine: dbInfo.engine,
+      error: 'Production requires PostgreSQL; local PGlite is not permitted.'
+    });
+    return;
+  }
   try {
     await queryPg('SELECT 1');
     res.status(200).json({
       status: 'READY',
-      database: 'connected'
+      database: 'connected',
+      databaseEngine: dbInfo.engine
     });
   } catch (err: any) {
     res.status(503).json({
       status: 'NOT_READY',
       database: 'disconnected',
+      databaseEngine: dbInfo.engine,
       error: err.message
     });
   }

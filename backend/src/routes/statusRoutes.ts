@@ -6,6 +6,7 @@ import CustomRecord from '../models/CustomRecord';
 import { queryPg } from '../config/postgres';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
+import { requireAdmin } from '../middleware/authorization';
 import { serverCache, CacheKeys, CacheInvalidators } from '../utils/cache';
 import { RAW_CAMPAIGN_DISPOSITIONS } from '../utils/leadStatusHelper';
 
@@ -120,8 +121,8 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 2. Create new status
-router.post('/', async (req: Request, res: Response): Promise<void> => {
+// 2. Create new status (Organization Admin Only)
+router.post('/', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const { name, color, icon, pipelinePosition, dashboardVisibility, isFinal, isSuccess, order } = req.body;
 
@@ -178,16 +179,13 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 3. Update status
-router.put('/:id', async (req: Request, res: Response): Promise<void> => {
+// 3. Update status (Organization Admin Only — strict tenant ownership, no cross-tenant IDOR fallback)
+router.put('/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const statusId = req.params.id;
     const { name, color, icon, pipelinePosition, dashboardVisibility, isFinal, isSuccess, order } = req.body;
 
-    let status = await Status.findOne({ _id: statusId, organizationId: req.organizationId });
-    if (!status) {
-      status = await Status.findById(statusId);
-    }
+    const status = await Status.findOne({ _id: statusId, organizationId: req.organizationId });
     if (!status) {
       res.status(404).json({ error: 'Status not found.' });
       return;
@@ -238,21 +236,18 @@ router.put('/:id', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 4. Delete status
-router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
+// 4. Delete status (Organization Admin Only — strict tenant ownership, no cross-tenant IDOR fallback)
+router.delete('/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const statusId = req.params.id;
-    let status = await Status.findOne({ _id: statusId, organizationId: req.organizationId });
-    if (!status) {
-      status = await Status.findById(statusId);
-    }
+    const status = await Status.findOne({ _id: statusId, organizationId: req.organizationId });
     if (!status) {
       res.status(404).json({ error: 'Status not found.' });
       return;
     }
 
-    const orgId = status.organizationId || req.organizationId;
-    await Status.deleteOne({ _id: status._id || status.id });
+    const orgId = req.organizationId!;
+    await Status.deleteOne({ _id: status._id || status.id, organizationId: orgId });
     await reorderAfterDelete(orgId);
     await syncOrganizationDashboardStatuses(orgId);
     CacheInvalidators.invalidateStatuses(orgId);

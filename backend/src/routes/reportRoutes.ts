@@ -4,6 +4,7 @@ import ModuleDefinition from '../models/ModuleDefinition';
 import { ReportBuilderService } from '../services/reportBuilder';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
+import { requireAdmin, hasMenuPermissionOrAdmin, isRequesterAdmin } from '../middleware/authorization';
 
 import CustomRecord from '../models/CustomRecord';
 import User from '../models/User';
@@ -69,9 +70,20 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
 
     const isManualRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
     const requestedMetric = String(metric);
+
+    // Enforce strict hierarchy visibility scoping (prevents non-admins from reading org-wide / peer data)
+    const visibility = await HierarchyService.getVisibilityScope(req.user as any, orgId!);
+    if (!visibility.isSuper) {
+      if (userId && userId !== 'ALL' && !visibility.allowedUserIds.includes(String(userId))) {
+        res.status(403).json({ error: 'Access denied: You can only view campaign reports for yourself and your reporting team.' });
+        return;
+      }
+    }
+    const scopeCachePart = visibility.isSuper ? 'all' : `u:${req.user?.id}:${visibility.allowedUserIds.length}`;
+
     const cacheKey = CacheKeys.campaignMatrix(
       orgId!,
-      `${period}:${campaignName}:${month}:${year}:${startRangeStr}:${endRangeStr}:${userId}:${roleId}`
+      `${scopeCachePart}:${period}:${campaignName}:${month}:${year}:${startRangeStr}:${endRangeStr}:${userId}:${roleId}`
     );
 
     const { value: basePayload, hit } = await serverCache.getOrSet(
@@ -94,7 +106,11 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
           serverCache.getOrSet<any>(`meta:module:${orgId}:leads`, 300, async () =>
             ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' }).lean()
           ).then((r) => r.value),
-          User.find({ organizationId: orgId })
+          User.find(
+            visibility.isSuper
+              ? { organizationId: orgId }
+              : { organizationId: orgId, _id: { $in: visibility.allowedUserIds.length > 0 ? visibility.allowedUserIds : ['__none__'] } }
+          )
             .select('_id firstName lastName name username email roleId')
             .lean()
         ]);
@@ -348,7 +364,7 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
       targetUsers = targetUsers.filter((u: any) => String(u._id || '') === String(userId) || String(u.id || '') === String(userId));
     }
 
-    const isFilteredByUserOrRole = (roleId && roleId !== 'ALL') || (userId && userId !== 'ALL');
+    const isFilteredByUserOrRole = !visibility.isSuper || (roleId && roleId !== 'ALL') || (userId && userId !== 'ALL');
     const targetUserNames = new Set<string>();
 
     users.forEach((u: any) => {
@@ -1081,6 +1097,27 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
 router.get('/campaign-matrix/export-leads', async (req: Request, res: Response): Promise<void> => {
   try {
     const orgId = req.organizationId!;
+    const canExport = await hasMenuPermissionOrAdmin(req, [
+      'campaign_daily',
+      'campaign_monthly',
+      'campaign_annual',
+      'daily_report',
+      'monthly_report',
+      'annual_report',
+      'reports'
+    ]);
+    if (!canExport) {
+      res.status(403).json({ error: 'Access denied: You do not have permission to export campaign report leads.' });
+      return;
+    }
+
+    const visibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
+    const requestedUserId = String(req.query.userId || 'ALL');
+    if (!visibility.isSuper && requestedUserId !== 'ALL' && !visibility.allowedUserIds.includes(requestedUserId)) {
+      res.status(403).json({ error: 'Access denied: You can only export leads for yourself and your reporting team.' });
+      return;
+    }
+    const scopeCachePart = visibility.isSuper ? 'all' : `u:${req.user?.id}:${visibility.allowedUserIds.length}`;
     const nowMs = Date.now();
     const istNow = new Date(nowMs + 5.5 * 60 * 60 * 1000);
     const defaultMonth = String(istNow.getUTCMonth() + 1).padStart(2, '0');
@@ -1118,7 +1155,7 @@ router.get('/campaign-matrix/export-leads', async (req: Request, res: Response):
     const metricKey = String(metric || 'hotLeads');
     const cacheKey = CacheKeys.campaignMatrix(
       orgId,
-      `${period}:${campaignName}:${month}:${year}:${startRangeStr}:${endRangeStr}:${userId}:${roleId}`
+      `${scopeCachePart}:${period}:${campaignName}:${month}:${year}:${startRangeStr}:${endRangeStr}:${userId}:${roleId}`
     );
 
     const isManualRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
@@ -1280,6 +1317,18 @@ router.get('/funnel-analytics', async (req: Request, res: Response): Promise<voi
     }
 
     const isExport = req.query.export === 'true' || req.query.all === 'true';
+    if (isExport) {
+      const canExportFunnel = await hasMenuPermissionOrAdmin(req, [
+        'funnel_daily',
+        'funnel_monthly',
+        'funnel_annual',
+        'reports'
+      ]);
+      if (!canExportFunnel) {
+        res.status(403).json({ error: 'Access denied: You do not have permission to export funnel analytics data.' });
+        return;
+      }
+    }
     const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
     const limitNum = isExport ? 50000 : Math.max(1, Math.min(500, parseInt(String(limit), 10) || 25));
 
@@ -1469,29 +1518,12 @@ router.get('/funnel-analytics', async (req: Request, res: Response): Promise<voi
       pIdx++;
     }
 
-    // Non-admin user RBAC isolation
-    const authUser = req.user as any;
-    if (authUser) {
-      let roleName = '';
-      if (authUser.role?.name) {
-        roleName = authUser.role.name;
-      } else if (authUser.roleId) {
-        const rDoc = await Role.findById(authUser.roleId).lean();
-        if (rDoc) roleName = (rDoc as any).name || '';
-      }
-      if (roleName && !['super admin', 'admin', 'administrator', 'director', 'general manager'].includes(roleName.toLowerCase())) {
-        const userFullName = [authUser.firstName, authUser.lastName].filter(Boolean).join(' ') || authUser.name || authUser.email?.split('@')[0] || '';
-        params.push(String(authUser.id));
-        params.push(userFullName.toLowerCase());
-        whereClause += ` AND (
-          data->>'assignedTo' = $${pIdx} OR 
-          lower(COALESCE(data->>'assignedToName', '')) = $${pIdx + 1} OR 
-          lower(COALESCE(data->>'source', '')) = $${pIdx + 1} OR 
-          lower(COALESCE(data->>'creatorName', '')) = $${pIdx + 1} OR 
-          created_by = $${pIdx}
-        )`;
-        pIdx += 2;
-      }
+    // Authoritative HierarchyService RBAC isolation (replaces ad-hoc role name strings; fails closed)
+    const funnelVisibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
+    const funnelHierSql = HierarchyService.buildSqlFilter(funnelVisibility, params);
+    if (funnelHierSql) {
+      whereClause += ` AND ${funnelHierSql}`;
+      pIdx = params.length + 1;
     }
 
     const leadRows = await queryPg(
@@ -1542,6 +1574,10 @@ router.get('/funnel-analytics', async (req: Request, res: Response): Promise<voi
         lower(COALESCE(data->>'telecaller', '')) = $${prevPIdx}
       )`;
       prevPIdx++;
+    }
+    const prevHierSql = HierarchyService.buildSqlFilter(funnelVisibility, prevParams);
+    if (prevHierSql) {
+      prevWhereClause += ` AND ${prevHierSql}`;
     }
 
     const prevRows = await queryPg(
@@ -1788,9 +1824,14 @@ router.get('/telecaller-performance', async (req: Request, res: Response): Promi
       }
     }
 
-    // 1. Fetch Users, Roles, and Modules in Parallel
+    // 1. Fetch Users (strictly scoped by reporting hierarchy for non-admins), Roles, and Modules in Parallel
+    const teleVisibility = await HierarchyService.getVisibilityScope(req.user as any, orgId!);
+    const userFilter: Record<string, any> = teleVisibility.isSuper
+      ? { organizationId: orgId }
+      : { organizationId: orgId, _id: { $in: teleVisibility.allowedUserIds.length > 0 ? teleVisibility.allowedUserIds : ['__none__'] } };
+
     const [users, roles, leadModule, assignModule, campModule] = await Promise.all([
-      User.find({ organizationId: orgId }).select('_id id firstName lastName name email roleId').lean(),
+      User.find(userFilter).select('_id id firstName lastName name email roleId').lean(),
       Role.find({ organizationId: orgId }).select('_id id name').lean(),
       ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' }).lean(),
       ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'campaignassignments' }).lean(),
@@ -2085,6 +2126,13 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
   try {
     const orgId = req.organizationId!;
     const isExport = String(req.query.export || '').toLowerCase() === 'true';
+    if (isExport) {
+      const canExportLeads = await hasMenuPermissionOrAdmin(req, ['lead_reports', 'reports']);
+      if (!canExportLeads) {
+        res.status(403).json({ error: 'Access denied: You do not have permission to export lead reports.' });
+        return;
+      }
+    }
     const isManualRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
     const pageNum = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
     const limitNum = Math.max(10, Math.min(500, parseInt(String(req.query.limit || '100'), 10) || 100));
@@ -2559,8 +2607,8 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 2. Create/Save a report definition
-router.post('/', async (req: Request, res: Response): Promise<void> => {
+// 2. Create/Save a report definition (Organization Admin Only)
+router.post('/', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const { name, description, moduleId, chartType, groupByField, metricField, aggregation, filters, columns } = req.body;
 
@@ -2631,10 +2679,10 @@ router.get('/:id/run', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 4. Delete report definition
+// 4. Delete report definition (Organization Admin or Report Creator Only)
 router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
   try {
-    const report = await ReportDefinition.findOneAndDelete({
+    const report = await ReportDefinition.findOne({
       _id: req.params.id,
       organizationId: req.organizationId
     });
@@ -2644,6 +2692,14 @@ router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    const admin = await isRequesterAdmin(req);
+    const isCreator = report.createdBy && String(report.createdBy) === String(req.user?.id);
+    if (!admin && !isCreator) {
+      res.status(403).json({ error: 'Access denied: Only an administrator or the report creator can delete this report.' });
+      return;
+    }
+
+    await ReportDefinition.findByIdAndDelete(report._id);
     res.status(200).json({ message: 'Report definition deleted successfully.' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete report.' });

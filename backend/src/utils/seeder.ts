@@ -388,7 +388,7 @@ async function createMainAdmin(organizationId: any, roleId: any, email: string, 
     return existing;
   }
 
-  const passwordHash = await bcrypt.hash(password, 10);
+  const passwordHash = await bcrypt.hash(password, 12);
   const admin = await User.create({
     organizationId,
     roleId,
@@ -396,7 +396,7 @@ async function createMainAdmin(organizationId: any, roleId: any, email: string, 
     lastName: 'Admin',
     email: normalizedEmail,
     passwordHash,
-    plainPassword: password,
+    plainPassword: null,
     userCode: 'MAD-MAIN',
     isVerified: true,
     isActive: true,
@@ -421,7 +421,7 @@ async function createSuperAdmin(organizationId: any, roleId: any, email: string,
     return existing;
   }
 
-  const passwordHash = await bcrypt.hash(password, 10);
+  const passwordHash = await bcrypt.hash(password, 12);
   const admin = await User.create({
     organizationId,
     roleId,
@@ -429,7 +429,7 @@ async function createSuperAdmin(organizationId: any, roleId: any, email: string,
     lastName: 'Admin',
     email: normalizedEmail,
     passwordHash,
-    plainPassword: password,
+    plainPassword: null,
     isVerified: true,
     isActive: true,
     isApproved: true,

@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import Role from '../models/Role';
+import { getRequesterRole, isAdminRoleName } from './authorization';
 
 // Extend Request interface for permission scopes
 declare global {
@@ -30,14 +30,14 @@ export const checkPermission = (
         return;
       }
 
-      const role = await Role.findById(req.user.roleId);
+      const role = await getRequesterRole(req);
       if (!role) {
         res.status(403).json({ error: 'Access Denied. User role not found.' });
         return;
       }
 
-      // Bypass checks for Main Admin and Super Admin
-      if ((role.name === 'Main Admin' || role.name === 'Super Admin') && (role.isSystem || role.name === 'Main Admin')) {
+      // Bypass checks for active organization Admin roles
+      if (isAdminRoleName(role.name)) {
         req.permissionScope = 'all';
         return next();
       }

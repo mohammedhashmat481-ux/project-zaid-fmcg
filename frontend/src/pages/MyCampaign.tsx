@@ -8,6 +8,7 @@ import { queryClient } from '../services/queryClient';
 import * as Icons from 'lucide-react';
 import { formatDate } from '../utils/dateFormatter';
 import { getStatusTokens } from '../utils/statusTokenMapper';
+import { openAuthenticatedDocument } from '../utils/documentDownload';
 
 interface AssignedCampaignUser {
   userId: string;
@@ -3055,14 +3056,13 @@ export default function MyCampaign() {
                                 <p className="text-[10px] text-slate-400">{(doc.size / 1024).toFixed(1)} KB</p>
                               </div>
                             </div>
-                            <a 
-                              href={`${FILE_BASE_URL}${doc.filePath}`} 
-                              target="_blank" 
-                              rel="noreferrer"
-                              className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1"
+                            <button
+                              type="button"
+                              onClick={() => openAuthenticatedDocument(doc._id || doc.id, doc.name)}
+                              className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 cursor-pointer"
                             >
                               <Icons.Download className="w-3.5 h-3.5" /> Download
-                            </a>
+                            </button>
                           </div>
                         ))}
                       </div>

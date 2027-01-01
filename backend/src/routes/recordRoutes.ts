@@ -13,6 +13,7 @@ import { WorkflowEngine } from '../services/workflowEngine';
 import { createNotification } from '../utils/notificationHelper';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
+import { requireAdmin, getRequesterRole, isAdminRoleName, isRequesterAdmin, hasMenuPermissionOrAdmin } from '../middleware/authorization';
 import { HierarchyService } from '../utils/hierarchy';
 import { serverCache, CacheKeys, CacheInvalidators } from '../utils/cache';
 import { queryPg } from '../config/postgres';
@@ -57,7 +58,7 @@ const getCachedRegisteredCampaigns = async (orgId: string): Promise<any[]> => {
   return value || [];
 };
 
-// Helper: Check Role Permission dynamically (with 60s Role lookup cache)
+// Helper: Check Role Permission dynamically (authoritative org-scoped role lookup)
 const authorizeModuleAction = async (
   req: Request,
   res: Response,
@@ -65,46 +66,40 @@ const authorizeModuleAction = async (
   action: 'create' | 'read' | 'update' | 'delete'
 ): Promise<{ allowed: boolean; scope: 'all' | 'own' }> => {
   try {
-    const roleId = req.user?.roleId;
-    if (!roleId) return { allowed: false, scope: 'none' as any };
-    const { value: role } = await serverCache.getOrSet(`meta:role:doc:${roleId}`, 60, async () => {
-      return Role.findById(roleId);
-    });
+    const role = await getRequesterRole(req);
     if (!role) return { allowed: false, scope: 'none' as any };
 
-    // Main Admin & Super Admin bypass
-    if ((role.name === 'Main Admin' || role.name === 'Super Admin') && (role.isSystem || role.name === 'Main Admin')) {
+    // Active organization Admin bypass
+    if (isAdminRoleName(role.name)) {
       return { allowed: true, scope: 'all' };
     }
 
-    // Allow reading & managing settings/metadata modules (Departments, Bank Masters, Products, etc.)
+    // Allow reading settings/metadata modules (Departments, Bank Masters, Products, etc.); writes require settings menu permission
     const settingsModules = ['departments', 'department', 'bankmasters', 'bankmaster', 'bankingpartners', 'bankingpartner', 'products', 'product'];
     if (settingsModules.includes(moduleName.toLowerCase())) {
       if (
         action === 'read' ||
-        role.permissions?.menus?.includes('settings') ||
-        role.name === 'Main Admin' ||
-        role.name === 'Super Admin' ||
-        role.name?.toLowerCase().includes('admin')
+        role.permissions?.menus?.includes('settings')
       ) {
         return { allowed: true, scope: 'all' };
       }
+      return { allowed: false, scope: 'none' as any };
     }
 
-    const permission = role.permissions.modules.find(
+    const permission = (role.permissions?.modules || []).find(
       (m: any) => matchModuleName(m.moduleName, moduleName)
     );
 
     if (!permission) return { allowed: false, scope: 'none' as any };
 
     if (action === 'create') {
-      return { allowed: permission.create, scope: 'all' };
+      return { allowed: Boolean(permission.create), scope: 'all' };
     }
 
     const scope = permission[action]; // 'all' | 'own' | 'none'
     return {
-      allowed: scope !== 'none',
-      scope: scope === 'none' ? ('none' as any) : scope
+      allowed: scope !== 'none' && Boolean(scope),
+      scope: scope === 'none' || !scope ? ('none' as any) : scope
     };
   } catch (err) {
     return { allowed: false, scope: 'none' as any };
@@ -156,13 +151,27 @@ const validateFields = (fields: any[], data: Record<string, any>, oldValues?: Re
   return errors;
 };
 
-// ── Special Campaign Assignment Aggregations ─────────────────────────────────
+// ── Special Campaign Assignment Aggregations (Admin OR Granular campaigns/campaignassignments Permission) ──
 router.get('/campaigns/allocation-stats', async (req: Request, res: Response): Promise<void> => {
   try {
-    const orgId = req.organizationId;
+    const orgId = req.organizationId!;
+
+    // Enforce granular authorization: Admin OR explicit campaigns/campaignassignments menu or module read access
+    const [canMenu, campModPerm, assignModPerm] = await Promise.all([
+      hasMenuPermissionOrAdmin(req, ['campaigns', 'campaignassignments']),
+      authorizeModuleAction(req, res, 'campaigns', 'read'),
+      authorizeModuleAction(req, res, 'campaignassignments', 'read')
+    ]);
+    if (!canMenu && !campModPerm.allowed && !assignModPerm.allowed) {
+      res.status(403).json({ error: 'Access denied: Campaign allocation permission is required.' });
+      return;
+    }
+
+    const visibility = await HierarchyService.getVisibilityScope(req.user as any, orgId);
+    const scopeKey = visibility.isSuper ? 'all' : `u:${req.user?.id}:${visibility.allowedUserIds.length}`;
     const targetCampaign = (req.query.campaign || req.query.campaignName || '').toString().trim().toLowerCase();
     
-    const cacheKey = `campaigns:alloc-stats:${orgId}:${targetCampaign || '__all__'}`;
+    const cacheKey = `campaigns:alloc-stats:${orgId}:${scopeKey}:${targetCampaign || '__all__'}`;
     const cached = serverCache.get(cacheKey);
     if (cached) {
       res.setHeader('X-Cache', 'HIT');
@@ -180,8 +189,15 @@ router.get('/campaigns/allocation-stats', async (req: Request, res: Response): P
 
     const moduleId = leadModule._id || leadModule.id;
 
-    // Fast Single-Pass PostgreSQL Direct Query (<25ms)
+    // Fast Single-Pass PostgreSQL Direct Query (<25ms), strictly hierarchy-scoped for non-admins
     try {
+      const sqlParams: any[] = [orgId, moduleId];
+      let whereSql = `WHERE organization_id = $1 AND module_id = $2`;
+      const hierSql = HierarchyService.buildSqlFilter(visibility, sqlParams);
+      if (hierSql) {
+        whereSql += ` AND ${hierSql}`;
+      }
+
       const statsSql = `
         SELECT 
           LOWER(TRIM(COALESCE(NULLIF(data->>'campaignName', ''), NULLIF(data->>'campaign', ''), NULLIF(data->>'source', ''), NULLIF(data->>'campaign_name', ''), ''))) as camp_name,
@@ -192,11 +208,11 @@ router.get('/campaigns/allocation-stats', async (req: Request, res: Response): P
             (LOWER(COALESCE(data->>'status', '')) NOT IN ('', 'yet to call', 'not called', 'new', 'yet to dial'))
           THEN 1 END)::int as dialed
         FROM custom_records
-        WHERE organization_id = $1 AND module_id = $2
+        ${whereSql}
         GROUP BY 1, 2
       `;
 
-      const rows = await queryPg(statsSql, [orgId, moduleId]);
+      const rows = await queryPg(statsSql, sqlParams);
 
       const campaignAllocatedStats: Record<string, number> = {};
       const campaignDialedStats: Record<string, number> = {};
@@ -378,8 +394,8 @@ router.get('/campaigns/allocation-stats', async (req: Request, res: Response): P
   }
 });
 
-// ── Emergency Recovery Endpoint: Scan Audit Logs for Deleted Leads ──
-router.post('/leads/recover-deleted', async (req: Request, res: Response): Promise<void> => {
+// ── Emergency Recovery Endpoint: Scan Audit Logs for Deleted Leads (Admin Only) ──
+router.post('/leads/recover-deleted', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const orgId = req.organizationId;
     const userId = req.user?.id;
@@ -479,8 +495,8 @@ router.post('/leads/recover-deleted', async (req: Request, res: Response): Promi
   }
 });
 
-// ── Lead Bulk Import Endpoint ──────────────────────────────────────────
-router.post('/leads/bulk-import', async (req: Request, res: Response): Promise<void> => {
+// ── Lead Bulk Import Endpoint (Organization Admin Only) ───────────────────────
+router.post('/leads/bulk-import', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const orgId = req.organizationId;
     const userId = req.user?.id;
@@ -598,8 +614,8 @@ router.post('/leads/bulk-import', async (req: Request, res: Response): Promise<v
   }
 });
 
-// ── Lead Delete Preview Endpoint ──────────────────────────────────────
-router.get('/leads/delete-preview', async (req: Request, res: Response): Promise<void> => {
+// ── Lead Delete Preview Endpoint (Organization Admin Only) ────────────────────
+router.get('/leads/delete-preview', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const orgId = req.organizationId;
     const leadModule = await ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' });
@@ -777,8 +793,8 @@ router.get('/leads/delete-preview', async (req: Request, res: Response): Promise
   }
 });
 
-// ── Lead Bulk Delete Endpoint ──────────────────────────────────────────
-router.post('/leads/bulk-delete', async (req: Request, res: Response): Promise<void> => {
+// ── Lead Bulk Delete Endpoint (Organization Admin Only) ───────────────────────
+router.post('/leads/bulk-delete', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const orgId = req.organizationId;
     const userId = req.user?.id;
@@ -983,22 +999,26 @@ router.get('/leads/filters-meta', async (req: Request, res: Response): Promise<v
       ]
     };
 
-    const records = await CustomRecord.find({
+    const metaQuery: Record<string, any> = {
       organizationId: orgId,
       moduleId: leadModule._id,
       ...actualLeadFilter
-    })
+    };
+    await HierarchyService.modifyRecordQuery(metaQuery, req.user as any, orgId!);
+
+    const records = await CustomRecord.find(metaQuery)
       .populate('createdBy', 'firstName lastName name email')
       .select('data createdBy')
       .lean();
 
     const campaignsSet = new Set<string>();
     const sourcesSet = new Set<string>();
-    sourcesSet.add('Super Admin');
 
-    // Also include all organization users so the user can filter by any creator
+    // Include only users within the caller's reporting hierarchy (or all org users for Admins)
     try {
-      const orgUsers = await User.find({ organizationId: orgId }).select('firstName lastName name email').lean();
+      const userQuery: Record<string, any> = { organizationId: orgId };
+      await HierarchyService.modifyUserQuery(userQuery, req.user as any, orgId!);
+      const orgUsers = await User.find(userQuery).select('firstName lastName name email').lean();
       orgUsers.forEach((u: any) => {
         const uName = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.name;
         if (uName) sourcesSet.add(uName);
@@ -1043,8 +1063,24 @@ router.get('/leads/filters-meta', async (req: Request, res: Response): Promise<v
 
 router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promise<void> => {
   try {
-    const orgId = req.organizationId;
+    const orgId = req.organizationId!;
     const userId = req.user?.id;
+
+    // Granular RBAC check: allow Organization Admins OR users explicitly granted the
+    // 'campaignassignments' menu permission or 'campaignassignments' module create permission.
+    // Unauthorized employees (including Team Leads without this permission) are rejected with 403.
+    const requesterIsAdmin = await isRequesterAdmin(req);
+    if (!requesterIsAdmin) {
+      const [hasAssignMenu, modPerm] = await Promise.all([
+        hasMenuPermissionOrAdmin(req, ['campaignassignments']),
+        authorizeModuleAction(req, res, 'campaignassignments', 'create')
+      ]);
+      if (!hasAssignMenu && !modPerm.allowed) {
+        res.status(403).json({ error: 'Access denied: Campaign assignment permission is required.' });
+        return;
+      }
+    }
+
     const { campaignName, agentNames, leads, startIndex = 0 } = req.body;
 
     if (!campaignName || !agentNames || !Array.isArray(agentNames) || agentNames.length === 0 || !Array.isArray(leads) || leads.length === 0) {
@@ -1052,14 +1088,55 @@ router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promi
       return;
     }
 
-    // Clean and validate agent names
-    const cleanAgents = agentNames
+    // Clean submitted agent identifiers
+    const rawAgents = agentNames
       .map((a: string) => String(a || '').trim())
       .filter(Boolean);
 
-    if (cleanAgents.length === 0) {
+    if (rawAgents.length === 0) {
       res.status(400).json({ error: 'At least one valid agent name is required.' });
       return;
+    }
+
+    // Validate EVERY target agent belongs to req.organizationId and is active
+    // (blocks nonexistent agents and cross-organization user assignments)
+    const orgUsers = await User.find({ organizationId: orgId, isActive: { $ne: false } })
+      .select('_id firstName lastName email userCode')
+      .lean();
+
+    const userLookup = new Map<string, { id: string; canonicalName: string }>();
+    orgUsers.forEach((u: any) => {
+      const uid = String(u._id || u.id);
+      const canonicalName = `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email;
+      const entry = { id: uid, canonicalName };
+      userLookup.set(uid.toLowerCase(), entry);
+      if (canonicalName) userLookup.set(canonicalName.toLowerCase(), entry);
+      if (u.email) userLookup.set(String(u.email).trim().toLowerCase(), entry);
+      if (u.userCode) userLookup.set(String(u.userCode).trim().toLowerCase(), entry);
+    });
+
+    const visibility = requesterIsAdmin
+      ? { isSuper: true, allowedUserIds: [] as string[], tokenArray: [] as string[] }
+      : await HierarchyService.getVisibilityScope(req.user as any, orgId);
+    const allowedTeamSet = new Set(visibility.allowedUserIds.map((id) => String(id)));
+
+    const cleanAgents: string[] = [];
+    for (const rawAgent of rawAgents) {
+      const matched = userLookup.get(rawAgent.toLowerCase());
+      if (!matched) {
+        res.status(403).json({
+          error: `Invalid or unauthorized target employee '${rawAgent}': employee does not belong to your organization or is inactive.`
+        });
+        return;
+      }
+      // Non-admin authorized Team Leads / Managers may ONLY assign to themselves or their reporting subordinates
+      if (!requesterIsAdmin && !visibility.isSuper && !allowedTeamSet.has(matched.id)) {
+        res.status(403).json({
+          error: `Access denied: You can only bulk-assign campaign leads to yourself and your direct reporting team ('${matched.canonicalName}' is outside your team).`
+        });
+        return;
+      }
+      cleanAgents.push(matched.canonicalName);
     }
 
     const leadModule = await ModuleDefinition.findOne({ organizationId: orgId, apiPath: 'leads' });
@@ -1455,18 +1532,23 @@ router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promi
     CacheInvalidators.invalidateCampaigns(orgId!);
     CacheInvalidators.invalidateDashboard(orgId!);
 
-    // Create Audit Log
+    // Create Audit Log with persisted newValue, IP, and User-Agent
+    const ipAddress = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
+    const userAgent = req.headers['user-agent'] || '';
     await AuditLog.create({
       organizationId: orgId,
-      userId: userId,
+      userId: String(userId || ''),
       action: 'campaign.bulk_assign',
       resource: 'leads',
-      details: {
+      resourceId: String(leadModule._id),
+      newValue: {
         campaignName,
         agentCount: numAgents,
         assignedCount: result.length,
         breakdown: agentCounts
-      }
+      },
+      ipAddress,
+      userAgent
     });
 
     // Generate notifications for assigned agents
@@ -1573,8 +1655,8 @@ router.get('/campaigns/statuses', async (req: Request, res: Response): Promise<v
   }
 });
 
-// PUT update campaign statuses, triggers (Opens Create Lead), and dashboard visibility (Show in Dashboard)
-router.put('/campaigns/statuses', async (req: Request, res: Response): Promise<void> => {
+// PUT update campaign statuses, triggers (Opens Create Lead), and dashboard visibility (Organization Admin Only)
+router.put('/campaigns/statuses', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const orgId = req.organizationId;
     const { statuses, triggerStatuses, dashboardStatuses } = req.body;
@@ -2727,8 +2809,8 @@ export function getStatusSynonyms(statusVal: string): string[] {
 // Regex matching official Lead Pipeline Stages (strictly excludes Campaign telecalling contacts)
 export const PIPELINE_LEAD_STATUS_REGEX = '^(HOT(\\s+LEADS?)?|WARM(\\s+LEADS?)?|COOL(\\s+LEADS?)?|GIVEN\\s+LOGIN|LOGIN|CE[BD]IL(\\s+PENDING)?|DOC(UMENT)?S?(\\s+PENDING)?|PROPOSAL|APPROVALS?(\\s+PENDING)?|NEGOTIATION|APPROVED(\\s+BUT\\s+NOT\\s+DISBU(RS|S)E?D?)?|DISBU(RS|S)E?D?|REJECT(ED)?|FOLLOW[- ]?UP|DROP(PED)?|PENDING|INK\\s*WORLDWIDE)$';
 
-// Get accurate per-agent lead counts across all leads (bypasses pagination limit — must be registered before /:apiPath/:id)
-router.get('/transfer/lead-counts', async (req: Request, res: Response): Promise<void> => {
+// Get accurate per-agent lead counts across all leads (Organization Admin Only — must be registered before /:apiPath/:id)
+router.get('/transfer/lead-counts', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const moduleDef = await ModuleDefinition.findOne({
       organizationId: req.organizationId,
@@ -2795,14 +2877,51 @@ router.get('/transfer/lead-counts', async (req: Request, res: Response): Promise
   }
 });
 
-// Transfer leads between agents
-router.post('/transfer/leads', async (req: Request, res: Response): Promise<void> => {
+// Transfer leads between agents (Organization Admin Only — strictly same-organization validated & audited)
+router.post('/transfer/leads', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const { fromAgentId, fromAgentName, fromAgentEmail, toAgentId, toAgentName } = req.body;
 
     if (!fromAgentId || !toAgentId || !fromAgentName || !toAgentName) {
       res.status(400).json({ error: 'fromAgentId, fromAgentName, toAgentId, and toAgentName are required.' });
       return;
+    }
+
+    if (String(fromAgentId) === String(toAgentId)) {
+      res.status(400).json({ error: 'Source and destination agents must be different.' });
+      return;
+    }
+
+    // Validate source agent belongs to caller's organization (prevents cross-organization transfer)
+    let resolvedFromName = String(fromAgentName).trim();
+    let resolvedFromEmail = fromAgentEmail ? String(fromAgentEmail).trim() : '';
+    if (String(fromAgentId).toLowerCase() !== 'unassigned') {
+      const fromUser = await User.findOne({ _id: fromAgentId, organizationId: req.organizationId })
+        .select('_id firstName lastName email')
+        .lean();
+      if (!fromUser) {
+        res.status(403).json({ error: 'Source agent does not belong to your organization.' });
+        return;
+      }
+      resolvedFromName = `${fromUser.firstName || ''} ${fromUser.lastName || ''}`.trim() || resolvedFromName;
+      resolvedFromEmail = fromUser.email || resolvedFromEmail;
+    }
+
+    // Validate destination agent belongs to caller's organization (prevents cross-organization transfer)
+    let resolvedToName = String(toAgentName).trim();
+    if (String(toAgentId).toLowerCase() !== 'unassigned') {
+      const toUser = await User.findOne({ _id: toAgentId, organizationId: req.organizationId })
+        .select('_id firstName lastName email isActive')
+        .lean();
+      if (!toUser) {
+        res.status(403).json({ error: 'Destination agent does not belong to your organization.' });
+        return;
+      }
+      if (toUser.isActive === false) {
+        res.status(400).json({ error: 'Cannot transfer leads to a disabled user account.' });
+        return;
+      }
+      resolvedToName = `${toUser.firstName || ''} ${toUser.lastName || ''}`.trim() || resolvedToName;
     }
 
     const moduleDef = await ModuleDefinition.findOne({
@@ -2817,7 +2936,7 @@ router.post('/transfer/leads', async (req: Request, res: Response): Promise<void
 
     const sourceKeys = Array.from(
       new Set(
-        [fromAgentId, fromAgentName, fromAgentEmail]
+        [fromAgentId, fromAgentName, resolvedFromName, fromAgentEmail, resolvedFromEmail]
           .filter(Boolean)
           .map((s) => String(s).trim().toLowerCase())
           .filter(Boolean)
@@ -2827,13 +2946,14 @@ router.post('/transfer/leads', async (req: Request, res: Response): Promise<void
     const allowedStatusesLower = await getRealLeadStatusesLower(req.organizationId);
 
     const patchJson = JSON.stringify({
-      assignedTo: toAgentName,
-      assignedToName: toAgentName
+      assignedTo: resolvedToName,
+      assignedToName: resolvedToName
     });
 
     const updatedRows = await queryPg(
       `UPDATE custom_records
        SET data = data || $1::jsonb,
+           updated_by = $6,
            updated_at = CURRENT_TIMESTAMP
        WHERE organization_id = $2
          AND module_id = $3
@@ -2846,32 +2966,37 @@ router.post('/transfer/leads', async (req: Request, res: Response): Promise<void
            OR ((data->>'leadStatus') IS NOT NULL AND (data->>'leadStatus') <> '' AND LOWER(TRIM(data->>'leadStatus')) = ANY($5::text[]))
          )
        RETURNING id`,
-      [patchJson, req.organizationId, moduleDef._id, sourceKeys, allowedStatusesLower]
+      [patchJson, req.organizationId, moduleDef._id, sourceKeys, allowedStatusesLower, String(req.user?.id || '')]
     );
     const modifiedCount = updatedRows ? updatedRows.length : 0;
 
-    // Create Audit Log
+    // Create full Audit Log with oldValue, newValue, IP, and User-Agent
+    const ipAddress = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
+    const userAgent = req.headers['user-agent'] || '';
     await AuditLog.create({
       organizationId: req.organizationId,
       userId: String(req.user?.id),
       action: 'leads.transfer',
       resource: 'leads',
-      details: {
-        fromAgentId,
-        fromAgentName,
+      resourceId: String(moduleDef._id),
+      oldValue: { fromAgentId, fromAgentName: resolvedFromName },
+      newValue: {
         toAgentId,
-        toAgentName,
-        modifiedCount
-      }
+        toAgentName: resolvedToName,
+        modifiedCount,
+        transferredIdsSample: (updatedRows || []).slice(0, 50).map((r: any) => r.id)
+      },
+      ipAddress,
+      userAgent
     });
 
     // Generate Notification for target agent
-    if (modifiedCount > 0 && toAgentId !== 'unassigned') {
+    if (modifiedCount > 0 && String(toAgentId).toLowerCase() !== 'unassigned') {
       await createNotification({
         organizationId: req.organizationId,
-        recipient: toAgentId || toAgentName,
+        recipient: toAgentId || resolvedToName,
         title: 'Leads Transferred to You',
-        message: `${modifiedCount} lead(s) were transferred to you from ${fromAgentName}.`,
+        message: `${modifiedCount} lead(s) were transferred to you from ${resolvedFromName}.`,
         type: 'info',
         link: '/modules/leads'
       });
@@ -3877,7 +4002,8 @@ router.get('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
 
     const query: Record<string, any> = {
       _id: id,
-      organizationId: req.organizationId
+      organizationId: req.organizationId,
+      moduleId: moduleDef._id
     };
 
     if (scope === 'own') {
@@ -3947,7 +4073,8 @@ router.put('/:apiPath/:id', async (req: Request, res: Response): Promise<void> =
 
     const recordQuery: Record<string, any> = {
       _id: id,
-      organizationId: req.organizationId
+      organizationId: req.organizationId,
+      moduleId: moduleDef._id
     };
     if (scope === 'own') {
       recordQuery.createdBy = req.user?.id;
@@ -4250,7 +4377,8 @@ router.delete('/:apiPath/:id', async (req: Request, res: Response): Promise<void
 
     const query: Record<string, any> = {
       _id: id,
-      organizationId: req.organizationId
+      organizationId: req.organizationId,
+      moduleId: moduleDef._id
     };
     if (scope === 'own') {
       query.createdBy = req.user?.id;
@@ -4324,10 +4452,29 @@ router.delete('/:apiPath/:id', async (req: Request, res: Response): Promise<void
 // GET record activity history
 router.get('/:apiPath/:id/activities', async (req: Request, res: Response): Promise<void> => {
   try {
-    const recordQuery = {
+    const moduleDef = await ModuleDefinition.findOne({
+      organizationId: req.organizationId,
+      apiPath: req.params.apiPath.toLowerCase()
+    });
+    if (!moduleDef) {
+      res.status(404).json({ error: 'Module not found.' });
+      return;
+    }
+
+    const { allowed, scope } = await authorizeModuleAction(req, res, moduleDef.name, 'read');
+    if (!allowed) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const recordQuery: Record<string, any> = {
       _id: req.params.id,
-      organizationId: req.organizationId
+      organizationId: req.organizationId,
+      moduleId: moduleDef._id
     };
+    if (scope === 'own') {
+      recordQuery.createdBy = req.user?.id;
+    }
     await HierarchyService.modifyRecordQuery(recordQuery, req.user as any, req.organizationId!);
 
     const record = await CustomRecord.findOne(recordQuery);

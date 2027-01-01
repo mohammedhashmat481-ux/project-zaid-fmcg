@@ -10,6 +10,7 @@ import { useToastStore } from '../store/toastStore';
 import SalesFunnel3D from '../components/SalesFunnel3D';
 import SalesCallingVisualIntelligence from '../components/SalesCallingVisualIntelligence';
 import { getStatusTokens } from '../utils/statusTokenMapper';
+import { openAuthenticatedDocument } from '../utils/documentDownload';
 
 // Reusable Animated Number component with tabular-nums and ease-out interpolation
 function AnimatedNumber({
@@ -1444,14 +1445,13 @@ export default function Dashboard() {
                                 <p className="text-[10px] text-content-muted tabular-nums">{(doc.size / 1024).toFixed(1)} KB</p>
                               </div>
                             </div>
-                            <a 
-                              href={`${FILE_BASE_URL}${doc.filePath}`} 
-                              target="_blank" 
-                              rel="noreferrer"
-                              className="text-xs font-semibold text-brand-600 dark:text-brand-400 hover:underline flex items-center gap-1"
+                            <button
+                              type="button"
+                              onClick={() => openAuthenticatedDocument(doc._id || doc.id, doc.name)}
+                              className="text-xs font-semibold text-brand-600 dark:text-brand-400 hover:underline flex items-center gap-1 cursor-pointer"
                             >
                               <Icons.Download className="w-3.5 h-3.5" /> Download
-                            </a>
+                            </button>
                           </div>
                         ))}
                       </div>

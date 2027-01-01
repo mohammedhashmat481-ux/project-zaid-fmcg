@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import Organization from '../models/Organization';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
+import { requireAdmin } from '../middleware/authorization';
 import { seedDatabase } from '../utils/seeder';
 import { seedDemoData } from '../utils/seedDemoData';
 
@@ -66,8 +67,8 @@ router.get('/branding', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 2. Update branding settings (Authenticated - Admin Only)
-router.put('/branding', authenticate, requireTenant, async (req: Request, res: Response): Promise<void> => {
+// 2. Update branding settings (Authenticated - Organization Admin Only)
+router.put('/branding', authenticate, requireTenant, requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const {
       name, themeSettings, logoUrl, faviconUrl, loginBgUrl,
@@ -155,12 +156,28 @@ router.put('/branding', authenticate, requireTenant, async (req: Request, res: R
   }
 });
 
-// 3. Re-seed database (Public - for easy testing/resetting in demo)
-router.post('/seed-demo', async (req: Request, res: Response): Promise<void> => {
+// 3. Re-seed database (Strictly disabled in production; requires explicit ALLOW_DEMO_SEED=true + Admin auth in dev)
+router.post('/seed-demo', authenticate, requireTenant, requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
-    console.log('User requested manual database re-seeding...');
+    if (process.env.NODE_ENV === 'production' || process.env.ALLOW_DEMO_SEED !== 'true') {
+      res.status(403).json({
+        error: 'Demo seeding is disabled in this environment.'
+      });
+      return;
+    }
+
+    // Never overwrite or mutate when real organizations already exist
+    const existingOrgs = await Organization.countDocuments();
+    if (existingOrgs > 0) {
+      res.status(409).json({
+        error: 'Demo seeding refused: existing organization data detected.'
+      });
+      return;
+    }
+
+    console.log('[TENANT] Authorized development demo seeding initiated by admin:', req.user?.id);
     await seedDemoData();
-    res.status(200).json({ message: 'Database successfully seeded with demo organizations, modules, users, campaigns, leads, and reports.' });
+    res.status(200).json({ message: 'Database successfully seeded with demo data.' });
   } catch (error: any) {
     console.error('Failed to seed database:', error);
     res.status(500).json({ error: 'Failed to seed database: ' + error.message });

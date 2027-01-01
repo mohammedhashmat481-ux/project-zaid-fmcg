@@ -3,6 +3,7 @@ import ModuleDefinition from '../models/ModuleDefinition';
 import CustomRecord from '../models/CustomRecord';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
+import { requireAdmin } from '../middleware/authorization';
 import { serverCache, CacheKeys, CacheInvalidators } from '../utils/cache';
 
 const router = Router();
@@ -31,8 +32,8 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 2. Create a new custom module definition
-router.post('/', async (req: Request, res: Response): Promise<void> => {
+// 2. Create a new custom module definition (Organization Admin Only)
+router.post('/', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const { name, singularLabel, pluralLabel, apiPath, icon, fields, relationships } = req.body;
 
@@ -72,8 +73,8 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 3. Update an existing module definition (add fields, change labels)
-router.put('/:id', async (req: Request, res: Response): Promise<void> => {
+// 3. Update an existing module definition (Organization Admin Only)
+router.put('/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const { singularLabel, pluralLabel, icon, fields, relationships } = req.body;
 
@@ -102,8 +103,8 @@ router.put('/:id', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 4. Delete module definition
-router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
+// 4. Delete module definition (Organization Admin Only)
+router.delete('/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const moduleDef = await ModuleDefinition.findOne({
       _id: req.params.id,

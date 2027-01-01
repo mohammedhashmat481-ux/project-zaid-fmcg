@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import Workflow from '../models/Workflow';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
+import { requireAdmin } from '../middleware/authorization';
 
 const router = Router();
 
@@ -18,8 +19,8 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 2. Create workflow
-router.post('/', async (req: Request, res: Response): Promise<void> => {
+// 2. Create workflow (Organization Admin Only)
+router.post('/', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const { name, moduleId, trigger, conditions, actions, isEnabled } = req.body;
 
@@ -44,8 +45,8 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 3. Update workflow
-router.put('/:id', async (req: Request, res: Response): Promise<void> => {
+// 3. Update workflow (Organization Admin Only)
+router.put('/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const { name, trigger, conditions, actions, isEnabled } = req.body;
 
@@ -72,8 +73,8 @@ router.put('/:id', async (req: Request, res: Response): Promise<void> => {
   }
 });
 
-// 4. Delete workflow
-router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
+// 4. Delete workflow (Organization Admin Only)
+router.delete('/:id', requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const workflow = await Workflow.findOneAndDelete({
       _id: req.params.id,

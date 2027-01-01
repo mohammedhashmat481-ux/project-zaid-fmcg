@@ -2,6 +2,7 @@ import User from '../models/User';
 import Role from '../models/Role';
 import ModuleDefinition from '../models/ModuleDefinition';
 import { serverCache } from './cache';
+import { isAdminRoleName } from '../middleware/authorization';
 
 export interface VisibilityScope {
   isSuper: boolean;
@@ -10,27 +11,22 @@ export interface VisibilityScope {
 }
 
 export class HierarchyService {
-  public static async isSuperAdmin(roleId: any): Promise<boolean> {
+  public static async isSuperAdmin(roleId: any, orgId?: string): Promise<boolean> {
     if (!roleId) return false;
     const roleIdStr = String(roleId);
-    const cacheKey = `meta:role:super:${roleIdStr}`;
+    const cacheKey = `meta:role:super:${orgId || 'any'}:${roleIdStr}`;
     const cached = serverCache.get<boolean>(cacheKey);
     if (cached !== null) return cached;
 
     try {
-      const role = await Role.findById(roleIdStr);
-      if (!role) {
+      const role = orgId
+        ? await Role.findOne({ _id: roleIdStr, organizationId: orgId })
+        : await Role.findById(roleIdStr);
+      if (!role || role.isActive === false) {
         serverCache.set(cacheKey, false, 60);
         return false;
       }
-      const lower = (role.name || '').toLowerCase();
-      const isSuper =
-        lower === 'main admin' ||
-        lower === 'super admin' ||
-        lower === 'admin' ||
-        lower === 'administrator' ||
-        lower === 'org admin' ||
-        lower === 'organization admin';
+      const isSuper = isAdminRoleName(role.name);
       serverCache.set(cacheKey, isSuper, 60);
       return isSuper;
     } catch (e) {
@@ -78,11 +74,12 @@ export class HierarchyService {
   }
 
   public static async getVisibilityScope(
-    reqUser: { id: string; roleId: string } | undefined,
+    reqUser: { id?: string; roleId?: string } | undefined,
     orgId: string
   ): Promise<VisibilityScope> {
-    if (!reqUser || !reqUser.id) {
-      return { isSuper: true, allowedUserIds: [], tokenArray: [] };
+    // FAIL CLOSED: never elevate missing/anonymous user identity to Super Admin
+    if (!reqUser || !reqUser.id || !orgId) {
+      return { isSuper: false, allowedUserIds: [], tokenArray: [] };
     }
     const scopeCacheKey = `meta:hierarchy:${orgId}:scope:${reqUser.id}:${reqUser.roleId || 'none'}`;
     const cachedScope = serverCache.get<VisibilityScope>(scopeCacheKey);
@@ -90,7 +87,16 @@ export class HierarchyService {
       return cachedScope;
     }
 
-    const isSuper = await this.isSuperAdmin(reqUser.roleId);
+    // Verify user belongs to orgId and read authoritative roleId
+    const dbUser = await User.findOne({ _id: reqUser.id, organizationId: orgId })
+      .select('_id roleId isActive')
+      .lean();
+    if (!dbUser || dbUser.isActive === false) {
+      return { isSuper: false, allowedUserIds: [], tokenArray: [] };
+    }
+
+    const effectiveRoleId = dbUser.roleId || reqUser.roleId;
+    const isSuper = await this.isSuperAdmin(effectiveRoleId, orgId);
     if (isSuper) {
       const res: VisibilityScope = { isSuper: true, allowedUserIds: [], tokenArray: [] };
       serverCache.set(scopeCacheKey, res, 45);
@@ -100,7 +106,7 @@ export class HierarchyService {
     const descendants = await this.getSubordinateUserIds(reqUser.id, orgId);
     const allowedUserIds = [String(reqUser.id), ...descendants];
 
-    const allowedUsers = await User.find({ _id: { $in: allowedUserIds } }).select('_id firstName lastName email userCode');
+    const allowedUsers = await User.find({ _id: { $in: allowedUserIds }, organizationId: orgId }).select('_id firstName lastName email userCode');
 
     // Collect all valid identity tokens for all allowed users (normalized lowercase trimmed)
     const allowedTokens = new Set<string>();
@@ -183,9 +189,15 @@ export class HierarchyService {
 
   public static async modifyRecordQuery(
     query: Record<string, any>,
-    reqUser: { id: string; roleId: string },
+    reqUser: { id?: string; roleId?: string } | undefined,
     orgId: string
   ): Promise<void> {
+    // Fail closed if identity is missing (even before module shortcuts)
+    if (!reqUser || !reqUser.id || !orgId) {
+      query._id = '__deny_missing_identity__';
+      return;
+    }
+
     // Skip hierarchy filtering for settings/metadata modules
     if (query.moduleId && (await this.isSettingsModule(query.moduleId))) {
       return;
@@ -193,6 +205,11 @@ export class HierarchyService {
 
     const { isSuper, allowedUserIds, tokenArray } = await this.getVisibilityScope(reqUser, orgId);
     if (isSuper) return;
+
+    if (allowedUserIds.length === 0 && tokenArray.length === 0) {
+      query._id = '__deny_empty_scope__';
+      return;
+    }
 
     // High-performance index-compatible search criteria using functional LOWER(TRIM(...))
     // Include creator/source/dialer fields so reporting managers always see leads created or worked by subordinates
@@ -237,54 +254,62 @@ export class HierarchyService {
 
   public static async modifyUserQuery(
     query: Record<string, any>,
-    reqUser: { id: string; roleId: string },
+    reqUser: { id?: string; roleId?: string } | undefined,
     orgId: string
   ): Promise<void> {
-    if (!reqUser || !reqUser.id) return;
-    const isSuper = await this.isSuperAdmin(reqUser.roleId);
+    if (!reqUser || !reqUser.id || !orgId) {
+      query._id = '__deny_missing_identity__';
+      return;
+    }
+    const { isSuper, allowedUserIds } = await this.getVisibilityScope(reqUser, orgId);
     if (isSuper) return;
 
-    const descendants = await this.getSubordinateUserIds(reqUser.id, orgId);
-    const allowedUserIds = [String(reqUser.id), ...descendants];
-
-    query._id = { $in: allowedUserIds };
+    query._id = allowedUserIds.length > 0 ? { $in: allowedUserIds } : '__deny_empty_scope__';
   }
 
   public static async modifyAuditLogQuery(
     query: Record<string, any>,
-    reqUser: { id: string; roleId: string },
+    reqUser: { id?: string; roleId?: string } | undefined,
     orgId: string
   ): Promise<void> {
-    if (!reqUser || !reqUser.id) return;
-    const isSuper = await this.isSuperAdmin(reqUser.roleId);
+    if (!reqUser || !reqUser.id || !orgId) {
+      query.userId = '__deny_missing_identity__';
+      return;
+    }
+    const { isSuper, allowedUserIds } = await this.getVisibilityScope(reqUser, orgId);
     if (isSuper) return;
 
-    const descendants = await this.getSubordinateUserIds(reqUser.id, orgId);
-    const allowedUserIds = [String(reqUser.id), ...descendants];
-
-    query.userId = { $in: allowedUserIds };
+    query.userId = allowedUserIds.length > 0 ? { $in: allowedUserIds } : '__deny_empty_scope__';
   }
 
   public static async modifyDocumentQuery(
     query: Record<string, any>,
-    reqUser: { id: string; roleId: string },
+    reqUser: { id?: string; roleId?: string } | undefined,
     orgId: string
   ): Promise<void> {
-    if (!reqUser || !reqUser.id) return;
-    const isSuper = await this.isSuperAdmin(reqUser.roleId);
+    if (!reqUser || !reqUser.id || !orgId) {
+      query.uploadedBy = '__deny_missing_identity__';
+      return;
+    }
+    const { isSuper, allowedUserIds } = await this.getVisibilityScope(reqUser, orgId);
     if (isSuper) return;
 
-    const descendants = await this.getSubordinateUserIds(reqUser.id, orgId);
-    const allowedUserIds = [String(reqUser.id), ...descendants];
-
-    query.uploadedBy = { $in: allowedUserIds };
+    query.uploadedBy = allowedUserIds.length > 0 ? { $in: allowedUserIds } : '__deny_empty_scope__';
   }
 
   public static async checkRecordAccess(
     record: any,
-    reqUser: { id: string; roleId: string },
+    reqUser: { id?: string; roleId?: string } | undefined,
     orgId: string
   ): Promise<boolean> {
+    if (!record || !reqUser || !reqUser.id || !orgId) {
+      return false;
+    }
+    // Enforce strict tenant isolation
+    if (record.organizationId && String(record.organizationId) !== String(orgId)) {
+      return false;
+    }
+
     // Skip hierarchy check for settings/metadata modules
     if (record.moduleId) {
       try {
@@ -300,26 +325,26 @@ export class HierarchyService {
       }
     }
 
-    const isSuper = await this.isSuperAdmin(reqUser.roleId);
+    const { isSuper, allowedUserIds, tokenArray } = await this.getVisibilityScope(reqUser, orgId);
     if (isSuper) return true;
-
-    const descendants = await this.getSubordinateUserIds(reqUser.id, orgId);
-    const allowedUserIds = [reqUser.id.toString(), ...descendants.map(id => id.toString())];
+    if (allowedUserIds.length === 0) return false;
 
     const creatorId = record.createdBy ? record.createdBy.toString() : '';
-    if (allowedUserIds.includes(creatorId)) return true;
+    if (creatorId && allowedUserIds.includes(creatorId)) return true;
 
-    const assignedTo = record.data?.get ? record.data.get('assignedTo') : record.data?.assignedTo;
-    if (!assignedTo) return false;
+    const tokenSet = new Set(tokenArray);
+    const getField = (k: string) => (record.data?.get ? record.data.get(k) : record.data?.[k]);
+    const fieldsToCheck = ['assignedTo', 'telecaller', 'source', 'creatorName', 'createdByName', 'dialedBy'];
 
-    const allowedUsers = await User.find({ _id: { $in: allowedUserIds } }).select('_id firstName lastName email userCode');
-
-    for (const u of allowedUsers) {
-      if (assignedTo === u._id.toString()) return true;
-      const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim();
-      if (fullName && assignedTo.trim().toLowerCase() === fullName.toLowerCase()) return true;
-      if (u.email && assignedTo.trim().toLowerCase() === u.email.toLowerCase()) return true;
-      if (u.userCode && assignedTo.trim().toLowerCase() === u.userCode.toLowerCase()) return true;
+    for (const f of fieldsToCheck) {
+      const val = getField(f);
+      if (!val || typeof val !== 'string') continue;
+      const clean = val.trim().toLowerCase();
+      if (clean && tokenSet.has(clean)) return true;
+      if (f === 'assignedTo' && clean.includes(',')) {
+        const parts = clean.split(',').map((p) => p.trim()).filter(Boolean);
+        if (parts.some((p) => tokenSet.has(p))) return true;
+      }
     }
 
     return false;

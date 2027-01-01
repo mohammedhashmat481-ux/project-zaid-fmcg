@@ -241,6 +241,7 @@ export const CacheInvalidators = {
   },
   invalidateUsers: (orgId: string) => {
     serverCache.invalidatePattern(new RegExp(`^meta:hierarchy:${escapeRegex(orgId)}(:|$)`));
+    serverCache.invalidatePattern(new RegExp(`^auth:user-meta:${escapeRegex(orgId)}(:|$)`));
     return serverCache.invalidatePattern(new RegExp(`^users:dropdown:${escapeRegex(orgId)}(:|$)`));
   },
   invalidateAllForOrg: (orgId: string) => {

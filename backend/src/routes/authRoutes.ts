@@ -7,6 +7,14 @@ import Organization from '../models/Organization';
 import ModuleDefinition from '../models/ModuleDefinition';
 import CustomRecord from '../models/CustomRecord';
 import { authenticate } from '../middleware/authMiddleware';
+import { requireTenant } from '../middleware/tenantMiddleware';
+import {
+  requireAdmin,
+  isRequesterAdmin,
+  isAdminRoleName,
+  sanitizeUserOutput,
+  invalidateAuthRoleCache
+} from '../middleware/authorization';
 import { encrypt, decrypt, euclideanDistance } from '../utils/encryption';
 import { haversineDistance } from '../utils/geoUtils';
 import { seedNewTenantData } from '../utils/seeder';
@@ -16,8 +24,17 @@ import { serverCache, CacheKeys, CacheInvalidators } from '../utils/cache';
 
 const router = Router();
 
-const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_jwt_access_token_key_12345';
-const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'super_secret_jwt_refresh_token_key_54321';
+const getJwtSecret = (): string => {
+  const s = process.env.JWT_SECRET;
+  if (!s) throw new Error('JWT_SECRET environment variable is not configured.');
+  return s;
+};
+
+const getJwtRefreshSecret = (): string => {
+  const s = process.env.JWT_REFRESH_SECRET;
+  if (!s) throw new Error('JWT_REFRESH_SECRET environment variable is not configured.');
+  return s;
+};
 
 // Token generation helpers
 const generateAccessToken = (user: any) => {
@@ -28,7 +45,7 @@ const generateAccessToken = (user: any) => {
       roleId: user.roleId,
       organizationId: user.organizationId
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { expiresIn: '15m' }
   );
 };
@@ -39,7 +56,7 @@ const generateRefreshToken = (user: any) => {
       id: user._id,
       email: user.email
     },
-    JWT_REFRESH_SECRET,
+    getJwtRefreshSecret(),
     { expiresIn: '7d' }
   );
 };
@@ -159,16 +176,17 @@ router.post('/register', async (req: Request, res: Response): Promise<void> => {
       }
     }
 
-    // Find standard role for registered user
-    let defaultRole = await Role.findOne({ 
-      organizationId: targetOrg._id, 
-      name: { $in: ['TELI CALLER', 'Agent', 'Sales Agent', 'SALES MANAGER', 'ADMIN'] } 
+    // Find non-administrative default role for self-registered user
+    let defaultRole = await Role.findOne({
+      organizationId: targetOrg._id,
+      name: { $in: ['TELI CALLER', 'Telecaller', 'Agent', 'Sales Agent', 'Employee'] }
     });
     if (!defaultRole) {
-      defaultRole = await Role.findOne({ organizationId: targetOrg._id });
+      const orgRoles = await Role.find({ organizationId: targetOrg._id });
+      defaultRole = orgRoles.find((r: any) => !r.isSystem && !isAdminRoleName(r.name)) || null;
     }
 
-    // Hash password (12 rounds)
+    // Hash password (12 rounds) — never store plaintext password
     const passwordHash = await bcrypt.hash(password, 12);
 
     // Prepare face embedding & location (optional so registration never fails)
@@ -192,7 +210,7 @@ router.post('/register', async (req: Request, res: Response): Promise<void> => {
       lastName: lastName.trim(),
       email: cleanEmail,
       passwordHash,
-      plainPassword: password,
+      plainPassword: null,
       isVerified: true,
       isActive: false, // Disabled until Super Admin approves
       isApproved: false, // Super Admin approval required
@@ -307,7 +325,7 @@ router.post('/login', async (req: Request, res: Response): Promise<void> => {
       await user.save();
       const tempToken = jwt.sign(
         { id: user._id, onboarding: true, issuedAt: Date.now() },
-        JWT_SECRET,
+        getJwtSecret(),
         { expiresIn: '15m' }
       );
       res.status(200).json({
@@ -394,7 +412,7 @@ router.post('/login', async (req: Request, res: Response): Promise<void> => {
       } else {
         const tempToken = jwt.sign(
           { id: user._id, faceAuth: true, issuedAt: Date.now() },
-          JWT_SECRET,
+          getJwtSecret(),
           { expiresIn: '5m' } // 5-minute window for face scan
         );
         res.status(200).json({
@@ -472,7 +490,7 @@ router.post('/onboarding', async (req: Request, res: Response): Promise<void> =>
 
     let decoded: any;
     try {
-      decoded = jwt.verify(tempToken, JWT_SECRET);
+      decoded = jwt.verify(tempToken, getJwtSecret());
       if (!decoded.onboarding) throw new Error('Invalid token type');
     } catch (e) {
       res.status(401).json({ error: 'Invalid or expired session. Please log in again.' });
@@ -563,7 +581,7 @@ router.post('/verify-mfa', async (req: Request, res: Response): Promise<void> =>
       return;
     }
 
-    const payload = jwt.verify(tempToken, JWT_SECRET) as { id: string; mfa: boolean };
+    const payload = jwt.verify(tempToken, getJwtSecret()) as { id: string; mfa: boolean };
     const user = await User.findById(payload.id);
 
     if (!user || user.twoFactor.tempToken !== tempToken) {
@@ -643,7 +661,7 @@ router.post('/refresh', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const decoded = jwt.verify(refreshToken, JWT_REFRESH_SECRET) as { id: string };
+    const decoded = jwt.verify(refreshToken, getJwtRefreshSecret()) as { id: string };
     const user = await User.findById(decoded.id);
 
     if (!user || !user.refreshTokens.includes(refreshToken)) {
@@ -734,7 +752,7 @@ router.get('/me', authenticate, async (req: Request, res: Response): Promise<voi
       if (fetchedRole) role = fetchedRole;
     }
     res.status(200).json({
-      user,
+      user: sanitizeUserOutput(user),
       role: role || user.roleId,
       subdomain: org?.subdomain || 'sales'
     });
@@ -744,8 +762,8 @@ router.get('/me', authenticate, async (req: Request, res: Response): Promise<voi
   }
 });
 
-// 9. Get tenant roles (Authenticated + cached)
-router.get('/roles', authenticate, async (req: Request, res: Response): Promise<void> => {
+// 9. Get tenant roles (Authenticated + tenant-scoped + cached)
+router.get('/roles', authenticate, requireTenant, async (req: Request, res: Response): Promise<void> => {
   try {
     const cacheKey = `roles:${req.organizationId}`;
     const cached = serverCache.get(cacheKey);
@@ -763,8 +781,8 @@ router.get('/roles', authenticate, async (req: Request, res: Response): Promise<
   }
 });
 
-// 10. Update tenant role permissions and/or name/status (Authenticated)
-router.put('/roles/:id', authenticate, async (req: Request, res: Response): Promise<void> => {
+// 10. Update tenant role permissions and/or name/status (Organization Admin Only)
+router.put('/roles/:id', authenticate, requireTenant, requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const { name, permissions, isActive, description } = req.body;
     const role = await Role.findOne({ _id: req.params.id, organizationId: req.organizationId });
@@ -772,9 +790,28 @@ router.put('/roles/:id', authenticate, async (req: Request, res: Response): Prom
       res.status(404).json({ error: 'Role not found.' });
       return;
     }
-    if (name) role.name = name;
+
+    const isProtectedSystemRole = Boolean(role.isSystem) || isAdminRoleName(role.name);
+
+    // Protect system/default admin roles from being renamed or disabled
+    if (isProtectedSystemRole) {
+      if (name && name.trim().toLowerCase() !== String(role.name || '').trim().toLowerCase()) {
+        res.status(400).json({ error: 'System/default administrative roles cannot be renamed.' });
+        return;
+      }
+      if (isActive === false) {
+        res.status(400).json({ error: 'System/default administrative roles cannot be disabled.' });
+        return;
+      }
+    } else if (name && isAdminRoleName(name)) {
+      // Prevent silently elevating a non-system role into a reserved admin role name
+      res.status(400).json({ error: 'Cannot rename a custom role to a reserved system administrator role name.' });
+      return;
+    }
+
+    if (name && !isProtectedSystemRole) role.name = name.trim();
     if (description !== undefined) role.description = description;
-    if (typeof isActive === 'boolean') role.isActive = isActive;
+    if (typeof isActive === 'boolean' && !isProtectedSystemRole) role.isActive = isActive;
 
     if (permissions) {
       if (!role.permissions) {
@@ -796,43 +833,52 @@ router.put('/roles/:id', authenticate, async (req: Request, res: Response): Prom
     }
 
     await role.save();
-    serverCache.delete(`roles:${req.organizationId}`);
+    invalidateAuthRoleCache(req.organizationId!);
     res.status(200).json({ message: 'Role updated successfully.', role });
   } catch (error) {
     res.status(500).json({ error: 'Failed to update role.' });
   }
 });
 
-// 10b. Create tenant role (Authenticated)
-router.post('/roles', authenticate, async (req: Request, res: Response): Promise<void> => {
+// 10b. Create tenant role (Organization Admin Only)
+router.post('/roles', authenticate, requireTenant, requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const { name, isActive, description } = req.body;
-    if (!name) {
+    if (!name || !String(name).trim()) {
       res.status(400).json({ error: 'Role name is required.' });
       return;
     }
+
+    const cleanName = String(name).trim();
+    if (isAdminRoleName(cleanName)) {
+      res.status(400).json({ error: 'Cannot create a custom role using a reserved system administrator role name.' });
+      return;
+    }
+
+    const duplicate = await Role.findOne({ organizationId: req.organizationId, name: cleanName });
+    if (duplicate) {
+      res.status(400).json({ error: `A role named "${cleanName}" already exists.` });
+      return;
+    }
     
-    // Seed default permissions for all modules
+    // Seed least-privilege default permissions for custom roles (Admin can grant more via Access Privilege)
     const modules = await ModuleDefinition.find({ organizationId: req.organizationId });
     const modulePermissions = modules.map((m: any) => ({
       moduleName: m.name,
       create: true,
-      read: 'all' as const,
-      update: 'all' as const,
-      delete: 'all' as const
+      read: 'own' as const,
+      update: 'own' as const,
+      delete: 'none' as const
     }));
 
     const defaultMenus = [
-      'dashboard', 'leads', 'my_campaign', 'campaigns', 'campaignassignments',
-      'lead_reports', 'telecaller_reports', 'telecaller_monthly',
-      'funnel_daily', 'funnel_monthly', 'funnel_annual',
-      'settings', 'access_privilege', 'lead_transfer', 'lead_import_delete', 'users_management'
+      'dashboard', 'leads', 'my_campaign'
     ];
 
     const newRole = await Role.create({
       organizationId: req.organizationId,
-      name,
-      description: description || `Custom role ${name}`,
+      name: cleanName,
+      description: description || `Custom role ${cleanName}`,
       permissions: {
         modules: modulePermissions,
         fields: [],
@@ -842,27 +888,32 @@ router.post('/roles', authenticate, async (req: Request, res: Response): Promise
       isActive: typeof isActive === 'boolean' ? isActive : true
     });
 
-    serverCache.delete(`roles:${req.organizationId}`);
+    invalidateAuthRoleCache(req.organizationId!);
     res.status(201).json(newRole);
   } catch (error) {
     res.status(500).json({ error: 'Failed to create role.' });
   }
 });
 
-// 10c. Delete tenant role (Authenticated)
-router.delete('/roles/:id', authenticate, async (req: Request, res: Response): Promise<void> => {
+// 10c. Delete tenant role (Organization Admin Only)
+router.delete('/roles/:id', authenticate, requireTenant, requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const role = await Role.findOne({ _id: req.params.id, organizationId: req.organizationId });
     if (!role) {
       res.status(404).json({ error: 'Role not found.' });
       return;
     }
-    if (role.isSystem) {
-      res.status(400).json({ error: 'System roles cannot be deleted.' });
+    if (role.isSystem || isAdminRoleName(role.name)) {
+      res.status(400).json({ error: 'System/default administrative roles cannot be deleted.' });
+      return;
+    }
+    const assignedUsers = await User.countDocuments({ organizationId: req.organizationId, roleId: role._id });
+    if (assignedUsers > 0) {
+      res.status(400).json({ error: `Cannot delete role "${role.name}" while ${assignedUsers} user(s) are assigned to it.` });
       return;
     }
     await Role.findByIdAndDelete(role._id);
-    serverCache.delete(`roles:${req.organizationId}`);
+    invalidateAuthRoleCache(req.organizationId!);
     res.status(200).json({ message: 'Role deleted successfully.' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete role.' });
@@ -887,7 +938,7 @@ router.post('/face/verify', async (req: Request, res: Response): Promise<void> =
     // Verify temp token (issued during login step 2)
     let decoded: any;
     try {
-      decoded = jwt.verify(tempToken, JWT_SECRET);
+      decoded = jwt.verify(tempToken, getJwtSecret());
     } catch (tokenErr) {
       res.status(401).json({ error: 'Face verification session expired. Please log in again.' });
       return;
@@ -988,7 +1039,7 @@ router.post('/face/password-fallback', async (req: Request, res: Response): Prom
 
     let decoded: any;
     try {
-      decoded = jwt.verify(tempToken, JWT_SECRET);
+      decoded = jwt.verify(tempToken, getJwtSecret());
     } catch {
       res.status(401).json({ error: 'Session expired. Please log in again.' });
       return;
@@ -1167,11 +1218,14 @@ router.post('/face/disable', authenticate, async (req: Request, res: Response): 
   }
 });
 
-// 8. List Tenant Users
-router.get('/users', authenticate, async (req: Request, res: Response): Promise<void> => {
+// 8. List Tenant Users (Strictly tenant & hierarchy scoped; NEVER returns password secrets)
+router.get('/users', authenticate, requireTenant, async (req: Request, res: Response): Promise<void> => {
   try {
+    const orgId = req.organizationId!;
     const isDropdown = req.query.purpose === 'dropdown';
-    const cacheKey = isDropdown ? CacheKeys.userDropdown(req.organizationId!) : null;
+    const requesterIsAdmin = await isRequesterAdmin(req);
+    const scopeKey = requesterIsAdmin ? 'admin' : `${req.user?.id}:${req.user?.roleId || 'role'}`;
+    const cacheKey = isDropdown ? `${CacheKeys.userDropdown(orgId)}:${scopeKey}` : null;
 
     if (cacheKey) {
       const cached = serverCache.get(cacheKey);
@@ -1182,12 +1236,12 @@ router.get('/users', authenticate, async (req: Request, res: Response): Promise<
       }
     }
 
-    const query: Record<string, any> = { organizationId: req.organizationId };
-    if (!isDropdown) {
-      await HierarchyService.modifyUserQuery(query, req.user as any, req.organizationId!);
+    const query: Record<string, any> = { organizationId: orgId };
+    if (!requesterIsAdmin) {
+      await HierarchyService.modifyUserQuery(query, req.user as any, orgId);
     }
- 
-    const users = isDropdown
+
+    const rawUsers = isDropdown
       ? await User.find(query)
           .populate('roleId', 'name')
           .select('_id id firstName lastName email userCode roleId department isActive isApproved reportingManager')
@@ -1195,7 +1249,9 @@ router.get('/users', authenticate, async (req: Request, res: Response): Promise<
       : await User.find(query)
           .populate('roleId', 'name')
           .populate('reportingManager', 'firstName lastName email')
-          .select('-passwordHash -refreshTokens');
+          .select('-passwordHash -plainPassword -refreshTokens -faceRecognition.encryptedEmbedding');
+
+    const users = (rawUsers || []).map((u: any) => sanitizeUserOutput(u));
 
     if (cacheKey) {
       serverCache.set(cacheKey, users, 300); // 5 minutes cache
@@ -1208,56 +1264,57 @@ router.get('/users', authenticate, async (req: Request, res: Response): Promise<
   }
 });
 
-const getRequesterRoleName = async (requester: any): Promise<string> => {
-  if (!requester?.roleId) return '';
-  if (typeof requester.roleId === 'object' && requester.roleId.name) {
-    return requester.roleId.name;
-  }
-  const r = await Role.findById(requester.roleId);
-  return r?.name || '';
-};
-
-// 9. Add User
-router.post('/users', authenticate, async (req: Request, res: Response): Promise<void> => {
+// 9. Add User (Organization Admin Only — never stores or returns plainPassword)
+router.post('/users', authenticate, requireTenant, requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
-    const requester = await User.findById((req as any).user.id);
-    const requesterRole = await getRequesterRoleName(requester);
-    const isAdmin = ['Main Admin', 'Super Admin', 'ADMIN', 'Sales Admin', 'SALES MANAGER', 'TELI CALLER'].includes(requesterRole) || requester?.email?.toLowerCase().includes('ink');
-    if (!isAdmin) {
-      res.status(403).json({ error: 'Access denied: You do not have permission to create users.' });
-      return;
-    }
-
-    const { email, password, firstName, lastName, roleId, department } = req.body;
+    const { email, password, firstName, lastName, roleId, department, reportingManager } = req.body;
     if (!email || !password || !firstName || !lastName || !roleId) {
       res.status(400).json({ error: 'All fields are required.' });
       return;
     }
-    
-    const existingUser = await User.findOne({ email: email.toLowerCase() });
+    if (String(password).length < 6) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+
+    const existingUser = await User.findOne({ email: email.toLowerCase().trim() });
     if (existingUser) {
       res.status(400).json({ error: 'Email already registered.' });
       return;
     }
 
-    // Auto-generate userCode (matching ID column in screen, e.g. TCH-SUMA)
-    const selectedRole = await Role.findById(roleId);
+    // Validate selected role belongs to the same organization
+    const selectedRole = await Role.findOne({ _id: roleId, organizationId: req.organizationId });
+    if (!selectedRole) {
+      res.status(400).json({ error: 'Invalid role for this organization.' });
+      return;
+    }
+
+    // Validate reportingManager belongs to the same organization if specified
+    if (reportingManager) {
+      const mgr = await User.findOne({ _id: reportingManager, organizationId: req.organizationId }).select('_id').lean();
+      if (!mgr) {
+        res.status(400).json({ error: 'Invalid reporting manager for this organization.' });
+        return;
+      }
+    }
+
     let rolePrefix = 'USR';
-    if (selectedRole?.name === 'Teacher') {
+    if (selectedRole.name === 'Teacher') {
       rolePrefix = 'TCH';
-    } else if (selectedRole?.name === 'Main Admin') {
+    } else if (selectedRole.name === 'Main Admin') {
       rolePrefix = 'MAD';
-    } else if (selectedRole?.name === 'Super Admin') {
+    } else if (selectedRole.name === 'Super Admin') {
       rolePrefix = 'ADM';
-    } else if (selectedRole?.name) {
+    } else if (selectedRole.name) {
       rolePrefix = selectedRole.name.slice(0, 3).toUpperCase();
     }
     const cleanFirstName = firstName.trim().toUpperCase().replace(/[^A-Z]/g, '');
     const userCode = `${rolePrefix}-${cleanFirstName}`;
-    
-    const passwordHash = await bcrypt.hash(password, 10);
-    const skipLoc = req.body.skipLocation !== undefined ? req.body.skipLocation : (req.body.locationVerificationSkipped !== undefined ? req.body.locationVerificationSkipped : false);
-    const skipFc = req.body.skipFace !== undefined ? req.body.skipFace : false;
+
+    const passwordHash = await bcrypt.hash(password, 12);
+    const skipLoc = req.body.skipLocation !== undefined ? Boolean(req.body.skipLocation) : (req.body.locationVerificationSkipped !== undefined ? Boolean(req.body.locationVerificationSkipped) : false);
+    const skipFc = req.body.skipFace !== undefined ? Boolean(req.body.skipFace) : false;
 
     let regLocObj = undefined;
     if (req.body.registeredLocation && typeof req.body.registeredLocation.latitude === 'number') {
@@ -1273,11 +1330,11 @@ router.post('/users', authenticate, async (req: Request, res: Response): Promise
     const newUser = await User.create({
       organizationId: req.organizationId,
       roleId,
-      firstName,
-      lastName,
-      email: email.toLowerCase(),
+      firstName: firstName.trim(),
+      lastName: lastName.trim(),
+      email: email.toLowerCase().trim(),
       passwordHash,
-      plainPassword: password, // Save the plain-text password
+      plainPassword: null,
       isVerified: true,
       userCode,
       skipFace: skipFc,
@@ -1288,26 +1345,57 @@ router.post('/users', authenticate, async (req: Request, res: Response): Promise
       isActive: true,
       isApproved: true,
       approvalStatus: 'approved',
+      reportingManager: reportingManager || null,
       department: department || ''
     });
-    
+
+    invalidateAuthRoleCache(req.organizationId!);
     CacheInvalidators.invalidateUsers(req.organizationId!);
     CacheInvalidators.invalidateDashboard(req.organizationId!);
-    res.status(201).json(newUser);
+    res.status(201).json(sanitizeUserOutput(newUser));
   } catch (e) {
     res.status(500).json({ error: 'Failed to create user.' });
   }
 });
 
-// 10. Update User
-router.put('/users/:id', authenticate, async (req: Request, res: Response): Promise<void> => {
+// 10. Update User (Admin for full user management; non-admin self-edit strictly limited to firstName/lastName)
+router.put('/users/:id', authenticate, requireTenant, async (req: Request, res: Response): Promise<void> => {
   try {
-    const requester = await User.findById((req as any).user.id);
-    const requesterRole = await getRequesterRoleName(requester);
-    const isAdmin = ['Super Admin', 'ADMIN', 'Sales Admin', 'SALES MANAGER', 'TELI CALLER'].includes(requesterRole) || requester?.email?.toLowerCase().includes('ink') || (req as any).user.id === req.params.id;
-    if (!isAdmin) {
-      res.status(403).json({ error: 'Access denied: You do not have permission to modify users.' });
+    const requesterIsAdmin = await isRequesterAdmin(req);
+    const isSelf = String(req.user?.id || '') === String(req.params.id || '');
+
+    if (!requesterIsAdmin && !isSelf) {
+      res.status(403).json({ error: 'Access denied: You do not have permission to modify other users.' });
       return;
+    }
+
+    // Strictly block self-privilege escalation or security setting tampering by non-admins
+    const SENSITIVE_FIELDS = [
+      'roleId',
+      'email',
+      'skipFace',
+      'skipLocation',
+      'locationVerificationSkipped',
+      'registeredLocation',
+      'registrationLocation',
+      'locationRadius',
+      'isActive',
+      'isApproved',
+      'approvalStatus',
+      'reportingManager',
+      'department',
+      'organizationId',
+      'userCode'
+    ];
+
+    if (!requesterIsAdmin && isSelf) {
+      const attemptedSensitive = SENSITIVE_FIELDS.filter((f) => req.body[f] !== undefined);
+      if (attemptedSensitive.length > 0) {
+        res.status(403).json({
+          error: `Access denied: You cannot modify protected security/role field(s): ${attemptedSensitive.join(', ')}.`
+        });
+        return;
+      }
     }
 
     const { firstName, lastName, roleId, email, password, skipFace, skipLocation, isActive, isApproved, approvalStatus, reportingManager, department } = req.body;
@@ -1316,94 +1404,123 @@ router.put('/users/:id', authenticate, async (req: Request, res: Response): Prom
       res.status(404).json({ error: 'User not found.' });
       return;
     }
-    
-    if (firstName !== undefined) user.firstName = firstName;
-    if (lastName !== undefined) user.lastName = lastName;
-    if (roleId !== undefined) {
-      user.roleId = roleId;
-      const selectedRole = await Role.findById(roleId);
-      let rolePrefix = 'USR';
-      if (selectedRole?.name === 'Teacher') {
-        rolePrefix = 'TCH';
-      } else if (selectedRole?.name === 'Main Admin') {
-        rolePrefix = 'MAD';
-      } else if (selectedRole?.name === 'Super Admin') {
-        rolePrefix = 'ADM';
-      } else if (selectedRole?.name) {
-        rolePrefix = selectedRole.name.slice(0, 3).toUpperCase();
+
+    if (firstName !== undefined) user.firstName = String(firstName).trim();
+    if (lastName !== undefined) user.lastName = String(lastName).trim();
+
+    if (password !== undefined && String(password).trim() !== '') {
+      if (String(password).length < 6) {
+        res.status(400).json({ error: 'Password must be at least 6 characters.' });
+        return;
       }
-      const cleanFirstName = (firstName || user.firstName).trim().toUpperCase().replace(/[^A-Z]/g, '');
-      user.userCode = `${rolePrefix}-${cleanFirstName}`;
+      user.passwordHash = await bcrypt.hash(String(password), 12);
+      user.plainPassword = null;
     }
-    if (email !== undefined) user.email = email.toLowerCase();
-    if (password !== undefined && password.trim() !== '') {
-      user.passwordHash = await bcrypt.hash(password, 10);
-      user.plainPassword = password;
-    }
-    if (skipFace !== undefined) user.skipFace = skipFace;
-    if (skipLocation !== undefined) {
-      user.skipLocation = skipLocation;
-      user.locationVerificationSkipped = skipLocation;
-    }
-    if (req.body.locationVerificationSkipped !== undefined) {
-      user.skipLocation = req.body.locationVerificationSkipped;
-      user.locationVerificationSkipped = req.body.locationVerificationSkipped;
-    }
-    if (req.body.registeredLocation && typeof req.body.registeredLocation.latitude === 'number') {
-      const address = req.body.registeredLocation.address || await reverseGeocode(req.body.registeredLocation.latitude, req.body.registeredLocation.longitude);
-      const regLoc = {
-        latitude: req.body.registeredLocation.latitude,
-        longitude: req.body.registeredLocation.longitude,
-        address,
-        capturedAt: req.body.registeredLocation.capturedAt || new Date()
-      };
-      user.registeredLocation = regLoc;
-      user.registrationLocation = regLoc;
-    }
-    if (isApproved !== undefined) {
-      user.isApproved = isApproved;
-      if (isApproved) {
-        user.approvalStatus = 'approved';
-        user.isActive = true;
-      } else {
-        user.approvalStatus = 'rejected';
-        user.isActive = false;
+
+    if (requesterIsAdmin) {
+      if (roleId !== undefined) {
+        const selectedRole = await Role.findOne({ _id: roleId, organizationId: req.organizationId });
+        if (!selectedRole) {
+          res.status(400).json({ error: 'Invalid role for this organization.' });
+          return;
+        }
+        user.roleId = roleId;
+        let rolePrefix = 'USR';
+        if (selectedRole.name === 'Teacher') {
+          rolePrefix = 'TCH';
+        } else if (selectedRole.name === 'Main Admin') {
+          rolePrefix = 'MAD';
+        } else if (selectedRole.name === 'Super Admin') {
+          rolePrefix = 'ADM';
+        } else if (selectedRole.name) {
+          rolePrefix = selectedRole.name.slice(0, 3).toUpperCase();
+        }
+        const cleanFirstName = (firstName || user.firstName).trim().toUpperCase().replace(/[^A-Z]/g, '');
+        user.userCode = `${rolePrefix}-${cleanFirstName}`;
       }
-    }
-    if (approvalStatus !== undefined) {
-      user.approvalStatus = approvalStatus;
-      if (approvalStatus === 'approved') {
-        user.isApproved = true;
-        user.isActive = true;
-      } else if (approvalStatus === 'rejected') {
-        user.isApproved = false;
-        user.isActive = false;
-      } else {
-        user.isApproved = false;
-        user.isActive = false;
+      if (email !== undefined) {
+        const nextEmail = String(email).toLowerCase().trim();
+        if (nextEmail !== user.email) {
+          const emailTaken = await User.findOne({ email: nextEmail });
+          if (emailTaken && String(emailTaken._id || emailTaken.id) !== String(user._id || user.id)) {
+            res.status(400).json({ error: 'Email already in use.' });
+            return;
+          }
+          user.email = nextEmail;
+        }
       }
-    }
-    if (isActive !== undefined) {
-      user.isActive = isActive;
-      if (isActive && (!user.approvalStatus || user.approvalStatus === 'pending')) {
-        user.isApproved = true;
-        user.approvalStatus = 'approved';
+      if (skipFace !== undefined) user.skipFace = Boolean(skipFace);
+      if (skipLocation !== undefined) {
+        user.skipLocation = Boolean(skipLocation);
+        user.locationVerificationSkipped = Boolean(skipLocation);
       }
+      if (req.body.locationVerificationSkipped !== undefined) {
+        user.skipLocation = Boolean(req.body.locationVerificationSkipped);
+        user.locationVerificationSkipped = Boolean(req.body.locationVerificationSkipped);
+      }
+      if (req.body.registeredLocation && typeof req.body.registeredLocation.latitude === 'number') {
+        const address = req.body.registeredLocation.address || await reverseGeocode(req.body.registeredLocation.latitude, req.body.registeredLocation.longitude);
+        const regLoc = {
+          latitude: req.body.registeredLocation.latitude,
+          longitude: req.body.registeredLocation.longitude,
+          address,
+          capturedAt: req.body.registeredLocation.capturedAt || new Date()
+        };
+        user.registeredLocation = regLoc;
+        user.registrationLocation = regLoc;
+      }
+      if (isApproved !== undefined) {
+        user.isApproved = Boolean(isApproved);
+        if (isApproved) {
+          user.approvalStatus = 'approved';
+          user.isActive = true;
+        } else {
+          user.approvalStatus = 'rejected';
+          user.isActive = false;
+        }
+      }
+      if (approvalStatus !== undefined) {
+        user.approvalStatus = approvalStatus;
+        if (approvalStatus === 'approved') {
+          user.isApproved = true;
+          user.isActive = true;
+        } else {
+          user.isApproved = false;
+          user.isActive = false;
+        }
+      }
+      if (isActive !== undefined) {
+        user.isActive = Boolean(isActive);
+        if (isActive && (!user.approvalStatus || user.approvalStatus === 'pending')) {
+          user.isApproved = true;
+          user.approvalStatus = 'approved';
+        }
+      }
+      if (reportingManager !== undefined) {
+        if (reportingManager) {
+          const mgr = await User.findOne({ _id: reportingManager, organizationId: req.organizationId }).select('_id').lean();
+          if (!mgr) {
+            res.status(400).json({ error: 'Invalid reporting manager for this organization.' });
+            return;
+          }
+        }
+        user.reportingManager = reportingManager || null;
+      }
+      if (department !== undefined) user.department = department;
     }
-    if (reportingManager !== undefined) user.reportingManager = reportingManager || null;
-    if (department !== undefined) user.department = department;
-    
+
     await user.save();
+    invalidateAuthRoleCache(req.organizationId!, String(user._id || user.id));
     CacheInvalidators.invalidateUsers(req.organizationId!);
     CacheInvalidators.invalidateDashboard(req.organizationId!);
-    res.status(200).json(user);
+    res.status(200).json(sanitizeUserOutput(user));
   } catch (e) {
     res.status(500).json({ error: 'Failed to update user.' });
   }
 });
 
-// 11. Get Lead Count for User Before Deletion
-router.get('/users/:id/lead-count', authenticate, async (req: Request, res: Response): Promise<void> => {
+// 11. Get Lead Count for User Before Deletion (Organization Admin Only)
+router.get('/users/:id/lead-count', authenticate, requireTenant, requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
     const user = await User.findOne({ _id: req.params.id, organizationId: req.organizationId });
     if (!user) {
@@ -1435,14 +1552,11 @@ router.get('/users/:id/lead-count', authenticate, async (req: Request, res: Resp
   }
 });
 
-// 12. Delete User (Requires 0 assigned leads)
-router.delete('/users/:id', authenticate, async (req: Request, res: Response): Promise<void> => {
+// 12. Delete User (Organization Admin Only — Requires 0 assigned leads)
+router.delete('/users/:id', authenticate, requireTenant, requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
-    const requester = await User.findById((req as any).user.id);
-    const requesterRole = await getRequesterRoleName(requester);
-    const isAdmin = ['Main Admin', 'Super Admin', 'ADMIN', 'Sales Admin', 'SALES MANAGER', 'TELI CALLER'].includes(requesterRole) || requester?.email?.toLowerCase().includes('ink');
-    if (!isAdmin) {
-      res.status(403).json({ error: 'Access denied: You do not have permission to delete users.' });
+    if (String(req.user?.id || '') === String(req.params.id || '')) {
+      res.status(400).json({ error: 'You cannot delete your own active administrator account.' });
       return;
     }
 
@@ -1477,7 +1591,8 @@ router.delete('/users/:id', authenticate, async (req: Request, res: Response): P
       return;
     }
 
-    await User.deleteOne({ _id: user._id });
+    await User.deleteOne({ _id: user._id, organizationId: req.organizationId });
+    invalidateAuthRoleCache(req.organizationId!, String(user._id || user.id));
     CacheInvalidators.invalidateUsers(req.organizationId!);
     CacheInvalidators.invalidateDashboard(req.organizationId!);
     res.status(200).json({ message: 'User deleted successfully.' });

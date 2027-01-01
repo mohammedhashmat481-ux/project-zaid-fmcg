@@ -237,7 +237,7 @@ export default function UsersManagement() {
           type: 'success'
         });
       } else {
-        await api.post('/auth/register', userForm);
+        await api.post('/auth/users', userForm);
         showAlertModal({
           title: 'User Created Successfully',
           message: `New account for "${userForm.firstName} ${userForm.lastName}" (${userForm.email}) has been provisioned.`,
@@ -259,7 +259,7 @@ export default function UsersManagement() {
     setUserForm({
       id: u._id,
       email: u.email,
-      password: u.plainPassword || '',
+      password: '',
       firstName: u.firstName,
       lastName: u.lastName,
       roleId: u.roleId?._id || '',

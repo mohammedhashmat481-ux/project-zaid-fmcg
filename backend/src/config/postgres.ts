@@ -22,6 +22,14 @@ const getConfiguredDataDir = (): string => {
 
 const dbDataDir = getConfiguredDataDir();
 
+export type DbEngineType = 'postgresql' | 'pglite' | 'disconnected';
+
+export const getDbStatus = (): { engine: DbEngineType; connected: boolean } => {
+  if (pool) return { engine: 'postgresql', connected: true };
+  if (pgliteInstance) return { engine: 'pglite', connected: true };
+  return { engine: 'disconnected', connected: false };
+};
+
 export const getPgDriver = (): { type: 'pool' | 'pglite'; client: Pool | PGlite } => {
   if (pool) return { type: 'pool', client: pool };
   if (pgliteInstance) return { type: 'pglite', client: pgliteInstance };
@@ -136,7 +144,15 @@ export const execPg = async (sql: string): Promise<any> => {
 };
 
 export const connectPostgres = async (): Promise<void> => {
+  const isProduction = process.env.NODE_ENV === 'production';
+  const allowPgliteFallback = !isProduction && process.env.DISABLE_PGLITE_FALLBACK !== 'true';
   const dbUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+
+  if (isProduction && (!dbUrl || !dbUrl.startsWith('postgres'))) {
+    throw new Error(
+      '[PostgreSQL FATAL] DATABASE_URL (or POSTGRES_URL) must be configured in production. Refusing to fall back to local PGlite.'
+    );
+  }
 
   if (dbUrl && dbUrl.startsWith('postgres')) {
     const poolMax = Math.max(4, Math.min(30, parseInt(process.env.PG_POOL_MAX || '15', 10) || 15));
@@ -175,15 +191,29 @@ export const connectPostgres = async (): Promise<void> => {
       console.log('[PostgreSQL] Pool connected successfully to PostgreSQL server.');
       client.release();
     } catch (err: any) {
-      console.warn('[PostgreSQL] Connection Pool error, falling back to local PGlite storage engine:', err.message);
       try {
         await pool.end();
       } catch (_) {}
       pool = null;
+
+      if (!allowPgliteFallback) {
+        const reason = err?.message || 'Unknown PostgreSQL connection error';
+        console.error(
+          `[PostgreSQL FATAL] Failed to connect to PostgreSQL (NODE_ENV=${process.env.NODE_ENV || 'unset'}): ${reason}. Silent PGlite fallback is disabled.`
+        );
+        throw new Error(`PostgreSQL connection failed and PGlite fallback is disabled: ${reason}`);
+      }
+
+      console.warn('[PostgreSQL] Connection Pool error in local development, falling back to local PGlite storage engine:', err.message);
     }
   }
 
   if (!pool) {
+    if (!allowPgliteFallback) {
+      throw new Error(
+        '[PostgreSQL FATAL] No PostgreSQL connection established and local PGlite fallback is disabled.'
+      );
+    }
     const dataDir = getConfiguredDataDir();
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });

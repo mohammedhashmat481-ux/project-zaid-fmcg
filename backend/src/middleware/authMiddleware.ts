@@ -34,8 +34,22 @@ export const authenticate = (req: Request, res: Response, next: NextFunction): v
       return;
     }
 
-    const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_jwt_access_token_key_12345';
-    const decoded = jwt.verify(token, JWT_SECRET) as DecodedToken;
+    const JWT_SECRET = process.env.JWT_SECRET;
+    if (!JWT_SECRET) {
+      res.status(500).json({ error: 'Server authentication configuration error.' });
+      return;
+    }
+    const decoded = jwt.verify(token, JWT_SECRET) as DecodedToken & {
+      faceAuth?: boolean;
+      onboarding?: boolean;
+      mfa?: boolean;
+    };
+
+    // Reject incomplete or step-up temporary tokens (face MFA, onboarding, 2FA) on normal authenticated routes
+    if (!decoded || !decoded.id || !decoded.organizationId || decoded.faceAuth || decoded.onboarding || decoded.mfa) {
+      res.status(401).json({ error: 'Invalid or incomplete authentication token.' });
+      return;
+    }
 
     req.user = decoded;
     
