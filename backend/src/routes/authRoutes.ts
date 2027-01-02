@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import User from '../models/User';
@@ -16,7 +17,7 @@ import {
   sanitizeUserOutput,
   invalidateAuthRoleCache
 } from '../middleware/authorization';
-import { getBranchContext, invalidateBranchContextCache } from '../middleware/branchScope';
+import { getBranchContext, invalidateBranchContextCache, resolveDefaultBranchIdForWrite } from '../middleware/branchScope';
 import { resolveRequestBranchHost, enforceHostBranchAccess } from '../utils/branchHost';
 import { encrypt, decrypt, euclideanDistance } from '../utils/encryption';
 import { haversineDistance } from '../utils/geoUtils';
@@ -57,7 +58,8 @@ const generateRefreshToken = (user: any) => {
   return jwt.sign(
     {
       id: user._id,
-      email: user.email
+      email: user.email,
+      jti: crypto.randomUUID()
     },
     getJwtRefreshSecret(),
     { expiresIn: '7d' }
@@ -693,12 +695,12 @@ router.post('/setup-2fa', authenticate, async (req: Request, res: Response): Pro
   }
 });
 
-// 5. Token Refresh Endpoint
+// 5. Token Refresh Endpoint (validates active user, live DB branch context, host policy & rotates refresh token)
 router.post('/refresh', async (req: Request, res: Response): Promise<void> => {
   try {
     const { refreshToken } = req.body;
 
-    if (!refreshToken) {
+    if (!refreshToken || typeof refreshToken !== 'string') {
       res.status(400).json({ error: 'Refresh token is required.' });
       return;
     }
@@ -706,12 +708,81 @@ router.post('/refresh', async (req: Request, res: Response): Promise<void> => {
     const decoded = jwt.verify(refreshToken, getJwtRefreshSecret()) as { id: string };
     const user = await User.findById(decoded.id);
 
-    if (!user || !user.refreshTokens.includes(refreshToken)) {
+    if (!user || !Array.isArray(user.refreshTokens) || !user.refreshTokens.includes(refreshToken)) {
       res.status(401).json({ error: 'Invalid or revoked refresh token.' });
       return;
     }
 
+    // Reject deactivated users immediately and revoke all stored refresh tokens
+    if (user.isActive === false) {
+      user.refreshTokens = [];
+      await user.save().catch(() => {});
+      res.clearCookie('token');
+      res.status(401).json({ error: 'Account is deactivated or no longer exists.' });
+      return;
+    }
+
+    // Attach fresh DB identity (never trust stale JWT claims) and resolve authoritative branch context
+    req.user = {
+      id: String(user._id || user.id),
+      email: user.email,
+      roleId: String(user.roleId),
+      organizationId: String(user.organizationId)
+    };
+    req.organizationId = String(user.organizationId);
+
+    const branchCtx = await getBranchContext(req);
+    if (!branchCtx) {
+      res.status(401).json({ error: 'Account is deactivated or no longer exists.' });
+      return;
+    }
+
+    // Enforce trusted hostname-to-branch authorization on refresh
+    const hostRes = await resolveRequestBranchHost(req);
+    if (hostRes.status === 'invalid_host') {
+      res.status(400).json({ error: 'Invalid or untrusted request hostname.', code: 'INVALID_HOSTNAME' });
+      return;
+    }
+    if (hostRes.status === 'unknown_subdomain') {
+      res.status(404).json({ error: 'This branch portal does not exist or is not configured.', code: 'UNKNOWN_BRANCH_SUBDOMAIN' });
+      return;
+    }
+    if (hostRes.status === 'disabled_branch') {
+      res.status(403).json({ error: 'This branch portal is currently disabled. Contact your Organization Main Admin.', code: 'BRANCH_PORTAL_DISABLED' });
+      return;
+    }
+    if (hostRes.status === 'active_branch' || (hostRes.status === 'main_domain' && !hostRes.isLoopback)) {
+      const hostAccess = await enforceHostBranchAccess(hostRes, {
+        organizationId: branchCtx.organizationId,
+        branchId: branchCtx.branchId,
+        isMainAdmin: branchCtx.isMainAdmin,
+        canAccessAllBranches: branchCtx.canAccessAllBranches
+      });
+      if (!hostAccess.allowed) {
+        res.status(hostAccess.status).json({
+          error: hostAccess.error,
+          code: hostAccess.code,
+          ...(hostAccess.expectedUrl ? { expectedUrl: hostAccess.expectedUrl } : {})
+        });
+        return;
+      }
+    }
+
+    // Reject unassigned non-Main-Admin users when organization operates in multi-branch mode
+    if (branchCtx.organizationHasBranches && !branchCtx.canAccessAllBranches && !branchCtx.branchId) {
+      res.status(403).json({
+        error: 'Access denied: Your account is not assigned to any branch. Contact your Organization Main Admin.'
+      });
+      return;
+    }
+
+    // Rotate refresh token (revoke consumed token immediately) and issue fresh access token
     const accessToken = generateAccessToken(user);
+    const rotatedRefreshToken = generateRefreshToken(user);
+    const remainingTokens = (user.refreshTokens || []).filter((t: any) => t !== refreshToken);
+    remainingTokens.push(rotatedRefreshToken);
+    user.refreshTokens = remainingTokens.slice(-10);
+    await user.save();
 
     res.cookie('token', accessToken, {
       httpOnly: true,
@@ -719,7 +790,7 @@ router.post('/refresh', async (req: Request, res: Response): Promise<void> => {
       sameSite: 'strict'
     });
 
-    res.status(200).json({ token: accessToken });
+    res.status(200).json({ token: accessToken, refreshToken: rotatedRefreshToken });
   } catch (error) {
     res.status(401).json({ error: 'Refresh token expired or invalid.' });
   }
@@ -763,10 +834,13 @@ router.post('/logout', authenticate, async (req: Request, res: Response): Promis
   try {
     const user = await User.findById(req.user?.id);
     const token = req.cookies?.token || req.headers.authorization?.split(' ')[1];
+    const bodyRefreshToken = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : null;
 
-    if (user && token) {
-      // Remove token from refresh token collection
-      user.refreshTokens = (user.refreshTokens || []).filter((t: any) => t !== token);
+    if (user && (token || bodyRefreshToken)) {
+      // Remove revoked refresh token(s) from refresh token collection
+      user.refreshTokens = (user.refreshTokens || []).filter(
+        (t: any) => t !== token && t !== bodyRefreshToken
+      );
       await user.save();
     }
 
@@ -1381,8 +1455,8 @@ router.post('/users', authenticate, requireTenant, async (req: Request, res: Res
         return;
       }
       assignedBranchId = branchCtx.branchId;
-    } else if (branchId) {
-      const targetBranch = await Branch.findOne({ _id: String(branchId), organizationId: req.organizationId, isActive: true })
+    } else if (branchId && String(branchId).trim() && String(branchId).trim().toUpperCase() !== 'ALL') {
+      const targetBranch = await Branch.findOne({ _id: String(branchId).trim(), organizationId: req.organizationId, isActive: true })
         .select('_id')
         .lean();
       if (!targetBranch) {
@@ -1390,6 +1464,10 @@ router.post('/users', authenticate, requireTenant, async (req: Request, res: Res
         return;
       }
       assignedBranchId = String(targetBranch._id || targetBranch.id);
+    } else if (branchCtx.organizationHasBranches) {
+      // Default Main Admin user creation without an explicit branch to active host branch or Main Branch
+      // so newly created users can log in cleanly without hitting unassigned-branch 403 errors.
+      assignedBranchId = await resolveDefaultBranchIdForWrite(req, req.organizationId!);
     }
 
     const existingUser = await User.findOne({ email: email.toLowerCase().trim() });

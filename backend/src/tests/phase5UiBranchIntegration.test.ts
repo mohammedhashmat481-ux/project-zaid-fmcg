@@ -413,13 +413,14 @@ async function main() {
     assert(dashboardSrc.includes("queryKey: ['dashboard-metrics', selectedBranchId]"), 'Dashboard metrics must key on selectedBranchId');
     assert(dashboardSrc.includes('HOT LEADS') && dashboardSrc.includes('WARM LEADS') && dashboardSrc.includes('DISBUSED') && dashboardSrc.includes('GIVEN LOGIN'), 'Dashboard must preserve existing status cards');
 
-    // Layout preserves sidebar + Main Admin branch selector + read-only Branch Identity pill
-    assert(layoutSrc.includes('aria-label="Select Branch"'), 'Layout header must include compact Main Admin Branch Selector');
-    assert(layoutSrc.includes('branchContext?.canAccessAllBranches && activeBranches.length > 0'), 'Branch Selector must be strictly gated on canAccessAllBranches');
+    // Layout preserves sidebar + Branches link + read-only Branch Identity pill (top-bar switcher intentionally removed in f09660b)
+    assert(!layoutSrc.includes('aria-label="Select Branch"'), 'Layout header must not render the removed All Branches dropdown switcher');
+    assert(layoutSrc.includes('to="/branches"'), 'Layout sidebar must preserve Branch Management navigation link');
     assert(layoutSrc.includes('!branchContext.canAccessAllBranches && branchContext.branchId'), 'Layout must display read-only branch identity pill for Branch Admin/Employee');
     assert(layoutSrc.includes('Create Lead') && layoutSrc.includes('My Campaign') && layoutSrc.includes('Leads Process') && layoutSrc.includes('Reports & Analytics') && layoutSrc.includes('Funnel Analysis') && layoutSrc.includes('Users Management'), 'Layout must preserve all existing sidebar sections');
 
-    // Store & API security guards
+    // Store & API security guards (Main Admin scoped automatically by portal hostname)
+    assert(branchStoreSrc.includes('ctx.hostBranchId'), 'branchStore must scope Main Admin automatically by portal hostname');
     assert(branchStoreSrc.includes('if (!state.context?.canAccessAllBranches)'), 'branchStore must guard setSelectedBranchId');
     assert(apiSrc.includes('branchCtx?.canAccessAllBranches && selectedBranchId && selectedBranchId !== \'ALL\''), 'api.ts must only inject branchId for Main Admin');
     assert(branchMgmtSrc.includes('/reports/branch-comparison'), 'BranchManagement must integrate real Phase 4 branch comparison');

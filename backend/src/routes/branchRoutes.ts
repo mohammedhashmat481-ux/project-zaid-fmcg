@@ -14,7 +14,7 @@ import {
   requireMainAdmin,
   invalidateBranchContextCache
 } from '../middleware/branchScope';
-import { CacheInvalidators } from '../utils/cache';
+import { serverCache, CacheKeys, CacheInvalidators } from '../utils/cache';
 import {
   PRIMARY_APP_DOMAIN,
   normalizeAndValidateBranchSubdomain,
@@ -401,75 +401,97 @@ router.get('/', async (req: Request, res: Response): Promise<void> => {
     }
 
     const orgId = ctx.organizationId;
-    const branchQuery: Record<string, any> = { organizationId: orgId };
-    if (!ctx.canAccessAllBranches) {
-      if (!ctx.branchId) {
-        res.status(200).json({
-          branches: [],
-          maxBranches: ctx.maxBranches,
-          totalBranches: 0,
-          canManageBranches: false
-        });
-        return;
-      }
-      branchQuery._id = ctx.branchId;
+    if (!ctx.canAccessAllBranches && !ctx.branchId) {
+      res.status(200).json({
+        branches: [],
+        maxBranches: ctx.maxBranches,
+        totalBranches: 0,
+        canManageBranches: false
+      });
+      return;
     }
 
-    const [branches, userCountsRows, recordCountsRows] = await Promise.all([
-      Branch.find(branchQuery)
-        .populate('branchAdminId', 'firstName lastName email branchRole')
-        .sort({ isMainBranch: -1, createdAt: 1 }),
-      queryPg(
-        `SELECT branch_id, COUNT(*)::int AS user_count
-         FROM users
-         WHERE organization_id = $1 AND branch_id IS NOT NULL
-         GROUP BY branch_id`,
-        [orgId]
-      ),
-      queryPg(
-        `SELECT branch_id, COUNT(*)::int AS record_count
-         FROM custom_records
-         WHERE organization_id = $1 AND branch_id IS NOT NULL
-         GROUP BY branch_id`,
-        [orgId]
-      )
-    ]);
+    const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
+    const scopeKey = `${ctx.canAccessAllBranches ? 'all' : `b:${ctx.branchId}`}:mgr:${ctx.isMainAdmin ? '1' : '0'}:max:${ctx.maxBranches}`;
+    const cacheKey = CacheKeys.branchList(orgId, scopeKey);
 
-    const userCountMap = new Map<string, number>();
-    userCountsRows.forEach((r: any) => userCountMap.set(String(r.branch_id), Number(r.user_count || 0)));
-    const recordCountMap = new Map<string, number>();
-    recordCountsRows.forEach((r: any) => recordCountMap.set(String(r.branch_id), Number(r.record_count || 0)));
+    const { value: payload, hit } = await serverCache.getOrSet(
+      cacheKey,
+      45,
+      async () => {
+        const branchQuery: Record<string, any> = { organizationId: orgId };
+        if (!ctx.canAccessAllBranches && ctx.branchId) {
+          branchQuery._id = ctx.branchId;
+        }
 
-    const enriched = branches.map((b: any) => {
-      const bid = String(b._id || b.id);
-      const count = userCountMap.get(bid) || 0;
-      const baPop = b.branchAdminId && typeof b.branchAdminId === 'object' ? b.branchAdminId : null;
-      const branchAdmin = baPop
-        ? {
-            id: String(baPop._id || baPop.id),
-            name: `${baPop.firstName || ''} ${baPop.lastName || ''}`.trim() || baPop.email || 'Branch Admin',
-            email: baPop.email || ''
-          }
-        : null;
-      return {
-        ...b,
-        subdomain: b.subdomain || null,
-        branchUrl: buildBranchPortalUrl(b.subdomain, b.isMainBranch),
-        userCount: count,
-        employeeCount: count,
-        branchAdmin,
-        recordCount: recordCountMap.get(bid) || 0
-      };
-    });
+        const countFilterSql = !ctx.canAccessAllBranches && ctx.branchId
+          ? `AND branch_id = $2`
+          : `AND branch_id IS NOT NULL`;
+        const countParams = !ctx.canAccessAllBranches && ctx.branchId
+          ? [orgId, ctx.branchId]
+          : [orgId];
 
-    res.status(200).json({
-      branches: enriched,
-      primaryDomain: PRIMARY_APP_DOMAIN,
-      maxBranches: ctx.maxBranches,
-      totalBranches: ctx.canAccessAllBranches ? enriched.length : undefined,
-      mainAdminUserId: ctx.mainAdminUserId,
-      canManageBranches: ctx.isMainAdmin
-    });
+        const [branches, userCountsRows, recordCountsRows] = await Promise.all([
+          Branch.find(branchQuery)
+            .populate('branchAdminId', 'firstName lastName email branchRole')
+            .sort({ isMainBranch: -1, createdAt: 1 }),
+          queryPg(
+            `SELECT branch_id, COUNT(*)::int AS user_count
+             FROM users
+             WHERE organization_id = $1 ${countFilterSql}
+             GROUP BY branch_id`,
+            countParams
+          ),
+          queryPg(
+            `SELECT branch_id, COUNT(*)::int AS record_count
+             FROM custom_records
+             WHERE organization_id = $1 ${countFilterSql}
+             GROUP BY branch_id`,
+            countParams
+          )
+        ]);
+
+        const userCountMap = new Map<string, number>();
+        userCountsRows.forEach((r: any) => userCountMap.set(String(r.branch_id), Number(r.user_count || 0)));
+        const recordCountMap = new Map<string, number>();
+        recordCountsRows.forEach((r: any) => recordCountMap.set(String(r.branch_id), Number(r.record_count || 0)));
+
+        const enriched = branches.map((b: any) => {
+          const bid = String(b._id || b.id);
+          const count = userCountMap.get(bid) || 0;
+          const baPop = b.branchAdminId && typeof b.branchAdminId === 'object' ? b.branchAdminId : null;
+          const branchAdmin = baPop
+            ? {
+                id: String(baPop._id || baPop.id),
+                name: `${baPop.firstName || ''} ${baPop.lastName || ''}`.trim() || baPop.email || 'Branch Admin',
+                email: baPop.email || ''
+              }
+            : null;
+          return {
+            ...b,
+            subdomain: b.subdomain || null,
+            branchUrl: buildBranchPortalUrl(b.subdomain, b.isMainBranch),
+            userCount: count,
+            employeeCount: count,
+            branchAdmin,
+            recordCount: recordCountMap.get(bid) || 0
+          };
+        });
+
+        return {
+          branches: enriched,
+          primaryDomain: PRIMARY_APP_DOMAIN,
+          maxBranches: ctx.maxBranches,
+          totalBranches: ctx.canAccessAllBranches ? enriched.length : undefined,
+          mainAdminUserId: ctx.mainAdminUserId,
+          canManageBranches: ctx.isMainAdmin
+        };
+      },
+      { forceRefresh }
+    );
+
+    res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
+    res.status(200).json(payload);
   } catch (error) {
     res.status(500).json({ error: 'Failed to retrieve branches.' });
   }
@@ -793,20 +815,19 @@ router.put('/:id', requireMainAdmin(), async (req: Request, res: Response): Prom
       }
 
       // Safe deactivation guard: cannot deactivate Main Branch OR a branch with active users/records
+      // Run transaction queries sequentially on the single PoolClient (eliminates pg@9 concurrent client.query deprecation warning)
       if (!nextIsActive) {
         if (currentlyMain) {
           throw new HttpRouteError(400, { error: 'Cannot deactivate the Main Branch.' });
         }
-        const [uRows, rRows] = await Promise.all([
-          tx.query(
-            `SELECT COUNT(*)::int AS cnt FROM users WHERE organization_id = $1 AND branch_id = $2 AND is_active = TRUE`,
-            [orgId, branchId]
-          ),
-          tx.query(
-            `SELECT COUNT(*)::int AS cnt FROM custom_records WHERE organization_id = $1 AND branch_id = $2`,
-            [orgId, branchId]
-          )
-        ]);
+        const uRows = await tx.query(
+          `SELECT COUNT(*)::int AS cnt FROM users WHERE organization_id = $1 AND branch_id = $2 AND is_active = TRUE`,
+          [orgId, branchId]
+        );
+        const rRows = await tx.query(
+          `SELECT COUNT(*)::int AS cnt FROM custom_records WHERE organization_id = $1 AND branch_id = $2`,
+          [orgId, branchId]
+        );
         const activeUsers = Number(uRows?.[0]?.cnt || 0);
         const activeRecords = Number(rRows?.[0]?.cnt || 0);
         if (activeUsers > 0 || activeRecords > 0) {

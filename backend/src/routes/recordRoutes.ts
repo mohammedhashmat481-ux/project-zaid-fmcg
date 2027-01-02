@@ -16,7 +16,7 @@ import { createNotification } from '../utils/notificationHelper';
 import { authenticate } from '../middleware/authMiddleware';
 import { requireTenant } from '../middleware/tenantMiddleware';
 import { requireAdmin, getRequesterRole, isAdminRoleName, isRequesterAdmin, hasMenuPermissionOrAdmin } from '../middleware/authorization';
-import { getBranchContext, resolveAuthorizedBranchFilter } from '../middleware/branchScope';
+import { getBranchContext, resolveAuthorizedBranchFilter, resolveAuthorizedWriteBranch, resolveDefaultBranchIdForWrite } from '../middleware/branchScope';
 import { HierarchyService } from '../utils/hierarchy';
 import { serverCache, CacheKeys, CacheInvalidators } from '../utils/cache';
 import { queryPg, withTransaction } from '../config/postgres';
@@ -528,10 +528,11 @@ router.post('/leads/bulk-import', async (req: Request, res: Response): Promise<v
     const userId = req.user?.id;
     const { leads, campaignName, defaultStatus, assignedTo, columnMapping } = req.body;
 
-    // Resolve authorized branch ownership for bulk import (never trust client-supplied cross-branch ID)
-    const importBranch = await resolveAuthorizedBranchFilter(req, req.body.branchId ? String(req.body.branchId) : undefined);
+    // Resolve authorized branch ownership for bulk import (never trust client-supplied cross-branch ID;
+    // Main Admin defaults to active host branch or Main Branch when branchId is omitted)
+    const importBranch = await resolveAuthorizedWriteBranch(req, req.body.branchId ? String(req.body.branchId) : undefined);
     if (!importBranch.allowed) {
-      res.status(403).json({ error: importBranch.error || 'Access denied: Invalid branch for bulk import.' });
+      res.status(importBranch.status || 403).json({ error: importBranch.error || 'Access denied: Invalid branch for bulk import.' });
       return;
     }
     const importBranchId = importBranch.branchId;
@@ -1186,9 +1187,14 @@ router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promi
     const assignBranchCtx = await getBranchContext(req);
     const assignBranchFilter = await resolveAuthorizedBranchFilter(req, req.body.branchId ? String(req.body.branchId) : undefined);
     if (!assignBranchFilter.allowed) {
-      res.status(403).json({ error: assignBranchFilter.error || 'Access denied: Invalid target branch.' });
+      res.status(assignBranchFilter.status || 403).json({ error: assignBranchFilter.error || 'Access denied: Invalid target branch.' });
       return;
     }
+    const defaultAssignBranchId =
+      assignBranchFilter.branchId ||
+      (assignBranchCtx?.canAccessAllBranches && assignBranchCtx.organizationHasBranches
+        ? await resolveDefaultBranchIdForWrite(req, orgId)
+        : null);
 
     const orgUsers = await User.find({ organizationId: orgId, isActive: { $ne: false } })
       .select('_id firstName lastName email userCode branchId')
@@ -1571,7 +1577,7 @@ router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promi
       recordsToCreate.push({
         organizationId: orgId,
         moduleId: leadModule._id,
-        branchId: agentBranchMap.get(assignedAgent) || assignBranchFilter.branchId || null,
+        branchId: agentBranchMap.get(assignedAgent) || defaultAssignBranchId || null,
         createdBy: userId,
         updatedBy: userId,
         data: {
@@ -1658,7 +1664,7 @@ router.post('/campaigns/bulk-assign', async (req: Request, res: Response): Promi
       if (count > 0) {
         await createNotification({
           organizationId: orgId,
-          branchId: agentBranchMap.get(agentName) || assignBranchFilter.branchId || null,
+          branchId: agentBranchMap.get(agentName) || defaultAssignBranchId || null,
           recipient: agentName,
           title: 'Campaign Leads Allocated',
           message: `${count} lead(s) from campaign '${campaignName}' were allocated to you.`,
@@ -1919,9 +1925,9 @@ router.get('/campaigns/my-campaigns', async (req: Request, res: Response): Promi
           getCachedModuleDef(orgId, 'leads')
         ]);
 
-        // Filter registered campaigns to the caller's branch (plus org-wide branchId=null shared campaigns)
+        // Strictly filter registered campaigns to the caller's branch (zero cross-branch campaign-name leakage)
         const campaignRecords = myCampBranchFilter.branchId
-          ? allCampaignRecords.filter((c: any) => !c.branchId || String(c.branchId) === myCampBranchFilter.branchId)
+          ? allCampaignRecords.filter((c: any) => String(c.branchId || '') === myCampBranchFilter.branchId)
           : allCampaignRecords;
 
         const registeredCampaignNames = new Set(
@@ -2153,7 +2159,7 @@ router.get('/campaigns/my-campaigns/details/:campaignName', async (req: Request,
       getCachedRegisteredCampaigns(orgId!)
     ]);
     const registeredCampaignRecords = detailsBranchFilter.branchId
-      ? allRegisteredCampaignRecords.filter((c: any) => !c.branchId || String(c.branchId) === detailsBranchFilter.branchId)
+      ? allRegisteredCampaignRecords.filter((c: any) => String(c.branchId || '') === detailsBranchFilter.branchId)
       : allRegisteredCampaignRecords;
     const moduleId = leadModule?._id || leadModule?.id;
 
@@ -4112,16 +4118,17 @@ router.post('/:apiPath', async (req: Request, res: Response): Promise<void> => {
 
     const creatorId = String(req.user?.id);
 
-    // Resolve authorized branch ownership for created record (never trust client-supplied cross-branch ID)
+    // Resolve authorized branch ownership for created record (never trust client-supplied cross-branch ID;
+    // Main Admin defaults to active host branch or Main Branch when branchId is omitted for non-master modules)
     const isMasterCreate = ['bankmasters', 'bankingpartners', 'departments', 'products'].includes(apiPath.toLowerCase());
     const createBranch = isMasterCreate
       ? { allowed: true, branchId: null as string | null }
-      : await resolveAuthorizedBranchFilter(
+      : await resolveAuthorizedWriteBranch(
           req,
           req.body.branchId ? String(req.body.branchId) : (recordData?.branchId ? String(recordData.branchId) : undefined)
         );
     if (!createBranch.allowed) {
-      res.status(403).json({ error: createBranch.error || 'Access denied: Cannot create records in another branch.' });
+      res.status(createBranch.status || 403).json({ error: createBranch.error || 'Access denied: Cannot create records in another branch.' });
       return;
     }
     const recordBranchId = createBranch.branchId;

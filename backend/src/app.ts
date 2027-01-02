@@ -8,8 +8,11 @@ import jwt from 'jsonwebtoken';
 import { queryPg, getDbStatus } from './config/postgres';
 import { resolveTenant } from './middleware/tenantMiddleware';
 import { isRequesterAdmin } from './middleware/authorization';
+import { getBranchContext } from './middleware/branchScope';
+import { resolveRequestBranchHost, enforceHostBranchAccess } from './utils/branchHost';
 import { HierarchyService } from './utils/hierarchy';
 import CustomRecord from './models/CustomRecord';
+import User from './models/User';
 import { logger } from './utils/logger';
 import { getUploadDir } from './utils/uploadPaths';
 import { slowRequestLogger, getRequestMetrics } from './middleware/slowRequestLogger';
@@ -173,13 +176,19 @@ app.use('/uploads', async (req, res, next) => {
       return;
     }
 
-    if (!decodedPath || decodedPath.includes('..') || decodedPath.includes('\0') || decodedPath.includes('\\')) {
+    if (
+      !decodedPath ||
+      decodedPath.includes('..') ||
+      decodedPath.includes('\0') ||
+      decodedPath.includes('\\') ||
+      decodedPath.includes('//')
+    ) {
       res.status(400).json({ error: 'Invalid upload path.' });
       return;
     }
 
     const fileName = path.basename(decodedPath);
-    if (!fileName || fileName === '.' || fileName === '..') {
+    if (!fileName || fileName === '.' || fileName === '..' || `/${fileName}` !== decodedPath) {
       res.status(400).json({ error: 'Invalid file name.' });
       return;
     }
@@ -235,6 +244,66 @@ app.use('/uploads', async (req, res, next) => {
     (req as any).user = payload;
     (req as any).organizationId = orgId;
 
+    // 2b. Verify live active user account (immediately blocks deactivated/deleted users even within JWT TTL)
+    const activeCacheKey = `auth:active:${orgId}:${userId}`;
+    let activeFlag = serverCache.get<boolean>(activeCacheKey);
+    if (typeof activeFlag !== 'boolean') {
+      const dbUser = await User.findOne({ _id: userId, organizationId: orgId })
+        .select('_id isActive')
+        .lean();
+      activeFlag = Boolean(dbUser && dbUser.isActive !== false);
+      serverCache.set(activeCacheKey, activeFlag, 30);
+    }
+    if (!activeFlag) {
+      res.status(401).json({ error: 'Account is deactivated or no longer exists.' });
+      return;
+    }
+
+    // 2c. Resolve authoritative branch context & enforce trusted host-to-branch access policy
+    const hostRes = await resolveRequestBranchHost(req);
+    if (hostRes.status === 'invalid_host') {
+      res.status(400).json({ error: 'Invalid or untrusted request hostname.', code: 'INVALID_HOSTNAME' });
+      return;
+    }
+    if (hostRes.status === 'unknown_subdomain') {
+      res.status(404).json({ error: 'This branch portal does not exist or is not configured.', code: 'UNKNOWN_BRANCH_SUBDOMAIN' });
+      return;
+    }
+    if (hostRes.status === 'disabled_branch') {
+      res.status(403).json({ error: 'This branch portal is currently disabled. Contact your Organization Main Admin.', code: 'BRANCH_PORTAL_DISABLED' });
+      return;
+    }
+
+    const branchCtx = await getBranchContext(req);
+    if (!branchCtx) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    if (hostRes.status === 'active_branch' || (hostRes.status === 'main_domain' && !hostRes.isLoopback)) {
+      const hostAccess = await enforceHostBranchAccess(hostRes, {
+        organizationId: branchCtx.organizationId,
+        branchId: branchCtx.branchId,
+        isMainAdmin: branchCtx.isMainAdmin,
+        canAccessAllBranches: branchCtx.canAccessAllBranches
+      });
+      if (!hostAccess.allowed) {
+        res.status(hostAccess.status).json({
+          error: hostAccess.error,
+          code: hostAccess.code,
+          ...(hostAccess.expectedUrl ? { expectedUrl: hostAccess.expectedUrl } : {})
+        });
+        return;
+      }
+    }
+
+    if (branchCtx.organizationHasBranches && !branchCtx.canAccessAllBranches && !branchCtx.branchId) {
+      res.status(403).json({
+        error: 'Access denied: Your account is not assigned to any branch. Contact your Organization Main Admin.'
+      });
+      return;
+    }
+
     // 3. Check document table ownership, branch isolation & access rights
     const docRows = await queryPg(
       `SELECT id, organization_id, branch_id, uploaded_by, record_id
@@ -248,6 +317,12 @@ app.use('/uploads', async (req, res, next) => {
       const doc = docRows[0];
       if (String(doc.organization_id) !== String(orgId)) {
         res.status(403).json({ error: 'Access denied.' });
+        return;
+      }
+
+      // Authoritative cross-branch isolation check on uploaded documents
+      if (!branchCtx.canAccessAllBranches && branchCtx.branchId && String(doc.branch_id || '') !== branchCtx.branchId) {
+        res.status(403).json({ error: 'Access denied: Cross-branch document access is forbidden.' });
         return;
       }
 
@@ -278,7 +353,7 @@ app.use('/uploads', async (req, res, next) => {
       return;
     }
 
-    // 4. Check organization company document (Admin of the same org only)
+    // 4. Check organization company document (Organization-wide Admin of the same org only)
     const orgDocRows = await queryPg(
       `SELECT id FROM organizations
        WHERE id = $1 AND (company_doc_url = $2 OR company_doc_url LIKE $3)
@@ -286,7 +361,7 @@ app.use('/uploads', async (req, res, next) => {
       [orgId, relUploadPath, `%/${fileName}`]
     );
     if (orgDocRows && orgDocRows.length > 0) {
-      if (await isRequesterAdmin(req)) {
+      if (branchCtx.canAccessAllBranches && (await isRequesterAdmin(req))) {
         return next();
       }
       res.status(403).json({ error: 'Access denied: Administrator privileges required for organization documents.' });

@@ -163,6 +163,9 @@ const refreshAuthToken = async (): Promise<string | null> => {
 
       const res = await axios.post(`${API_BASE_URL}/auth/refresh`, { refreshToken });
       const newToken = res.data?.token;
+      if (res.data?.refreshToken) {
+        localStorage.setItem('refreshToken', res.data.refreshToken);
+      }
       if (newToken) {
         localStorage.setItem('token', newToken);
         return newToken;

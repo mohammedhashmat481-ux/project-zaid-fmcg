@@ -170,6 +170,8 @@ export const CacheKeys = {
   campaignDetails: (orgId: string, campaignName: string) => `campaigns:details:${orgId}:${campaignName.toLowerCase().trim()}`,
   campaignMatrix: (orgId: string, queryStr: string) => `reports:matrix:${orgId}:${queryStr}`,
   leadReports: (orgId: string, queryStr: string) => `reports:lead:${orgId}:${queryStr}`,
+  branchList: (orgId: string, scopeKey: string) => `branch:list:${orgId}:${scopeKey}`,
+  branchComparison: (orgId: string, scopeKey: string) => `reports:branch-comp:${orgId}:${scopeKey}`,
   leadsList: (orgId: string, scopeKey: string, queryStr: string) => `leads:list:${orgId}:${scopeKey}:${queryStr}`,
   tenantById: (id: string) => `tenant:id:${id}`,
   tenantBySubdomain: (subdomain: string) => `tenant:subdomain:${subdomain.toLowerCase().trim()}`
@@ -186,7 +188,17 @@ export const CacheInvalidators = {
     if (orgId) serverCache.delete(`tenant:id:${orgId}`);
     if (subdomain) serverCache.delete(`tenant:subdomain:${subdomain.toLowerCase().trim()}`);
   },
+  invalidateBranches: (orgId: string) => {
+    let deleted = serverCache.invalidatePattern(new RegExp(`^branch:list:${escapeRegex(orgId)}(:|$)`));
+    deleted += serverCache.invalidatePattern(new RegExp(`^reports:branch-comp:${escapeRegex(orgId)}(:|$)`));
+    return deleted;
+  },
   invalidateDashboard: (orgId: string, userId?: string) => {
+    // Always invalidate branch list & branch comparison caches immediately on lead mutations
+    // so Branch Management record counts & comparison metrics are never stale.
+    serverCache.invalidatePattern(new RegExp(`^branch:list:${escapeRegex(orgId)}(:|$)`));
+    serverCache.invalidatePattern(new RegExp(`^reports:branch-comp:${escapeRegex(orgId)}(:|$)`));
+
     // Throttle heavy org-wide report invalidation so frequent single-lead edits don't thrash 2-vCPU PostgreSQL
     const now = Date.now();
     const lastPurge = lastReportInvalidationByOrg.get(orgId) || 0;
@@ -243,6 +255,8 @@ export const CacheInvalidators = {
     serverCache.invalidatePattern(new RegExp(`^meta:hierarchy:${escapeRegex(orgId)}(:|$)`));
     serverCache.invalidatePattern(new RegExp(`^auth:user-meta:${escapeRegex(orgId)}(:|$)`));
     serverCache.invalidatePattern(new RegExp(`^branch:ctx:${escapeRegex(orgId)}(:|$)`));
+    serverCache.invalidatePattern(new RegExp(`^branch:list:${escapeRegex(orgId)}(:|$)`));
+    serverCache.invalidatePattern(new RegExp(`^reports:branch-comp:${escapeRegex(orgId)}(:|$)`));
     return serverCache.invalidatePattern(new RegExp(`^users:dropdown:${escapeRegex(orgId)}(:|$)`));
   },
   invalidateAllForOrg: (orgId: string) => {

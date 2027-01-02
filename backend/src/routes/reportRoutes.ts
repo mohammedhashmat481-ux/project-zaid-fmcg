@@ -155,7 +155,7 @@ router.get('/campaign-matrix', async (req: Request, res: Response): Promise<void
                 let rcBranchClause = '';
                 if (effectiveBranchId) {
                   rcParams.push(effectiveBranchId);
-                  rcBranchClause = ` AND (branch_id IS NULL OR branch_id = $3)`;
+                  rcBranchClause = ` AND branch_id = $3`;
                 }
                 const campRows = await queryPg(
                   `SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') as name
@@ -1528,7 +1528,7 @@ router.get('/funnel-analytics', async (req: Request, res: Response): Promise<voi
       let fCampBranchSql = '';
       if (funnelBranchFilter.branchId) {
         fCampParams.push(funnelBranchFilter.branchId);
-        fCampBranchSql = ` AND (branch_id IS NULL OR branch_id = $3)`;
+        fCampBranchSql = ` AND branch_id = $3`;
       }
       const campRows = await queryPg(
         `SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') as name 
@@ -1924,7 +1924,7 @@ router.get('/telecaller-performance', async (req: Request, res: Response): Promi
       let tCampBranchSql = '';
       if (teleBranchFilter.branchId) {
         tCampParams.push(teleBranchFilter.branchId);
-        tCampBranchSql = ` AND (branch_id IS NULL OR branch_id = $3)`;
+        tCampBranchSql = ` AND branch_id = $3`;
       }
       const campRows = await queryPg(
         `SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') as name 
@@ -2504,7 +2504,7 @@ router.get('/lead-reports', async (req: Request, res: Response): Promise<void> =
         ? queryPg(
             `SELECT DISTINCT COALESCE(data->>'campaignName', data->>'name', '') AS name
              FROM custom_records
-             WHERE organization_id = $1 AND module_id = $2${leadRepBranchFilter.branchId ? ' AND (branch_id IS NULL OR branch_id = $3)' : ''}`,
+             WHERE organization_id = $1 AND module_id = $2${leadRepBranchFilter.branchId ? ' AND branch_id = $3' : ''}`,
             leadRepBranchFilter.branchId
               ? [orgId, String(campModule._id || campModule.id), leadRepBranchFilter.branchId]
               : [orgId, String(campModule._id || campModule.id)]
@@ -2703,10 +2703,10 @@ router.get('/branch-comparison', async (req: Request, res: Response): Promise<vo
     const [fromDateStr, toDateStr] = rawFrom && rawTo && rawFrom > rawTo ? [rawTo, rawFrom] : [rawFrom, rawTo];
     const isManualRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
 
-    const cacheKey = `reports:branch-comp:${orgId}:${fromDateStr || 'all'}:${toDateStr || 'all'}`;
+    const cacheKey = CacheKeys.branchComparison(orgId, `all:${fromDateStr || 'all'}:${toDateStr || 'all'}`);
     const { value: payload, hit } = await serverCache.getOrSet(
       cacheKey,
-      30,
+      45,
       async () => {
         const [branches, leadModule, allowedStatusesLower, userCounts] = await Promise.all([
           Branch.find({ organizationId: orgId }).sort({ isMainBranch: -1, createdAt: 1 }).lean(),

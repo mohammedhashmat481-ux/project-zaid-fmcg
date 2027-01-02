@@ -4,7 +4,7 @@ import Organization from '../models/Organization';
 import Branch from '../models/Branch';
 import { serverCache } from '../utils/cache';
 import { isRequesterAdmin } from './authorization';
-import { invalidateBranchHostCache } from '../utils/branchHost';
+import { invalidateBranchHostCache, resolveRequestBranchHost } from '../utils/branchHost';
 
 export type BranchRoleTier = 'MAIN_ADMIN' | 'BRANCH_ADMIN' | 'EMPLOYEE';
 
@@ -27,6 +27,8 @@ export interface BranchContext {
 export const invalidateBranchContextCache = (orgId: string, userId?: string): void => {
   serverCache.invalidatePattern(`branch:ctx:${orgId}:`);
   serverCache.invalidatePattern(`branch:list:${orgId}:`);
+  serverCache.invalidatePattern(`branch:main:${orgId}`);
+  serverCache.invalidatePattern(`reports:branch-comp:${orgId}:`);
   serverCache.invalidatePattern(`meta:hierarchy:${orgId}:`);
   invalidateBranchHostCache();
   if (userId) {
@@ -191,4 +193,117 @@ export const resolveAuthorizedBranchFilter = async (
   }
 
   return { allowed: true, branchId: null };
+};
+
+/**
+ * Resolves the authoritative default branch ID for write operations (lead creation,
+ * campaign creation, bulk import, user creation) when an Organization Main Admin
+ * does not explicitly specify a target sub-branch:
+ *  1. If the request arrives on an active branch subdomain for this org, use that branch.
+ *  2. Otherwise, use the organization's active Main Branch (is_main_branch = TRUE).
+ *  3. Fallback to the earliest active branch if no Main Branch flag is set.
+ *  4. Returns null ONLY for legacy single-branch organizations with 0 branches.
+ */
+export const resolveDefaultBranchIdForWrite = async (
+  req: Request,
+  orgId: string
+): Promise<string | null> => {
+  try {
+    const hostRes = await resolveRequestBranchHost(req);
+    if (
+      hostRes.status === 'active_branch' &&
+      hostRes.branch &&
+      hostRes.branch.isActive &&
+      String(hostRes.branch.organizationId) === String(orgId)
+    ) {
+      return String(hostRes.branch.id);
+    }
+  } catch {
+    // Fall back to Main Branch lookup
+  }
+
+  const cacheKey = `branch:main:${orgId}`;
+  const cached = serverCache.get<string>(cacheKey);
+  if (cached) return cached;
+
+  const mainBranch = await Branch.findOne({
+    organizationId: orgId,
+    isMainBranch: true,
+    isActive: true
+  })
+    .select('_id')
+    .lean();
+
+  if (mainBranch) {
+    const id = String(mainBranch._id || mainBranch.id);
+    serverCache.set(cacheKey, id, 30);
+    return id;
+  }
+
+  const fallbackBranch = await Branch.findOne({
+    organizationId: orgId,
+    isActive: true
+  })
+    .sort({ createdAt: 1 })
+    .select('_id')
+    .lean();
+
+  if (fallbackBranch) {
+    const id = String(fallbackBranch._id || fallbackBranch.id);
+    serverCache.set(cacheKey, id, 30);
+    return id;
+  }
+
+  return null;
+};
+
+/**
+ * Resolves authoritative branch ownership for write/create endpoints:
+ * - Branch Admin / Employee: strictly locked to their own assigned branchId (cannot override).
+ * - Main Admin with explicit branchId: validates the branch exists and is active in this org.
+ * - Main Admin without explicit branchId: defaults to host subdomain branch or Main Branch
+ *   whenever the organization has branches (prevents NULL branch_id leakage).
+ */
+export const resolveAuthorizedWriteBranch = async (
+  req: Request,
+  requestedBranchId?: string | null
+): Promise<{ allowed: boolean; branchId: string | null; status?: number; error?: string }> => {
+  const ctx = await getBranchContext(req);
+  if (!ctx) {
+    return { allowed: false, branchId: null, status: 401, error: 'Authentication required.' };
+  }
+
+  const reqVal = requestedBranchId ? String(requestedBranchId).trim() : '';
+  const isSpecificRequest = Boolean(reqVal && reqVal.toUpperCase() !== 'ALL');
+
+  if (ctx.canAccessAllBranches) {
+    if (isSpecificRequest) {
+      const targetBranch = await Branch.findOne({
+        _id: reqVal,
+        organizationId: ctx.organizationId,
+        isActive: true
+      })
+        .select('_id')
+        .lean();
+      if (!targetBranch) {
+        return {
+          allowed: false,
+          branchId: null,
+          status: 400,
+          error: 'Invalid or inactive branch for this organization.'
+        };
+      }
+      return { allowed: true, branchId: String(targetBranch._id || targetBranch.id) };
+    }
+
+    if (ctx.organizationHasBranches) {
+      const defaultBranchId = await resolveDefaultBranchIdForWrite(req, ctx.organizationId);
+      return { allowed: true, branchId: defaultBranchId };
+    }
+
+    return { allowed: true, branchId: null };
+  }
+
+  // Non-Main-Admin (Branch Admin / Employee): delegate strictly to resolveAuthorizedBranchFilter
+  return resolveAuthorizedBranchFilter(req, requestedBranchId);
 };
